@@ -32,10 +32,15 @@ public final class BridgeService extends Service {
     private static final int NOTIFICATION=24601, PICK=756;
     private static final Handler MAIN=new Handler(Looper.getMainLooper());
     private static volatile BridgeService active;
-    private static volatile boolean stopped;
+    // Only the main thread changes service state. A new launch can arrive
+    // while the previous instance is still waiting for onDestroy().
+    private enum State { IDLE, STARTING, RUNNING, FAILED, EXITED }
+    private static State state=State.IDLE;
+    private static String failure="";
     private static final Object NATIVE=new Object();
 
-    private static native void nativeInit(String name,String receivePath,boolean encrypted);
+    private static native void nativeInit(String name,String receivePath,String privateFiles,boolean encrypted);
+    private static native String nativeEditBook(String json);
     private static native String nativeSnapshot();
     private static native void nativeAction(String json);
     private static native void nativeStop();
@@ -47,6 +52,7 @@ public final class BridgeService extends Service {
     private static native boolean nativeHostPhase(long sid,long id,boolean offer);
 
     private final ExecutorService files=Executors.newSingleThreadExecutor();
+    private final ExecutorService bookIo=Executors.newSingleThreadExecutor();
     private final AtomicBoolean staging=new AtomicBoolean();
     // Modified only by the main thread; an export is enqueued once, even on failure.
     private final Set<String> attempted=new HashSet<>();
@@ -57,24 +63,34 @@ public final class BridgeService extends Service {
     private boolean initialized, queueObserved;
     private volatile boolean alive;
     private volatile long renderedSid;
+    private long pickerSid=-1;
     private String lastStatus="";
     private long lastNotified;
 
     public static void launch(Activity a){
-        if(active!=null)return;
-        stopped=false;
+        if(state==State.RUNNING||state==State.STARTING)return;
+        state=State.STARTING;
+        failure="";
         try{a.startForegroundService(new Intent(a,BridgeService.class));}
-        catch(RuntimeException err){stopped=true;Toast.makeText(a,"无法启动连接服务，请检查系统限制",Toast.LENGTH_LONG).show();}
+        catch(RuntimeException err){failed("无法启动连接服务，请检查系统的后台运行限制。");}
     }
 
-    static boolean stopped(){return stopped;}
+    private static void failed(String reason){
+        state=State.FAILED;
+        failure=reason;
+    }
+    static boolean exited(){return state==State.EXITED;}
+    static String failure(){return state==State.FAILED?failure:"";}
 
     static long beginFrameWait(){
         BridgeService s=active;
-        return s==null||!s.alive?0:nativeBeginFrameWait();
+        try{return s==null||!s.alive?0:nativeBeginFrameWait();}
+        catch(RuntimeException|LinkageError e){return 0;}
     }
     static void endFrameWait(long ticket){
-        if(ticket!=0)nativeEndFrameWait(ticket);
+        if(ticket==0)return;
+        try{nativeEndFrameWait(ticket);}
+        catch(RuntimeException|LinkageError ignored){/* The native wait is also time bounded. */}
     }
     static byte[] awaitFrame(long sid,long id,long ticket){
         // The decoder may sleep in native code. Never hold NATIVE while
@@ -93,24 +109,27 @@ public final class BridgeService extends Service {
     }
     static boolean hostPhase(long sid,long id,String phase){
         synchronized(NATIVE){
-            return active!=null && ("offer".equals(phase)||"receiving".equals(phase))
-                    && nativeHostPhase(sid,id,"offer".equals(phase));
+            try{
+                return active!=null && ("offer".equals(phase)||"receiving".equals(phase))
+                        && nativeHostPhase(sid,id,"offer".equals(phase));
+            }catch(RuntimeException|LinkageError e){return false;}
         }
     }
     static void hostPermit(long sid,long id,boolean ok,boolean control){
         BridgeService s=active;
         if(s==null||id<=0||id>0xffffffffL)return;
         try{s.dispatch(command("hostPermit",sid,id,control?"touch":"",ok));}
-        catch(JSONException|RuntimeException e){hostStop(sid,id);}
+        catch(JSONException|RuntimeException|LinkageError e){hostStop(sid,id);}
     }
     static void hostStop(long sid,long id){
         BridgeService s=active;
         if(s==null||id<=0||id>0xffffffffL)return;
         try{s.dispatch(command("stop",sid,id,"",false));}
-        catch(JSONException|RuntimeException e){s.stopSelf();}
+        catch(JSONException|RuntimeException|LinkageError e){s.stopSelf();}
     }
 
     public static void stop(Activity a){
+        state=State.EXITED;
         a.stopService(new Intent(a,BridgeService.class));
     }
 
@@ -146,6 +165,28 @@ public final class BridgeService extends Service {
         }
     }
 
+    static void editBook(JSONObject request, java.util.function.Consumer<JSONObject> done){
+        BridgeService service=active;
+        if(service==null||!service.alive){done.accept(bookError("连接服务未启动"));return;}
+        String json=request.toString();
+        try{
+            service.bookIo.execute(()->{
+                JSONObject result=bookError("连接服务已停止");
+                try{
+                    // Disk I/O never owns the Java native lock, so the main
+                    // thread can still handle permissions and emergency stop.
+                    if(service.alive&&service==active)result=new JSONObject(nativeEditBook(json));
+                }catch(JSONException|RuntimeException|LinkageError e){result=bookError("设备簿操作失败，请重试");}
+                final JSONObject response=result;
+                MAIN.post(()->done.accept(response));
+            });
+        }catch(RejectedExecutionException e){done.accept(bookError("连接服务已停止"));}
+    }
+    private static JSONObject bookError(String message){
+        try{return new JSONObject().put("ok",false).put("message",message);}
+        catch(JSONException e){return new JSONObject();}
+    }
+
     /** Bind UI commands to the exact session last painted, not an unrelated newly connected peer. */
     public static String snapshot(){
         BridgeService s=active;
@@ -158,9 +199,9 @@ public final class BridgeService extends Service {
         }catch(JSONException|RuntimeException e){return "{}";}
     }
 
-    public static void send(String op,int id,String value,boolean ok){
+    public static void send(String op,long id,String value,boolean ok){
         BridgeService s=active;if(s==null||!s.alive)return;
-        if(s.staging.get()&&("send".equals(op)||"clear".equals(op))){
+        if(s.staging.get()&&("send".equals(op)||"clear".equals(op)||("publish".equals(op)&&ok))){
             s.notice("正在准备文件，请稍等");return;
         }
         try{
@@ -207,8 +248,31 @@ public final class BridgeService extends Service {
         return b.build();
     }
 
+    // Allow platform aliases above the app root, not links inside it.
+    private static File appRoot(File dir)throws IOException{
+        if(dir==null||!Files.isDirectory(dir.toPath(),LinkOption.NOFOLLOW_LINKS))
+            throw new IOException();
+        return dir.getCanonicalFile();
+    }
+    private static File directory(File parent,String name)throws IOException{
+        File dir=new File(parent,name);
+        if(!dir.mkdir()&&!Files.isDirectory(dir.toPath(),LinkOption.NOFOLLOW_LINKS))
+            throw new IOException();
+        if(!dir.equals(dir.getCanonicalFile()))throw new IOException();
+        return dir;
+    }
+    private File receiveDirectory(File privateFiles)throws IOException{
+        try{
+            File external=appRoot(getExternalFilesDir(null));
+            if(external.toPath().endsWith("app.linkloom/files"))
+                return directory(directory(external,Environment.DIRECTORY_DOWNLOADS),"Linkloom");
+        }catch(IOException|SecurityException unavailable){/* Storage may be unmounted. */}
+        return directory(directory(privateFiles,"Downloads"),"Linkloom");
+    }
+
     @Override public void onCreate(){
         super.onCreate();
+        String reason="无法显示连接服务通知，请检查前台服务权限。";
         try{
             NotificationManager manager=getSystemService(NotificationManager.class);
             NotificationChannel c=new NotificationChannel(CHANNEL,"连接和传输状态",NotificationManager.IMPORTANCE_LOW);
@@ -216,13 +280,13 @@ public final class BridgeService extends Service {
             Notification n=notification("正在启动连接服务");
             if(Build.VERSION.SDK_INT>=29)startForeground(NOTIFICATION,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
             else startForeground(NOTIFICATION,n);
+            reason="无法加载连接组件，请检查安装包是否适用于此设备。";
             System.loadLibrary("linkloom");
-            File downloads=getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if(downloads==null)downloads=new File(getFilesDir(),"Downloads");
-            received=new File(downloads,"Linkloom").getCanonicalFile();
-            if(!received.isDirectory()&&!received.mkdirs())throw new IOException("接收目录不可用");
-            outbox=new File(getCacheDir(),"outbox").getCanonicalFile().toPath();
-            Files.createDirectories(outbox);
+            reason="无法创建应用的接收或缓存目录，请检查可用空间。";
+            File privateFiles=appRoot(getFilesDir());
+            received=receiveDirectory(privateFiles);
+            outbox=directory(appRoot(getCacheDir()),"outbox").toPath();
+            reason="无法读取本机配置，请重试。";
             String generated="手机-"+UUID.randomUUID().toString().substring(0,5);
             SharedPreferences prefs=getSharedPreferences("profile",MODE_PRIVATE);
             String name=prefs.getString("name",generated);
@@ -232,16 +296,25 @@ public final class BridgeService extends Service {
                 deviceId=String.valueOf(100000000+new java.security.SecureRandom().nextInt(900000000));
             prefs.edit().putString("name",name).putString("deviceId",deviceId).apply();
             synchronized(NATIVE){
-                nativeInit(name,received.getAbsolutePath(),prefs.getBoolean("encrypted",false));
+                reason="连接组件初始化失败，请检查安装包和存储空间。";
+                boolean encrypted=prefs.getBoolean("encrypted",false);
+                try{nativeInit(name,received.getAbsolutePath(),privateFiles.getAbsolutePath(),encrypted);}
+                catch(IllegalStateException e){
+                    // Only nativeInit supplies a sanitized, user-facing message.
+                    if(e.getMessage()!=null&&!e.getMessage().isEmpty())reason=e.getMessage();
+                    throw e;
+                }
                 initialized=true;
                 nativeAction(command("deviceId",0,0,deviceId,false).toString());
+                new JSONObject(nativeSnapshot()).getJSONObject("link");
                 alive=true;active=this;
             }
             files.execute(this::removeOldStaging);
             acquireDiscovery();
+            state=State.RUNNING;
             MAIN.post(statusTick);
         }catch(LinkageError|IOException|RuntimeException|JSONException e){
-            Toast.makeText(this,"无法启动连屿，请检查安装包、存储空间和前台服务权限",Toast.LENGTH_LONG).show();
+            failed(reason);
             stopSelf();
         }
     }
@@ -256,7 +329,10 @@ public final class BridgeService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent,int flags,int id){
-        if(intent!=null && EXIT.equals(intent.getAction()))stopSelf();
+        if(intent!=null && EXIT.equals(intent.getAction())){
+            state=State.EXITED;
+            stopSelf();
+        }
         return START_NOT_STICKY;
     }
     @Override public IBinder onBind(Intent i){return null;}
@@ -266,11 +342,18 @@ public final class BridgeService extends Service {
         PhoneHost.cancel();
         synchronized(NATIVE){
             alive=false;
-            if(active==this)active=null;
-            stopped=true;
-            if(initialized){nativeStop();initialized=false;}
+            if(active==this){
+                active=null;
+                if(state==State.RUNNING)failed("连接服务意外停止，原会话已结束。");
+            }
+            if(initialized){
+                initialized=false;
+                try{nativeStop();}catch(RuntimeException|LinkageError ignored){}
+            }
         }
-        if(multicast!=null&&multicast.isHeld())multicast.release();
+        try{if(multicast!=null&&multicast.isHeld())multicast.release();}
+        catch(RuntimeException ignored){}
+        bookIo.shutdown();
         files.shutdownNow();
         // Only directories created by this service for staging may be removed.
         List<Path> cleanup;
@@ -278,7 +361,7 @@ public final class BridgeService extends Service {
         if(!cleanup.isEmpty())new Thread(()->{
             for(Path batch:cleanup)removeBatch(batch);
         },"linkloom-file-cleanup").start();
-        LinkWidget.update(this,"轻触打开");
+        try{LinkWidget.update(this,"轻触打开");}catch(RuntimeException ignored){}
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
@@ -291,6 +374,8 @@ public final class BridgeService extends Service {
         if(!"ready".equals(phase))return "等待连接";
         JSONObject incoming=m.optJSONObject("incoming"),outgoing=m.optJSONObject("outgoing");
         if(incoming!=null&&"wait".equals(incoming.optString("phase")))return "收到文件请求";
+        JSONObject extra=link.optJSONObject("extra");
+        if(extra!=null&&extra.optJSONObject("pick")!=null)return "对方申请共享文件，请确认";
         JSONObject k=m.optJSONObject("sharing");
         if(k!=null){
             if("phone".equals(k.optString("side"))){
@@ -356,13 +441,18 @@ public final class BridgeService extends Service {
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        s.pickerSid=s.renderedSid;
         try{a.startActivityForResult(i,PICK);}
-        catch(ActivityNotFoundException e){s.notice("未找到系统文件选择器");}
+        catch(ActivityNotFoundException e){s.pickerSid=-1;s.notice("未找到系统文件选择器");}
     }
     public static void result(Activity a,int requestCode,int resultCode,Intent data){
-        if(requestCode!=PICK ||resultCode!=Activity.RESULT_OK || data==null)return;
+        if(requestCode!=PICK)return;
         BridgeService s=active;
         if(s==null||!s.alive)return;
+        long sid=s.pickerSid;
+        s.pickerSid=-1;
+        if(resultCode!=Activity.RESULT_OK||data==null)return;
+        if(sid<0||sid!=s.renderedSid){s.notice("连接已更换，请重新选择文件");return;}
         LinkedHashSet<Uri> selection=new LinkedHashSet<>();
         ClipData many=data.getClipData();
         if(many!=null){
@@ -374,7 +464,6 @@ public final class BridgeService extends Service {
         }
         if(selection.isEmpty()||!s.staging.compareAndSet(false,true))return;
         s.queueObserved=false;
-        long sid=s.renderedSid;
         s.files.execute(()->s.prepare(selection,sid));
     }
 

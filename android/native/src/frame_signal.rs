@@ -1,7 +1,7 @@
 //! Wake an Android decoder when its single-frame mailbox changes.
 //! The short signal lock never covers model traversal, JNI or decoding.
 use std::{
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 
@@ -28,16 +28,21 @@ impl Pulse {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A failed viewer must not prevent shutdown or a new Activity.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn begin(&self) -> i64 {
-        let mut state = self.state.lock().unwrap();
-        state.next = state.next.checked_add(1).expect("viewer ticket exhausted");
+        let mut state = self.lock();
+        state.next = state.next.checked_add(1).unwrap_or(1);
         state.ticket = state.next;
         self.changed.notify_all();
         state.ticket
     }
 
     pub(crate) fn end(&self, ticket: Option<i64>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         if ticket.is_none_or(|i| i == state.ticket) {
             state.ticket = 0;
             self.changed.notify_all();
@@ -45,7 +50,7 @@ impl Pulse {
     }
 
     pub(crate) fn posted(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         if state.ticket != 0 {
             state.revision = state.revision.wrapping_add(1);
             self.changed.notify_all();
@@ -53,23 +58,27 @@ impl Pulse {
     }
 
     pub(crate) fn revision(&self, ticket: i64) -> Option<u64> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         (ticket > 0 && state.ticket == ticket).then_some(state.revision)
     }
 
     pub(crate) fn pop<T>(&self, ticket: i64, slot: &mut Option<T>) -> Option<Option<T>> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         // Never let an old Activity steal the next Activity's frame.
         (ticket > 0 && ticket == state.ticket).then(|| slot.take())
     }
 
     pub(crate) fn wait_after(&self, ticket: i64, revision: u64, deadline: Instant) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         while ticket > 0 && state.ticket == ticket && state.revision == revision {
             let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            state = self.changed.wait_timeout(state, wait).unwrap().0;
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         ticket > 0 && state.ticket == ticket
     }
@@ -79,6 +88,21 @@ impl Pulse {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn failed_viewer_does_not_poison_next_activity() {
+        let pulse = Pulse::new();
+        let old = pulse.begin();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = pulse.lock();
+            panic!("old viewer failed");
+        });
+        pulse.end(None);
+        let next = pulse.begin();
+        assert_ne!(old, next);
+        pulse.end(Some(old));
+        assert!(pulse.revision(next).is_some());
+    }
 
     #[test]
     fn dispatch_generation_and_latest_slot() {

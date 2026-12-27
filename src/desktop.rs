@@ -44,6 +44,18 @@ struct Action {
     ok: bool,
     sid: u32,
 }
+pub(crate) fn edit_queue(m: &mut Model, clear: bool, id: u32) -> Result<()> {
+    ensure!(m.outgoing.is_none(), "发送中不能更改队列");
+    ensure!(m.link.extra.published == 0, "请先撤回共享文件列表");
+    if clear {
+        m.clear();
+    } else if (id as usize) < m.queue.len() {
+        let path = m.paths.remove(id as usize);
+        m.queue.remove(id as usize);
+        m.packs.retain(|tmp| !path.starts_with(tmp.path()));
+    }
+    Ok(())
+}
 fn add(app: &Shared, paths: Vec<PathBuf>) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -76,11 +88,49 @@ fn add(app: &Shared, paths: Vec<PathBuf>) -> Result<()> {
 }
 fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
     match a.op.as_str() {
+        "bookSave" | "bookRemove" | "bookReload" => {
+            let draft = if a.op == "bookSave" {
+                Some(serde_json::from_str::<crate::address_book::Draft>(&a.value)
+                    .context("设备地址或格式无效")?)
+            } else {
+                None
+            };
+            let mut m = app.lock().unwrap();
+            ensure!(!m.stopped && !m.mini && m.sid == a.sid && m.sharing.is_none()
+                    && m.unattended_seconds == 0,
+                    "请先结束共享并关闭临时无人值守，再修改本机设备簿");
+            ensure!(!m.book_busy, "设备簿正在处理，请稍后再试");
+            let mut book = m.book.clone();
+            let app = app.clone();
+            m.book_busy = true;
+            thread::Builder::new().name("address-book".into()).spawn(move || {
+                let result = if let Some(draft) = draft {
+                    book.save(a.id, draft).map(|_| "已保存到本机设备簿")
+                } else if a.op == "bookRemove" {
+                    book.remove(a.id).map(|_| "已移除本机收藏")
+                } else {
+                    book.reload().map(|_| "已重新读取本机设备簿")
+                };
+                let mut m = app.lock().unwrap();
+                m.book_busy = false;
+                m.book = book;
+                m.note(result.map(str::to_owned).unwrap_or_else(|reason| reason.to_string()));
+            }).inspect_err(|_| m.book_busy = false)?;
+        }
         "accountLogin" | "accountRefresh" | "accountLogout" => {
             crate::account::action(app, &a.op, a.sid, a.value, a.extra, a.pin)?;
         }
         "udpStun" => {
             crate::udp_session::configure(&mut app.lock().unwrap(), a.sid, &a.value)?;
+        }
+        "screenSelect" => {
+            let mut m = app.lock().unwrap();
+            ensure!(!m.stopped && !m.mini && m.sid == a.sid && m.sharing.is_none() &&
+                    m.unattended_seconds == 0, "请先停止共享并撤销临时无人值守");
+            ensure!(a.value.is_empty() || m.screens.iter().any(|s| s.id == a.value),
+                    "显示器已断开，请重新选择");
+            m.screen_selection = a.value;
+            m.note("已更新本次运行的共享屏幕；尚未开始共享");
         }
         "diagnose" | "firewall" => {
             {
@@ -140,15 +190,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         }
         "unpack" => app.lock().unwrap().pack_stop.store(true, Ordering::Relaxed),
         "remove" | "clear" => {
-            let mut m = app.lock().unwrap();
-            ensure!(m.outgoing.is_none(), "发送中不能更改队列");
-            if a.op == "clear" {
-                m.clear();
-            } else if (a.id as usize) < m.queue.len() {
-                let path = m.paths.remove(a.id as usize);
-                m.queue.remove(a.id as usize);
-                m.packs.retain(|tmp| !path.starts_with(tmp.path()));
-            }
+            edit_queue(&mut app.lock().unwrap(), a.op == "clear", a.id)?;
         }
         "open" => {
             let dir = app.lock().unwrap().config.dir.clone();
@@ -223,6 +265,8 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             let m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "switchDisplay" =>
+                    crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "quit" => m.link.cancel.store(true, Ordering::Release),
                 "confirm" => m.command(Cmd::Confirm)?,
                 "send" => m.command(Cmd::Send)?,
@@ -383,18 +427,112 @@ fn native_ui_smoke() -> Result<()> {
         encrypted: false,
         side: default_side(),
     });
-    let state = serde_json::to_string(&*state.lock().unwrap())?;
+    let initial_state = serde_json::to_string(&*state.lock().unwrap())?;
+    let ready_state = {
+        let mut m = state.lock().unwrap();
+        m.sid = 1;
+        m.link.phase = "ready";
+        m.link.peer = "Peer".into();
+        m.link.addr = "127.0.0.1".into();
+        m.link.route = "直连".into();
+        m.link.encrypted = true;
+        m.link.confirmed = true;
+        m.link.extra.caps = crate::features::Capabilities {
+            chat: true,
+            shelf: true,
+            desktop: true,
+            viewer: true,
+        };
+        m.link.extra.published = 1;
+        m.link.extra.remote_id = 2;
+        m.link.extra.remote = vec![crate::files::Item {
+            name: "doc.txt".into(),
+            size: 42,
+        }];
+        m.link.extra.messages.push_back(crate::features::Line {
+            mine: false,
+            text: "hello".into(),
+        });
+        serde_json::to_string(&*m)?
+    };
+    let viewer_state = {
+        let mut m = state.lock().unwrap();
+        m.sharing = Some(Sharing {
+            id: 1,
+            phase: "sending",
+            side: "view".into(),
+            touch: false,
+        });
+        m.link.extra.view = crate::features::View {
+            quality: crate::video::Quality::Balanced,
+            displays: vec!["Display 1".into(), "Display 2".into()],
+            current: 0,
+            requested: String::new(),
+        };
+        serde_json::to_string(&*m)?
+    };
     let mut ok = false;
+    let mut js_error = None;
     let end = Instant::now() + Duration::from_secs(10);
     events.run_return(|e,_,control|{
         if let Event::UserEvent(s)=e {
             if s=="ready"{
-                let _=view.evaluate_script(&format!("window.sync({state}); if (document.querySelectorAll('.grid article').length===2) window.ipc.postMessage('rendered')"));
+                let script = format!(
+                    r#"(() => {{
+                        window.__smokeErrors = [];
+                        window.addEventListener('error', e => window.__smokeErrors.push(e.message || String(e)));
+                        window.addEventListener('unhandledrejection', e => window.__smokeErrors.push(String(e.reason)));
+                        try {{
+                            window.sync({initial_state});
+                            if (document.querySelectorAll('.grid article').length !== 2) {{
+                                throw new Error('expected 2 initial grid articles');
+                            }}
+                            window.sync({ready_state});
+                            const chat = document.querySelector('.chatCard');
+                            const shelf = document.querySelector('.shelfCard');
+                            const chatInput = document.querySelector('#chatInput');
+                            if (!chat || !shelf || !chatInput) {{
+                                throw new Error('missing ready chat/shelf DOM');
+                            }}
+                            if (!shelf.textContent.includes('doc.txt') || !chat.textContent.includes('hello')) {{
+                                throw new Error('missing shelf item or chat message');
+                            }}
+                            window.sync({viewer_state});
+                            setTimeout(() => {{
+                                try {{
+                                    const viewer = document.querySelector('#viewer');
+                                    const quality = document.querySelector('#viewerQuality .qualityGroup');
+                                    const display = document.querySelector('#remoteDisplay');
+                                    const direct = document.querySelector('#directText');
+                                    const directRow = document.querySelector('#viewerDirect');
+                                    if (!viewer || !quality || !display || !direct || !directRow || directRow.hidden) {{
+                                        throw new Error('missing live remote viewer controls');
+                                    }}
+                                    if (window.__smokeErrors.length) {{
+                                        throw new Error('JS errors: ' + window.__smokeErrors.join('; '));
+                                    }}
+                                    window.ipc.postMessage('rendered');
+                                }} catch (err) {{
+                                    window.ipc.postMessage('error:' + (err && err.stack ? err.stack : err));
+                                }}
+                            }}, 50);
+                        }} catch (err) {{
+                            window.ipc.postMessage('error:' + (err && err.stack ? err.stack : err));
+                        }}
+                    }})()"#
+                );
+                let _=view.evaluate_script(&script);
             }else if s=="rendered"{ok=true;}
+            else if let Some(msg) = s.strip_prefix("error:") {
+                js_error = Some(msg.to_owned());
+            }
         }
-        *control=if ok || Instant::now()>=end{ControlFlow::Exit}else{ControlFlow::WaitUntil(end)};
+        *control=if ok || js_error.is_some() || Instant::now()>=end{ControlFlow::Exit}else{ControlFlow::WaitUntil(end)};
     });
-    ensure!(ok, "WebView2 did not render the two file panels");
+    if let Some(err) = js_error {
+        bail!("WebView2 smoke failed: {err}");
+    }
+    ensure!(ok, "WebView2 did not render the expected UI states");
     Ok(())
 }
 
@@ -468,11 +606,16 @@ pub fn run() -> Result<()> {
         .build(&event_loop)?;
     let app = Model::new(Config::load());
     app.lock().unwrap().config.save()?;
-    app.lock().unwrap().device_id = load_device_id(&data_dir())?;
+    {
+        let mut m = app.lock().unwrap();
+        let storage = data_dir();
+        m.device_id = load_device_id(&storage)?;
+        m.book = crate::address_book::Book::open(storage.join("address-book.json"));
+    }
     let mut context = WebContext::new(Some(data_dir().join("WebView")));
     let view = ui_builder(&mut context)
         .with_ipc_handler(move |req| {
-            if req.body().len() <= 2048 {
+            if req.body().len() <= 4096 {
                 let _ = proxy.send_event(Ui::Action(req.body().clone()));
             }
         })
@@ -499,6 +642,7 @@ pub fn run() -> Result<()> {
     let mut initialized = false;
     let mut full = None;
     let mut next = Instant::now();
+    let mut next_screen_scan = next;
     event_loop.run(move |event, _, control| {
         let _keep_context = &context;
         match event {
@@ -562,6 +706,17 @@ pub fn run() -> Result<()> {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(130);
             if initialized {
+                if Instant::now() >= next_screen_scan {
+                    next_screen_scan = Instant::now() + Duration::from_secs(1);
+                    let should_scan = {
+                        let m = app.lock().unwrap();
+                        !m.mini && m.sharing.as_ref().is_none_or(|s| s.phase == "offer")
+                    };
+                    if should_scan {
+                        let screens = crate::screen::choices();
+                        app.lock().unwrap().screens = screens;
+                    }
+                }
                 let mut m = app.lock().unwrap();
                 let notice = m.link.phase == "verify" && !m.link.confirmed
                     || m.sharing.as_ref().is_some_and(|k| k.phase == "offer")
@@ -569,7 +724,8 @@ pub fn run() -> Result<()> {
                         && m.sharing
                             .as_ref()
                             .is_some_and(|k| k.phase == "receiving" && k.side == "view"))
-                    || m.incoming.as_ref().is_some_and(|j| j.phase == "wait");
+                    || m.incoming.as_ref().is_some_and(|j| j.phase == "wait")
+                    || m.link.extra.pick.is_some();
                 let state = serde_json::to_string(&*m).unwrap();
                 let frame = m.frame.take();
                 drop(m);

@@ -1,6 +1,5 @@
 //! One consented keyboard/mouse session. No hooks or background input capture.
 use anyhow::{bail, ensure, Result};
-use serde::{Deserialize, Serialize};
 use std::{
     mem::size_of,
     ptr::null_mut,
@@ -26,25 +25,10 @@ use windows_sys::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Button {
-    Left,
-    Middle,
-    Right,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum InputEvent {
-    Begin,
-    Point { x: u16, y: u16 },
-    Release,
-    Move { dx: i16, dy: i16 },
-    Wheel { delta: i16, horizontal: bool },
-    Mouse { button: Button, down: bool },
-    Key { vk: u16, extended: bool, down: bool },
-}
+// Share the wire-only types and text validation with the Android controller.
+#[path = "../android/native/src/input.rs"]
+mod protocol;
+pub use protocol::{Button, InputEvent};
 
 // Reserve Esc and Windows keys locally. Never pass through arbitrary scan codes,
 // Unicode packets, mouse flags or power/media controls from the wire.
@@ -624,6 +608,28 @@ fn inject(input: INPUT) -> Result<()> {
     Ok(())
 }
 
+// Only text crosses the wire. Windows packets, including surrogate pairs, are
+// generated locally; no virtual key, arbitrary flags or clipboard access.
+fn unicode_packets(text: &str) -> Result<Vec<INPUT>> {
+    ensure!(protocol::valid_unicode(text), "无效的远程输入文字");
+    let mut packets = Vec::with_capacity(text.encode_utf16().count() * 2);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            packets.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    Ok(packets)
+}
+
 impl Held {
     fn input(self, down: bool) -> INPUT {
         match self {
@@ -661,7 +667,7 @@ impl Held {
 pub struct Injector {
     back: Direction,
     mobile: bool,
-    view: bool,
+    view: Option<crate::screen::Target>,
     crossed: bool,
     started: bool,
     held: Vec<Held>,
@@ -672,11 +678,17 @@ impl Injector {
         Self {
             back: Direction::from_side(side).opposite(),
             mobile: side == "mobile",
-            view: side == "view",
+            view: None,
             crossed: false,
             started: false,
             held: Vec::new(),
         }
+    }
+
+    pub fn view(target: crate::screen::Target) -> Self {
+        let mut view = Self::new("view");
+        view.view = Some(target);
+        view
     }
 
     pub fn crossed_back(&self) -> bool {
@@ -706,15 +718,37 @@ impl Injector {
             self.started != matches!(event, InputEvent::Begin),
             "键鼠会话状态错误"
         );
+        if let Some(screen) = self.view.as_ref() {
+            // Guard the input path as well as the capture thread; stale
+            // frames must not move the pointer on a replacement display.
+            screen.validate()?;
+            if !cfg!(test)
+                && matches!(
+                    &event,
+                    InputEvent::Mouse { down: true, .. } | InputEvent::Wheel { .. }
+                )
+            {
+                let mut at = POINT::default();
+                ensure!(
+                    unsafe { GetPhysicalCursorPos(&mut at) } != 0,
+                    "无法读取当前桌面的指针位置"
+                );
+                if !screen.contains(at) {
+                    // The local owner may have moved the pointer off the
+                    // selected display. Ignore clicks until a new point.
+                    return Ok(true);
+                }
+            }
+        }
         match event {
             InputEvent::Begin => {
-                if !self.mobile && !self.view {
+                if !self.mobile && self.view.is_none() {
                     warp(self.back.inset(bounds()?, cursor()?))?;
                 }
                 self.started = true;
             }
             InputEvent::Move { dx, dy } => {
-                ensure!(!self.view, "远程桌面仅使用主屏坐标");
+                ensure!(self.view.is_none(), "远程桌面仅使用当前共享显示器的坐标");
                 if !self.mobile && self.back.outward(bounds()?, cursor()?, dx, dy) {
                     self.crossed = true;
                     return Ok(false);
@@ -727,13 +761,19 @@ impl Injector {
                 ))?;
             }
             InputEvent::Point { x, y } => {
-                ensure!(self.view, "非远程桌面会话");
-                inject(mouse(
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    x.into(),
-                    y.into(),
-                    0,
-                ))?;
+                let screen = self
+                    .view
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("非远程桌面会话"))?;
+                let pt = screen.point(x, y);
+                // Use exact physical pixels. Virtual-desktop normalization
+                // would round twice and could land on an adjacent monitor.
+                if !cfg!(test) {
+                    ensure!(
+                        unsafe { SetPhysicalCursorPos(pt.x, pt.y) } != 0,
+                        "无法移动所选显示器上的指针"
+                    );
+                }
             }
             InputEvent::Release => {
                 while let Some(key) = self.held.pop() {
@@ -743,6 +783,27 @@ impl Injector {
             InputEvent::Key { vk, extended, down } => {
                 ensure!(allowed(vk), "按键不在支持范围内");
                 self.press(Held::Key(vk, extended), down)?;
+            }
+            InputEvent::Unicode(text) => {
+                // Session begin, unlocked desktop and display identity were
+                // checked above. Never mix text with a held shortcut or drag.
+                ensure!(self.view.is_some(), "仅远程桌面可输入文字");
+                ensure!(self.held.is_empty(), "请先松开远程键鼠");
+                let packets = unicode_packets(&text)?;
+                if !cfg!(test) {
+                    // One bounded batch avoids interleaving a surrogate pair.
+                    let n = unsafe {
+                        SendInput(
+                            packets.len() as u32,
+                            packets.as_ptr(),
+                            size_of::<INPUT>() as _,
+                        )
+                    } as usize;
+                    if n < packets.len() && n % 2 == 1 && crate::screen::require_desktop().is_ok() {
+                        let _ = inject(packets[n]); // best effort key-up only
+                    }
+                    ensure!(n == packets.len(), "Windows 未能完成文字输入，已停止远控");
+                }
             }
             InputEvent::Mouse { button, down } => self.press(Held::Mouse(button), down)?,
             InputEvent::Wheel { delta, horizontal } => {
@@ -760,6 +821,11 @@ impl Injector {
 
 impl Drop for Injector {
     fn drop(&mut self) {
+        if self.held.is_empty()
+            || self.view.is_some() && !cfg!(test) && crate::screen::require_desktop().is_err()
+        {
+            return;
+        }
         for &key in self.held.iter().rev() {
             let _ = inject(key.input(false));
         }
@@ -799,6 +865,67 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<InputEvent>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn unicode_wire_bounds_and_surrogate_packets() {
+        let event = InputEvent::Unicode("汉🦀".into());
+        assert_eq!(
+            serde_json::to_string(&event).unwrap(),
+            r#"{"unicode":"汉🦀"}"#
+        );
+        let packets = unicode_packets("汉🦀").unwrap();
+        assert_eq!(packets.len(), 6);
+        for (pair, unit) in packets.as_chunks::<2>().0.iter().zip([0x6c49, 0xd83e, 0xdd80]) {
+            for (event, flag) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+                assert_eq!(event.r#type, INPUT_KEYBOARD);
+                let key = unsafe { event.Anonymous.ki };
+                assert_eq!(
+                    (key.wVk, key.wScan, key.dwFlags),
+                    (0, unit, KEYEVENTF_UNICODE | flag)
+                );
+            }
+        }
+        let boundary = "🦀".repeat(128);
+        let wire = serde_json::to_string(&InputEvent::Unicode(boundary.clone())).unwrap();
+        assert!(matches!(serde_json::from_str(&wire), Ok(InputEvent::Unicode(s)) if s == boundary));
+        assert_eq!(unicode_packets(&boundary).unwrap().len(), 512);
+        for text in [
+            "",
+            "\0",
+            "a\tb",
+            "\r",
+            "\n",
+            "\u{85}",
+            "\u{2028}",
+            "\u{2029}",
+            &format!("{boundary}x"),
+        ] {
+            let wire = serde_json::to_string(&InputEvent::Unicode(text.into())).unwrap();
+            assert!(serde_json::from_str::<InputEvent>(&wire).is_err());
+            assert!(unicode_packets(text).is_err());
+        }
+    }
+
+    #[test]
+    fn unicode_requires_started_view_and_released_inputs() {
+        let text = || InputEvent::Unicode("测试".into());
+        let mut mobile = Injector::new("mobile");
+        assert!(mobile.apply(InputEvent::Begin).unwrap());
+        assert!(mobile.apply(text()).is_err());
+        let mut view = Injector::view(crate::screen::Target::resolve("").unwrap());
+        assert!(view.apply(text()).is_err());
+        assert!(view.apply(InputEvent::Begin).unwrap());
+        assert!(view
+            .apply(InputEvent::Key {
+                vk: VK_LCONTROL,
+                extended: false,
+                down: true
+            })
+            .unwrap());
+        assert!(view.apply(text()).is_err());
+        assert!(view.apply(InputEvent::Release).unwrap());
+        assert!(view.apply(text()).unwrap());
     }
 
     #[test]

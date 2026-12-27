@@ -554,9 +554,12 @@ fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result
     assert!(matches!(next()?, Msg::Confirm));
     wire.send(Msg::Confirm)?;
     wait(&pc, "phone confirmed", |m| m.link.phase == "ready")?;
+    // A v0.6 phone ignores the reserved stale receipt. It must not get
+    // Capabilities or any other new variant without probing back.
+    assert!(matches!(next()?, Msg::Saved(0)));
     phone.lock().unwrap().link.phase = "ready";
     let mut mobile = Kvm::default();
-    mobile.request(&phone, &wire, 1, "view".into())?;
+    mobile.request(&phone, &wire, 1, "view".into(), None)?;
     wait(&pc, "phone requesting screen", |m| {
         m.sharing
             .as_ref()
@@ -708,5 +711,567 @@ fn copy_needs_both_then_delivers_to_peer_without_erasing_manual_queue() -> Resul
         assert!(!sharing.note.1.contains("stale"));
         assert_eq!(sharing.sharing.as_ref().unwrap().side, "edge-bottom-right");
     }
+    Ok(())
+}
+
+fn wait_disconnected(app: &Shared, stage: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let m = app.lock().unwrap();
+            if m.link.phase.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{}: waiting for disconnect ({stage}), phase={}, note={}",
+                m.config.name,
+                m.link.phase,
+                m.note.1
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_raw_host(root: &Path, encrypted: bool, negotiate: bool) -> Result<(Shared, Wire)> {
+    use crate::{features::Capabilities, wire::Msg};
+    let host = Model::new(Config {
+        name: "Host".to_owned(),
+        dir: root.join("Host"),
+        visible: true,
+        side: crate::model::default_side(),
+        encrypted,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let socket = TcpStream::connect(listener.local_addr()?)?;
+    let (server, _) = listener.accept()?;
+    server.set_nonblocking(true)?;
+    direct(&host, server, false);
+    let wire = Wire::connect(socket, true, encrypted)?;
+    let next = || -> Result<Msg> {
+        loop {
+            let msg = wire.rx.recv_timeout(Duration::from_secs(3))?;
+            if !matches!(msg, Msg::Ping) {
+                return Ok(msg);
+            }
+        }
+    };
+    wire.send(Msg::Hello("Peer".into(), encrypted, false))?;
+    assert!(matches!(next()?, Msg::Hello(_, mode, false) if mode == encrypted));
+    wait(&host, "raw peer verify", |m| m.link.phase == "verify")?;
+    cmd(&host, Cmd::Confirm)?;
+    assert!(matches!(next()?, Msg::Confirm));
+    wire.send(Msg::Confirm)?;
+    wait(&host, "raw peer ready", |m| m.link.phase == "ready")?;
+    assert!(matches!(next()?, Msg::Saved(0)));
+    if negotiate {
+        wire.send(Msg::Saved(0))?;
+        assert!(matches!(next()?, Msg::Capabilities(c) if c.desktop && c.viewer));
+        wire.send(Msg::Capabilities(Capabilities::local(encrypted)))?;
+        wait(&host, "raw peer negotiated", |m| m.link.extra.caps.viewer)?;
+    }
+    Ok((host, wire))
+}
+
+#[test]
+fn negotiated_chat_and_file_shelf_preserve_queue_and_require_consent() -> Result<()> {
+    use crate::features::{self, Action};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let first = root.join("notes.txt");
+    let second = root.join("archive.bin");
+    let third = root.join("extra.txt");
+    let first_bytes = b"first-shelf-file".to_vec();
+    let second_bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(&first, &first_bytes)?;
+    fs::write(&second, &second_bytes)?;
+    fs::write(&third, b"extra")?;
+
+    // Unencrypted direct pair negotiates chat/desktop/viewer but never enables file shelf.
+    {
+        let clear = Pair::modes(&root.join("clear"), false, false, false)?;
+        clear.confirm()?;
+        for app in [&clear.a, &clear.b] {
+            wait(app, "clear caps negotiated", |m| m.link.extra.caps.chat)?;
+            let caps = app.lock().unwrap().link.extra.caps;
+            assert!(caps.chat && !caps.shelf && caps.desktop && caps.viewer);
+        }
+        clear.a.lock().unwrap().stage(vec![first.clone()])?;
+        cmd(&clear.a, Cmd::Extra(Action::Publish(true)))?;
+        cmd(&clear.a, Cmd::Extra(Action::Chat("clear-barrier".into())))?;
+        wait(&clear.b, "clear chat delivered", |m| {
+            m.link.extra.messages.len() == 1
+        })?;
+        assert_eq!(clear.a.lock().unwrap().link.extra.published, 0);
+        assert_eq!(clear.b.lock().unwrap().link.extra.remote_id, 0);
+        assert!(clear.b.lock().unwrap().link.extra.remote.is_empty());
+    }
+
+    // Encrypted loopback pair (via local relay / session::connect so disconnect resets Link).
+    let pair = Pair::start(&root.join("enc"), true)?;
+    pair.confirm()?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "encrypted caps negotiated", |m| m.link.extra.caps.chat)?;
+        let caps = app.lock().unwrap().link.extra.caps;
+        assert!(caps.chat && caps.shelf && caps.desktop && caps.viewer);
+    }
+
+    // Chat validation, boundary length (1024 ok, 1025 rejected), and bidirectional delivery.
+    {
+        let m = pair.a.lock().unwrap();
+        for bad in [" \t", "line\n2", "\u{202e}rtl", &"a".repeat(1025)] {
+            assert!(features::action(&m, "chat", 0, bad.to_owned(), false).is_err());
+        }
+    }
+    for bad in [" \t", "line\n2", "\u{202e}rtl", &"a".repeat(1025)] {
+        cmd(&pair.a, Cmd::Extra(Action::Chat(bad.to_owned())))?;
+    }
+    let max_line = "a".repeat(1024);
+    cmd(&pair.a, Cmd::Extra(Action::Chat("你好 Alpha".into())))?;
+    cmd(&pair.a, Cmd::Extra(Action::Chat(max_line.clone())))?;
+    wait(&pair.b, "two valid chats received", |m| {
+        m.link.extra.messages.len() == 2
+    })?;
+    cmd(&pair.b, Cmd::Extra(Action::Chat("收到 Beta".into())))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "three bidirectional chats", |m| {
+            m.link.extra.messages.len() == 3
+        })?;
+    }
+    {
+        let a = pair.a.lock().unwrap();
+        let a_msgs: Vec<_> = a
+            .link
+            .extra
+            .messages
+            .iter()
+            .map(|l| (l.mine, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            a_msgs,
+            vec![
+                (true, "你好 Alpha"),
+                (true, max_line.as_str()),
+                (false, "收到 Beta"),
+            ]
+        );
+        let b = pair.b.lock().unwrap();
+        let b_msgs: Vec<_> = b
+            .link
+            .extra
+            .messages
+            .iter()
+            .map(|l| (l.mine, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            b_msgs,
+            vec![
+                (false, "你好 Alpha"),
+                (false, max_line.as_str()),
+                (true, "收到 Beta"),
+            ]
+        );
+    }
+
+    // Host stages 2 files, publishes shelf, and locks queue mutations & full-queue send.
+    pair.a
+        .lock()
+        .unwrap()
+        .stage(vec![first.clone(), second.clone()])?;
+    cmd(&pair.a, Cmd::Extra(Action::Publish(true)))?;
+    wait(&pair.a, "host published shelf", |m| {
+        m.link.extra.published != 0
+    })?;
+    wait(&pair.b, "peer received shelf items", |m| {
+        m.link.extra.remote_id != 0 && m.link.extra.remote.len() == 2
+    })?;
+    let remote_id = pair.b.lock().unwrap().link.extra.remote_id;
+    assert_eq!(remote_id, pair.a.lock().unwrap().link.extra.published);
+    {
+        let m = pair.b.lock().unwrap();
+        assert_eq!(m.link.extra.remote[0].name, "notes.txt");
+        assert_eq!(m.link.extra.remote[0].size, first_bytes.len() as u64);
+        assert_eq!(m.link.extra.remote[1].name, "archive.bin");
+        assert_eq!(m.link.extra.remote[1].size, second_bytes.len() as u64);
+    }
+    {
+        let mut m = pair.a.lock().unwrap();
+        assert!(m.stage(vec![third.clone()]).is_err());
+        assert!(crate::desktop::edit_queue(&mut m, true, 0).is_err());
+        assert!(crate::desktop::edit_queue(&mut m, false, 0).is_err());
+        assert_eq!(m.queue.len(), 2);
+    }
+    cmd(&pair.a, Cmd::Send)?;
+    wait(&pair.a, "full-queue send refused while published", |m| {
+        m.note.1.contains("请先撤回共享文件列表")
+    })?;
+    assert!(pair.a.lock().unwrap().outgoing.is_none());
+    assert!(pair.b.lock().unwrap().incoming.is_none());
+
+    // Peer fetches slot 1 -> host denies -> peer waiting returns to 0 with no incoming offer.
+    cmd(&pair.b, Cmd::Extra(Action::Fetch(remote_id, 1)))?;
+    wait(&pair.b, "peer waiting for denied fetch", |m| {
+        m.link.extra.waiting != 0
+    })?;
+    wait(&pair.a, "host received fetch pick", |m| {
+        m.link.extra.pick.is_some()
+    })?;
+    let denied_pick = pair.a.lock().unwrap().link.extra.pick.unwrap();
+    assert_eq!(denied_pick.slot, 1);
+    cmd(
+        &pair.a,
+        Cmd::Extra(Action::AnswerFetch(denied_pick.id, false)),
+    )?;
+    wait(&pair.a, "host cleared denied pick", |m| {
+        m.link.extra.pick.is_none()
+    })?;
+    wait(&pair.b, "peer saw fetch denial", |m| {
+        m.link.extra.waiting == 0
+    })?;
+    assert!(pair.b.lock().unwrap().incoming.is_none());
+    assert!(pair.a.lock().unwrap().outgoing.is_none());
+
+    // Peer fetches slot 1 again -> host approves -> single-file Offer -> queue preserved!
+    cmd(&pair.b, Cmd::Extra(Action::Fetch(remote_id, 1)))?;
+    wait(&pair.a, "host received approved fetch pick", |m| {
+        m.link.extra.pick.is_some()
+    })?;
+    let approved_pick = pair.a.lock().unwrap().link.extra.pick.unwrap();
+    assert_eq!(approved_pick.slot, 1);
+    assert_ne!(approved_pick.id, denied_pick.id);
+    // Stale request ID must not approve the fresh fetch.
+    cmd(
+        &pair.a,
+        Cmd::Extra(Action::AnswerFetch(denied_pick.id, true)),
+    )?;
+    cmd(
+        &pair.a,
+        Cmd::Extra(Action::AnswerFetch(approved_pick.id, true)),
+    )?;
+    let offer_id = offer(&pair.b)?;
+    {
+        let m = pair.b.lock().unwrap();
+        let job = m.incoming.as_ref().unwrap();
+        assert_eq!(job.items.len(), 1);
+        assert_eq!(job.items[0].name, "archive.bin");
+        assert_eq!(job.items[0].size, second_bytes.len() as u64);
+        assert_eq!(m.link.extra.waiting, 0);
+    }
+    cmd(&pair.b, Cmd::Reply(offer_id, true))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "shelf file transfer completed", |m| {
+            m.history.len() == 1
+        })?;
+        let m = app.lock().unwrap();
+        assert_eq!(m.history[0].result, "完成");
+        assert!(m.incoming.is_none() && m.outgoing.is_none());
+    }
+    assert_eq!(fs::read(root.join("enc/Beta/archive.bin"))?, second_bytes);
+    assert!(!root.join("enc/Beta/notes.txt").exists());
+    {
+        let m = pair.a.lock().unwrap();
+        assert_eq!(m.queue.len(), 2);
+        assert_eq!(m.queue[0].name, "notes.txt");
+        assert_eq!(m.queue[1].name, "archive.bin");
+        assert_eq!(m.link.extra.published, remote_id);
+    }
+
+    // Peer fetches slot 0 -> host withdraws shelf while pending -> explicit rejection + empty shelf.
+    cmd(&pair.b, Cmd::Extra(Action::Fetch(remote_id, 0)))?;
+    wait(&pair.b, "peer waiting for slot 0", |m| {
+        m.link.extra.waiting != 0
+    })?;
+    wait(&pair.a, "host received slot 0 pick", |m| {
+        m.link.extra.pick.is_some_and(|p| p.slot == 0)
+    })?;
+    let prev_note_seq = pair.b.lock().unwrap().note.0;
+    cmd(&pair.a, Cmd::Extra(Action::Publish(false)))?;
+    wait(&pair.a, "host withdrew shelf", |m| {
+        m.link.extra.published == 0 && m.link.extra.pick.is_none()
+    })?;
+    wait(&pair.b, "peer saw withdrawal and fetch rejection", |m| {
+        m.link.extra.waiting == 0
+            && m.link.extra.remote_id == 0
+            && m.link.extra.remote.is_empty()
+    })?;
+    {
+        let m = pair.b.lock().unwrap();
+        assert!(m.incoming.is_none());
+        assert!(m.note.0 > prev_note_seq);
+        assert!(
+            m.note.1.contains("取件未获同意"),
+            "expected explicit FetchResult rejection notice, got: {}",
+            m.note.1
+        );
+    }
+
+    // Disconnecting resets chat history, shelf state, and capabilities on both peers.
+    pair.a
+        .lock()
+        .unwrap()
+        .link
+        .cancel
+        .store(true, Ordering::Release);
+    for app in [&pair.a, &pair.b] {
+        wait_disconnected(app, "chat and shelf reset")?;
+        let m = app.lock().unwrap();
+        assert!(m.link.extra.messages.is_empty());
+        assert_eq!(m.link.extra.published, 0);
+        assert_eq!(m.link.extra.remote_id, 0);
+        assert!(m.link.extra.remote.is_empty());
+        assert_eq!(m.link.extra.waiting, 0);
+        assert!(m.link.extra.pick.is_none());
+        assert!(!m.link.extra.caps.chat && !m.link.extra.caps.shelf);
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
+    use crate::{features::Action, input::InputEvent, video::Quality, wire::Msg};
+
+    let tmp = tempfile::tempdir()?;
+    let expected_displays: Vec<String> = crate::screen::choices()
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+    assert_eq!(expected_displays.len(), 2);
+
+    let pair = Pair::modes(&tmp.path().join("pair"), false, true, true)?;
+    pair.confirm()?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "caps negotiated", |m| {
+            m.link.extra.caps.desktop && m.link.extra.caps.viewer
+        })?;
+    }
+
+    // Start view session and verify host advertises both synthetic monitors with current == 0.
+    cmd(&pair.a, Cmd::Request("view".into()))?;
+    wait(&pair.b, "initial view offer", |m| {
+        m.sharing
+            .as_ref()
+            .is_some_and(|s| s.phase == "offer" && s.side == "view")
+    })?;
+    let id = {
+        let m = pair.b.lock().unwrap();
+        assert!(m.link.extra.view.requested.is_empty());
+        m.sharing.as_ref().unwrap().id
+    };
+    cmd(&pair.b, Cmd::Permit(id, true))?;
+    wait(&pair.a, "initial displays and frame", |m| {
+        m.frame.is_some()
+            && m.link.extra.view.displays == expected_displays
+            && m.link.extra.view.current == 0
+    })?;
+
+    // Quality change propagates to both viewer and host.
+    cmd(&pair.a, Cmd::Extra(Action::Quality(id, Quality::Sharp)))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "quality changed to Sharp", |m| {
+            m.link.extra.view.quality == Quality::Sharp
+        })?;
+    }
+
+    // Unicode input on negotiated session stays healthy and keeps streaming frames.
+    pair.a.lock().unwrap().frame = None;
+    cmd(
+        &pair.a,
+        Cmd::ViewInput(id, InputEvent::Unicode("你好🙂".into())),
+    )?;
+    cmd(&pair.a, Cmd::Extra(Action::Chat("unicode-barrier".into())))?;
+    wait(&pair.b, "host processed Unicode input", |m| {
+        m.link
+            .extra
+            .messages
+            .back()
+            .is_some_and(|l| l.text == "unicode-barrier")
+    })?;
+    wait(&pair.a, "frames continue after Unicode input", |m| {
+        m.frame.is_some()
+    })?;
+    assert_eq!(
+        pair.b.lock().unwrap().sharing.as_ref().unwrap().phase,
+        "receiving"
+    );
+
+    // Display switch stops old stream, shows exact requested monitor label on host consent modal,
+    // rejects stale Permit(id, true), and clears view.requested + updates Displays on Permit(new_id, true).
+    cmd(&pair.a, Cmd::Extra(Action::Switch(id, 1)))?;
+    wait(&pair.b, "host display switch offer", |m| {
+        m.sharing
+            .as_ref()
+            .is_some_and(|s| s.id != id && s.phase == "offer" && s.side == "view")
+    })?;
+    let new_id = {
+        let m = pair.b.lock().unwrap();
+        assert_eq!(m.link.extra.view.requested, expected_displays[1]);
+        m.sharing.as_ref().unwrap().id
+    };
+    assert_ne!(new_id, id);
+    wait(&pair.a, "viewer awaiting switched display", |m| {
+        m.sharing
+            .as_ref()
+            .is_some_and(|s| s.id == new_id && s.phase == "asking")
+    })?;
+    assert!(pair.a.lock().unwrap().frame.is_none());
+
+    // Stale permission for the prior stream ID must not approve the switch.
+    cmd(&pair.b, Cmd::Permit(id, true))?;
+    cmd(
+        &pair.b,
+        Cmd::Extra(Action::Chat("stale-permit-barrier".into())),
+    )?;
+    wait(&pair.a, "stale permit barrier", |m| {
+        m.link
+            .extra
+            .messages
+            .back()
+            .is_some_and(|l| l.text == "stale-permit-barrier")
+    })?;
+    {
+        let host = pair.b.lock().unwrap();
+        assert_eq!(host.sharing.as_ref().unwrap().phase, "offer");
+        assert_eq!(host.link.extra.view.requested, expected_displays[1]);
+        let viewer = pair.a.lock().unwrap();
+        assert_eq!(viewer.sharing.as_ref().unwrap().phase, "asking");
+        assert!(viewer.frame.is_none());
+    }
+
+    cmd(&pair.b, Cmd::Permit(new_id, true))?;
+    wait(&pair.b, "host receiving switched display", |m| {
+        m.sharing
+            .as_ref()
+            .is_some_and(|s| s.id == new_id && s.phase == "receiving")
+    })?;
+    assert!(pair.b.lock().unwrap().link.extra.view.requested.is_empty());
+    wait(&pair.a, "viewer streaming switched display", |m| {
+        m.frame.is_some()
+            && m.sharing
+                .as_ref()
+                .is_some_and(|s| s.id == new_id && s.phase == "sending")
+            && m.link.extra.view.displays == expected_displays
+            && m.link.extra.view.current == 1
+    })?;
+
+    cmd(&pair.b, Cmd::Stop(new_id))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "stopped before unattended check", |m| {
+            m.sharing.is_none()
+        })?;
+    }
+
+    // Under temporary unattended lease, Displays are never advertised to the viewer.
+    cmd(&pair.b, Cmd::Unattended(true))?;
+    wait(&pair.b, "unattended lease armed", |m| {
+        m.unattended_seconds > 0
+    })?;
+    cmd(&pair.a, Cmd::Request("view".into()))?;
+    wait(&pair.a, "unattended view frame", |m| m.frame.is_some())?;
+    let unattended_id = pair.a.lock().unwrap().sharing.as_ref().unwrap().id;
+    cmd(
+        &pair.b,
+        Cmd::Extra(Action::Chat("unattended-displays-barrier".into())),
+    )?;
+    wait(&pair.a, "unattended displays barrier", |m| {
+        m.link
+            .extra
+            .messages
+            .back()
+            .is_some_and(|l| l.text == "unattended-displays-barrier")
+    })?;
+    assert!(pair.a.lock().unwrap().link.extra.view.displays.is_empty());
+    cmd(&pair.a, Cmd::Extra(Action::Switch(unattended_id, 1)))?;
+    cmd(
+        &pair.a,
+        Cmd::Extra(Action::Chat("unattended-switch-barrier".into())),
+    )?;
+    wait(&pair.b, "unattended switch barrier", |m| {
+        m.link
+            .extra
+            .messages
+            .back()
+            .is_some_and(|l| l.text == "unattended-switch-barrier")
+    })?;
+    assert_eq!(
+        pair.b.lock().unwrap().sharing.as_ref().unwrap().id,
+        unattended_id
+    );
+    assert_eq!(
+        pair.b.lock().unwrap().sharing.as_ref().unwrap().phase,
+        "receiving"
+    );
+
+    // A raw negotiated peer sending SwitchDisplay during an unattended lease is explicitly
+    // rejected with Stop(new_id), never receives Displays, and leaves the active share intact.
+    {
+        let (host, wire) = open_raw_host(&tmp.path().join("raw-unattended"), true, true)?;
+        cmd(&host, Cmd::Unattended(true))?;
+        wait(&host, "raw host unattended", |m| m.unattended_seconds > 0)?;
+        wire.send(Msg::Control(1, "view".into()))?;
+        loop {
+            match wire.rx.recv_timeout(Duration::from_secs(3))? {
+                Msg::Ping => continue,
+                Msg::Allow(1) => break,
+                Msg::Displays(..) => anyhow::bail!("Displays advertised during unattended lease"),
+                other => anyhow::bail!("unexpected message before Allow(1): {other:?}"),
+            }
+        }
+        wire.send(Msg::Event(1, InputEvent::Begin))?;
+        wire.send(Msg::SwitchDisplay(3, 1, 1))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| anyhow::anyhow!("timed out waiting for Stop(3)"))?;
+            match wire.rx.recv_timeout(left)? {
+                Msg::Ping | Msg::Picture { id: 1, .. } => continue,
+                Msg::Stop(3) => break,
+                Msg::Displays(..) => anyhow::bail!("Displays advertised during unattended lease"),
+                other => anyhow::bail!("unexpected message on unattended switch: {other:?}"),
+            }
+        }
+        {
+            let m = host.lock().unwrap();
+            let s = m.sharing.as_ref().unwrap();
+            assert_eq!((s.id, s.phase, s.side.as_str()), (1, "receiving", "view"));
+            assert!(m.link.extra.view.requested.is_empty());
+        }
+        host.lock()
+            .unwrap()
+            .link
+            .cancel
+            .store(true, Ordering::Release);
+    }
+
+    // A non-negotiated legacy peer sending InputEvent::Unicode must be rejected and disconnected.
+    {
+        let (host, wire) = open_raw_host(&tmp.path().join("raw-legacy"), false, false)?;
+        wire.send(Msg::Control(1, "view".into()))?;
+        wait(&host, "legacy view offer", |m| {
+            m.sharing
+                .as_ref()
+                .is_some_and(|s| s.id == 1 && s.phase == "offer")
+        })?;
+        cmd(&host, Cmd::Permit(1, true))?;
+        loop {
+            match wire.rx.recv_timeout(Duration::from_secs(3))? {
+                Msg::Ping => continue,
+                Msg::Allow(1) => break,
+                Msg::Displays(..) => anyhow::bail!("legacy peer must not receive Displays"),
+                other => anyhow::bail!("unexpected message for legacy peer: {other:?}"),
+            }
+        }
+        wire.send(Msg::Event(1, InputEvent::Begin))?;
+        wire.send(Msg::Event(1, InputEvent::Unicode("你好".into())))?;
+        wait_disconnected(&host, "legacy Unicode rejected")?;
+        assert!(
+            host.lock().unwrap().note.1.contains("输入能力未协商"),
+            "unexpected disconnect note: {}",
+            host.lock().unwrap().note.1
+        );
+    }
+
     Ok(())
 }

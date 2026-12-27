@@ -16,13 +16,16 @@ import android.graphics.drawable.*;
 import android.os.*;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.InputFilter;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.json.JSONException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 /** Outbound Windows input comes only from deliberate gestures on the foreground remote page. */
 public final class MainActivity extends Activity {
@@ -36,6 +39,7 @@ public final class MainActivity extends Activity {
             new android.view.animation.PathInterpolator(.20f,.76f,.24f,1f);
     private static final int FULL=-1, WRAP=-2;
     private static final String[] TABS={"设备","互传","遥控","教程"};
+    private static final String[] QUALITIES={"saver","balanced","sharp"};
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final ScrollView[] panes=new ScrollView[4];
     private final TextView[] tabs=new TextView[4];
@@ -43,12 +47,19 @@ public final class MainActivity extends Activity {
         @Override public void run(){
             if(!foreground || closing) return;
             refresh();
-            handler.postDelayed(this,230);
+            if(foreground&&!closing)handler.postDelayed(this,230);
         }
     };
     private LinearLayout root, nearby, controls, keyboard, clipCard, top, nav, theater, displaySlot;
     private FrameLayout body;
-    private AlertDialog accountDialog;
+    private AlertDialog accountDialog, bookDialog, optionsDialog, serviceDialog;
+    private BooleanSupplier optionsValid;
+    private LinearLayout chatCard, shelfCard, videoTools, directCard;
+    private EditText chatDraft, directText;
+    private TextView chatPreview, chatToggle, chatLog, shelfHint, publish, browse, displayButton;
+    private final TextView[] qualityButtons=new TextView[QUALITIES.length];
+    private boolean chatExpanded;
+    private TextView bookStatus, bookOpen;
     private TextView accountStatus, accountAction, accountCheck, udpStatus, udpAction, udpOff;
     private TextView encrypt, pill, local, address, heroTitle, heroNote, warnings, connectedActions,
             deviceAction, queue, clear, pick, send, upload, download, history, endUpload, endDownload,
@@ -62,8 +73,9 @@ public final class MainActivity extends Activity {
     private boolean showVideo=true, expanded;
     private Trackpad pad;
     private JSONObject model=new JSONObject(), link=new JSONObject(), clip=new JSONObject();
-    private int page, controlId, requestSid=-1, seenSid=-1, lastNote=-1, lastClipSerial=-1;
-    private boolean foreground, closing, shiftNext;
+    private int page, lastNote=-1, lastClipSerial=-1;
+    private long controlId, requestSid=-1, seenSid=-1, switchingFrom;
+    private boolean foreground, closing, shiftNext, bookPending;
     private long awaitingRemote;
     private String nearbyKey="", modalKey="", lastSnapshot="";
     private AlertDialog prompt;
@@ -140,14 +152,14 @@ public final class MainActivity extends Activity {
         CheckBox reduce=new CheckBox(this);reduce.setText("减少动态效果");
         reduce.setChecked(calm);reduce.setTextColor(INK);add(choices,reduce,12);
         line(choices,"同时遵循系统动画设置。更换主题会清空未发送的输入框。",5);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("外观与动效").setView(sc)
+        showOptions(new AlertDialog.Builder(this).setTitle("外观与动效").setView(sc)
                 .setNegativeButton("取消",null).setPositiveButton("应用",(d,b)->{
                     if(!foreground||model.optJSONObject("sharing")!=null||!modalKey.isEmpty())return;
                     if(themeIndex==pending[0]&&calm==reduce.isChecked())return;
                     getPreferences(MODE_PRIVATE).edit().putInt("palette",pending[0])
                             .putBoolean("calm",reduce.isChecked()).apply();
                     recreate();
-                }).show();
+                }));
         enter(choices,0,8);
     }
 
@@ -218,6 +230,13 @@ public final class MainActivity extends Activity {
         v.setSaveEnabled(false);
         add(p,v,10);return v;
     }
+    private EditText sessionField(LinearLayout p,String hint){
+        EditText field=field(p,hint,false);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                |android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        if(Build.VERSION.SDK_INT>=29)field.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO);
+        return field;
+    }
     private void show(View v, boolean on){
         int value=on?View.VISIBLE:View.GONE;
         if(v.getVisibility()!=value){
@@ -260,7 +279,9 @@ public final class MainActivity extends Activity {
     }
     private String phase(){return link.optString("phase");}
     private boolean ready(){return "ready".equals(phase());}
-    private void emit(String op,int id,String value,boolean ok){
+    private JSONObject extra(){return obj(link,"extra");}
+    private boolean supports(String feature){return ready()&&obj(extra(),"caps").optBoolean(feature);}
+    private void emit(String op,long id,String value,boolean ok){
         if(foreground&&!closing) BridgeService.send(op,id,value,ok);
     }
     private void emit(String op){emit(op,0,"",false);}
@@ -274,25 +295,21 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onCreate(Bundle saved) {
-        super.onCreate(saved);
         loadStyle();
+        super.onCreate(saved);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                |View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|(palette.dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR));
+                |View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                |(palette.dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(SURFACE);
-        if(Build.VERSION.SDK_INT>=30){
-            int light=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-            if(getWindow().getInsetsController()!=null)
-                getWindow().getInsetsController().setSystemBarsAppearance(palette.dark?0:light,light);
-        }else if(!palette.dark)getWindow().getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility()
-                |View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         root=stack(false);root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((v,w)->{
             if(Build.VERSION.SDK_INT>=30){
                 Insets i=w.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());
                 v.setPadding(i.left,i.top,i.right,i.bottom);
-            }else v.setPadding(w.getSystemWindowInsetLeft(),w.getSystemWindowInsetTop(),w.getSystemWindowInsetRight(),0);
+            }else v.setPadding(w.getSystemWindowInsetLeft(),w.getSystemWindowInsetTop(),
+                    w.getSystemWindowInsetRight(),w.getSystemWindowInsetBottom());
             return w;
         });
         top=row(root,0);
@@ -329,7 +346,14 @@ public final class MainActivity extends Activity {
         leave.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams end=lp(dp(68),dp(44));end.leftMargin=dp(8);toolbar.addView(leave,end);
         showVideo=saved==null||saved.getBoolean("video",true);
-        setContentView(root);root.requestApplyInsets();
+        setContentView(root);
+        // PhoneWindow's insets controller depends on its installed DecorView.
+        if(Build.VERSION.SDK_INT>=30){
+            WindowInsetsController bars=getWindow().getInsetsController();
+            int light=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if(bars!=null)bars.setSystemBarsAppearance(palette.dark?0:light,light);
+        }
+        root.requestApplyInsets();
         select(saved==null?0:Math.min(3,Math.max(0,saved.getInt("page"))));
         render();
         if(Build.VERSION.SDK_INT>=33)
@@ -366,31 +390,86 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out){
         out.putInt("page",page);out.putBoolean("video",showVideo);super.onSaveInstanceState(out);
     }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        // Relaunch from the launcher/widget after an explicit notification exit.
+        if(!closing&&BridgeService.exited()){resetSession();BridgeService.launch(this);}
+    }
     @Override protected void onResume(){
         super.onResume();
         set(hostAccess,PhoneHost.canControl(this)?"远程触控服务：已开启":"远程触控设置");
-        if(!closing&&BridgeService.stopped()){
-            model=new JSONObject();link=new JSONObject();clip=new JSONObject();seenSid=-1;
-            text.setText("");render();BridgeService.launch(this);
-        }
         foreground=true;lastSnapshot="";handler.post(tick);
     }
     @Override protected void onPause(){
         stopRemote();foreground=false;handler.removeCallbacks(tick);
         clearCredentials();
+        if(directText!=null)directText.getText().clear();
         // Re-read any still-valid invitation from the service on resume.
-        lastSnapshot="";link.remove("invite");
+        lastSnapshot="";link.remove("invite");link.remove("extra");clearChat();
         set(invitation,"");show(invitation,false);
-        if(accountDialog!=null)accountDialog.dismiss();
-        dismissPrompt();super.onPause();
+        dismissDialogs();
+        super.onPause();
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);
         if(!PhoneHost.onResult(this,req,result,data))BridgeService.result(this,req,result,data);
     }
     @Override protected void onDestroy(){
+        dismissDialogs();
         if(desktop!=null)desktop.close();
         super.onDestroy();
+    }
+    private AlertDialog showOptions(AlertDialog.Builder builder){
+        dismissOptions();
+        AlertDialog dialog=builder.create();
+        optionsDialog=dialog;
+        dialog.setOnDismissListener(d->{if(optionsDialog==dialog){optionsDialog=null;optionsValid=null;}});
+        dialog.show();
+        return dialog;
+    }
+    private AlertDialog sessionOptions(AlertDialog.Builder builder,BooleanSupplier valid){
+        dismissOptions();
+        AlertDialog dialog=builder.create();
+        optionsDialog=dialog;
+        optionsValid=valid;
+        dialog.setOnDismissListener(d->{if(optionsDialog==dialog){optionsDialog=null;optionsValid=null;}});
+        Window w=dialog.getWindow();
+        if(w!=null)w.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+        Button yes=dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if(yes!=null)yes.setFilterTouchesWhenObscured(true);
+        return dialog;
+    }
+    private void dismissOptions(){
+        optionsValid=null;
+        if(optionsDialog!=null){optionsDialog.dismiss();optionsDialog=null;}
+    }
+    private void dismissDialogs(){
+        PhoneHost.dismissPicker(this);
+        dismissOptions();dismissBook();dismissPrompt();
+        if(serviceDialog!=null){serviceDialog.dismiss();serviceDialog=null;}
+        if(accountDialog!=null)accountDialog.dismiss();
+    }
+    private void resetSession(){
+        dismissDialogs();clearRemote();clearCredentials();
+        model=new JSONObject();link=new JSONObject();clip=new JSONObject();
+        lastSnapshot="";seenSid=lastNote=lastClipSerial=-1;
+        text.setText("");clearChat();render();
+    }
+    private void serviceFailed(String reason){
+        if(serviceDialog!=null||isFinishing()||isDestroyed())return;
+        resetSession();
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("连接服务不可用")
+                .setMessage(reason).setCancelable(false)
+                .setPositiveButton("重试",(d,w)->{if(foreground&&!closing)BridgeService.launch(this);})
+                .setNegativeButton("退出",(d,w)->exit()).create();
+        serviceDialog=dialog;
+        dialog.setOnDismissListener(d->{if(serviceDialog==dialog)serviceDialog=null;});
+        dialog.show();
+    }
+    private void exit(){
+        stopRemote();stopHost();closing=true;
+        BridgeService.stop(this);finishAndRemoveTask();
     }
     @Override public void onWindowFocusChanged(boolean focus){
         super.onWindowFocusChanged(focus);
@@ -426,6 +505,10 @@ public final class MainActivity extends Activity {
         show(invitation,false);
         nearby=stack(false);add(status,nearby,0);
         deviceAction=action(status,"断开连接",false,()->{stopHost();emit("quit");});
+        LinearLayout addressBook=card(p);
+        heading(addressBook,"本机设备簿");
+        bookStatus=line(addressBook,"收藏常用设备，不保存密钥或一次性密码。",6);
+        bookOpen=action(addressBook,"打开设备簿",false,()->showBook(obj(model,"book")));
         LinearLayout manual=card(p);
         heading(manual,"手动连接");
         address=line(manual,"",6);address.setTextIsSelectable(true);
@@ -477,12 +560,172 @@ public final class MainActivity extends Activity {
         LinearLayout foot=row(p,12);
         cell(foot,"添加桌面小组件",false,()->BridgeService.pin(this));
         cell(foot,"连接教程",false,()->select(3));
-        TextView exit=action(p,"退出连屿",false,()->new AlertDialog.Builder(this)
+        TextView exit=action(p,"退出连屿",false,()->showOptions(new AlertDialog.Builder(this)
                 .setTitle("退出连屿？").setMessage("当前传输会中断。若想留在后台，请使用返回键。")
-                .setNegativeButton("取消",null).setPositiveButton("退出",(d,w)->{
-                    stopRemote();stopHost();closing=true;BridgeService.stop(this);finishAndRemoveTask();
-                }).show());
+                .setNegativeButton("取消",null).setPositiveButton("退出",(d,w)->exit())));
         exit.setTextColor(SUB);exit.setBackgroundColor(BG);
+    }
+    private void dismissBook(){
+        if(bookDialog!=null){AlertDialog old=bookDialog;bookDialog=null;old.dismiss();}
+    }
+    private void presentBook(AlertDialog dialog){
+        dismissBook();
+        bookDialog=dialog;
+        dialog.setOnDismissListener(d->{if(bookDialog==dialog)bookDialog=null;});
+        dialog.show();
+    }
+    private boolean canOpenBook(){
+        return foreground&&!closing&&prompt==null&&model.has("book");
+    }
+    private String bookAddress(JSONObject entry){
+        JSONObject target=obj(entry,"target");
+        return "relay".equals(target.optString("kind"))
+                ?target.optString("device_id")+" · "+target.optString("server")
+                :target.optString("ip");
+    }
+    private void showBook(JSONObject book){
+        if(!canOpenBook()||bookPending)return;
+        String fault=book.optString("error");
+        JSONArray entries=arr(book,"entries");
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("本机设备簿")
+                .setNegativeButton("关闭",null);
+        if(!fault.isEmpty()){
+            b.setMessage(fault+"\n\n无法载入时不会覆盖原数据。")
+                    .setNeutralButton("重新读取",(d,w)->mutateBook("reload",0,null,()->{}));
+        }else if(entries.length()==0){
+            b.setMessage("还没有收藏。收藏只保存名称和连接地址；使用时仍须双端核验。");
+        }else{
+            CharSequence[] labels=new CharSequence[entries.length()];
+            for(int i=0;i<labels.length;i++){
+                JSONObject entry=entries.optJSONObject(i);
+                if(entry==null){labels[i]="不可用的条目";continue;}
+                String tag=entry.optString("tag");
+                labels[i]=entry.optString("alias")+(tag.isEmpty()?"":"  ·  "+tag)+"\n"+bookAddress(entry);
+            }
+            b.setItems(labels,(d,i)->{
+                JSONObject entry=entries.optJSONObject(i);
+                if(entry!=null)showBookEntry(entry);
+            });
+        }
+        if(fault.isEmpty())b.setPositiveButton("添加设备",(d,i)->editBook(0,"","","","",""));
+        presentBook(b.create());
+    }
+    private void showBookEntry(JSONObject entry){
+        if(!canOpenBook()||bookPending)return;
+        JSONObject target=obj(entry,"target");
+        boolean relay="relay".equals(target.optString("kind"));
+        int id=entry.optInt("id");
+        if(id<=0)return;
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(entry.optString("alias"))
+                .setMessage(bookAddress(entry)+"\n\n仅预填地址，不会自动连接。")
+                .setNegativeButton("返回",(d,w)->showBook(obj(model,"book")))
+                .setNeutralButton("删除",(d,w)->presentBook(new AlertDialog.Builder(this)
+                        .setTitle("删除此收藏？")
+                        .setMessage("仅从本机设备簿移除，不会更改远端设备。")
+                        .setNegativeButton("取消",(c,k)->showBookEntry(entry))
+                        .setPositiveButton("删除",(c,k)->mutateBook("remove",id,null,()->{})).create()));
+        if(phase().isEmpty())b.setPositiveButton("预填连接",(d,w)->prefillBook(entry));
+        AlertDialog detail=b.create();
+        LinearLayout content=stack(false);content.setPadding(dp(22),0,dp(22),dp(10));
+        action(content,"编辑收藏",false,()->editBook(id,entry.optString("alias"),entry.optString("tag"),
+                target.optString("ip"),relay?target.optString("device_id"):"",target.optString("server")));
+        detail.setView(content);
+        presentBook(detail);
+    }
+    private void prefillBook(JSONObject entry){
+        if(!canOpenBook()||!phase().isEmpty()){toast("请先断开当前连接");return;}
+        JSONObject target=obj(entry,"target");
+        clearCredentials();
+        boolean useRelay="relay".equals(target.optString("kind"));
+        if(useRelay){
+            ip.setText("");relayServer.setText(target.optString("server"));relayRoom.setText(target.optString("device_id"));
+        }else{
+            ip.setText(target.optString("ip"));relayServer.setText("");relayRoom.setText("");
+        }
+        show(relayPanel,useRelay);set(relayToggle,useRelay?"收起中继设置":"使用自建中继");
+        toast(useRelay?"已预填设备 ID，请输入本次密码和实例密钥":"已预填地址，点「连接电脑」发起连接");
+        View field=useRelay?relayServer:ip;
+        field.post(()->field.requestRectangleOnScreen(new Rect(0,0,field.getWidth(),field.getHeight()+dp(64)),false));
+    }
+    private void editBook(int id,String alias,String tag,String address,String room,String server){
+        if(!canOpenBook()||bookPending)return;
+        if(!obj(model,"book").optString("error").isEmpty()){showBook(obj(model,"book"));return;}
+        LinearLayout form=stack(false);form.setPadding(dp(22),dp(4),dp(22),dp(16));
+        line(form,"只保存标签和连接地址。不会保存中继密钥、密码或授权。",5);
+        EditText name=field(form,"设备别名",false), label=field(form,"标签（可选）",false);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(64)});
+        label.setFilters(new InputFilter[]{new InputFilter.LengthFilter(48)});
+        name.setText(alias);label.setText(tag);
+        Spinner kind=new Spinner(this);
+        ArrayAdapter<String> types=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"IPv4 直连","设备 ID / 自建中继"});
+        types.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        kind.setAdapter(types);kind.setContentDescription("设备连接方式");add(form,kind,10);
+        EditText lan=field(form,"内网 / 虚拟网 IPv4 地址",false), device=field(form,"对方 9 位设备 ID",false),
+                rendezvous=field(form,"中继 IPv4 或域名:端口",false);
+        lan.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
+        device.setInputType(InputType.TYPE_CLASS_NUMBER);device.setFilters(new InputFilter[]{new InputFilter.LengthFilter(9)});
+        rendezvous.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
+        rendezvous.setFilters(new InputFilter[]{new InputFilter.LengthFilter(255)});
+        lan.setText(address);device.setText(room);rendezvous.setText(server);
+        kind.setSelection(room.isEmpty()?0:1);
+        Runnable update=()->{boolean relay=kind.getSelectedItemPosition()==1;show(lan,!relay);show(device,relay);show(rendezvous,relay);};
+        kind.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            @Override public void onItemSelected(AdapterView<?> p,View v,int n,long k){update.run();}
+            @Override public void onNothingSelected(AdapterView<?> p){update.run();}
+        });
+        update.run();
+        ScrollView sc=new ScrollView(this);sc.addView(form);
+        AlertDialog edit=new AlertDialog.Builder(this).setTitle(id==0?"添加收藏":"编辑收藏").setView(sc)
+                .setNegativeButton("取消",null).setPositiveButton("保存",null).create();
+        presentBook(edit);
+        Button save=edit.getButton(AlertDialog.BUTTON_POSITIVE);
+        save.setOnClickListener(v->{
+            if(!canOpenBook()||bookPending)return;
+            String n=name.getText().toString().trim();
+            if(n.isEmpty()){name.setError("请填写设备别名");return;}
+            boolean relay=kind.getSelectedItemPosition()==1;
+            try{
+                JSONObject target=new JSONObject().put("kind",relay?"relay":"lan");
+                if(relay){
+                    String to=device.getText().toString().trim(), host=rendezvous.getText().toString().trim();
+                    if(!to.matches("[1-9][0-9]{8}")){device.setError("请填写对方 9 位 ID");return;}
+                    if(to.equals(model.optString("device_id"))){device.setError("请填写另一台设备的 ID");return;}
+                    if(host.isEmpty()){rendezvous.setError("请填写中继地址和端口");return;}
+                    target.put("device_id",to).put("server",host);
+                }else{
+                    String host=lan.getText().toString().trim();
+                    if(!host.matches("(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}")){
+                        lan.setError("请填写内网 IPv4 地址");return;
+                    }
+                    for(String digit:host.split("\\."))if(Integer.parseInt(digit)>255){
+                        lan.setError("IPv4 地址每段须为 0–255");return;
+                    }
+                    target.put("ip",host);
+                }
+                JSONObject draft=new JSONObject().put("alias",n).put("tag",label.getText().toString().trim()).put("target",target);
+                save.setEnabled(false);
+                mutateBook("save",id,draft,()->save.setEnabled(true));
+            }catch(JSONException e){toast("设备簿表单不可用");}
+        });
+    }
+    private void mutateBook(String op,int id,JSONObject draft,Runnable onFinish){
+        if(!canOpenBook()||bookPending){onFinish.run();return;}
+        try{
+            JSONObject request=new JSONObject().put("op",op);
+            if(!"reload".equals(op))request.put("id",id);
+            if(draft!=null)request.put("draft",draft);
+            bookPending=true;
+            BridgeService.editBook(request,response->{
+                bookPending=false;onFinish.run();
+                if(!canOpenBook())return;
+                JSONObject book=response.optJSONObject("book");
+                if(book!=null){try{model.put("book",book);}catch(JSONException ignored){}}
+                if(response.optBoolean("ok")){
+                    if(!"reload".equals(op))toast("设备簿已更新");
+                    showBook(obj(model,"book"));
+                }else toast(response.optString("message","设备簿操作失败"));
+            });
+        }catch(JSONException e){bookPending=false;onFinish.run();toast("设备簿请求不可用");}
     }
     private void configureUdp(){
         if(!foreground||closing||!phase().isEmpty())return;
@@ -491,8 +734,8 @@ public final class MainActivity extends Activity {
         EditText endpoint=field(form,"STUN 公网 IPv4:端口",false);
         endpoint.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
         if(!model.isNull("udp_stun"))endpoint.setText(model.optString("udp_stun"));
-        AlertDialog d=new AlertDialog.Builder(this).setTitle("配置 UDP 直连尝试").setView(form)
-                .setNegativeButton("取消",null).setPositiveButton("启用",null).show();
+        AlertDialog d=showOptions(new AlertDialog.Builder(this).setTitle("配置 UDP 直连尝试").setView(form)
+                .setNegativeButton("取消",null).setPositiveButton("启用",null));
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             if(!foreground||!phase().isEmpty()){d.dismiss();return;}
             String address=endpoint.getText().toString().trim();
@@ -569,11 +812,11 @@ public final class MainActivity extends Activity {
         b.setMax(1000);b.setProgressTintList(android.content.res.ColorStateList.valueOf(SEA));add(p,b,6);return b;
     }
     private void cancel(String job){
-        JSONObject j=model.optJSONObject(job);if(j!=null)emit("cancel",j.optInt("id"),"",false);
+        JSONObject j=model.optJSONObject(job);if(j!=null)emit("cancel",j.optLong("id"),"",false);
     }
     private void filesPage(LinearLayout p){
         LinearLayout sendCard=card(p);
-        heading(sendCard,"发给电脑");
+        heading(sendCard,"发送文件");
         queue=line(sendCard,"",8);
         LinearLayout row=row(sendCard,10);
         pick=cell(row,"选择文件",false,()->BridgeService.pick(this));
@@ -582,10 +825,34 @@ public final class MainActivity extends Activity {
         upload=line(sendCard,"",8);upBar=bar(sendCard);
         endUpload=action(sendCard,"取消发送",false,()->cancel("outgoing"));
         LinearLayout target=card(p);
-        heading(target,"来自电脑");
+        heading(target,"接收文件");
         download=line(target,"",8);downBar=bar(target);
         endDownload=action(target,"取消接收",false,()->cancel("incoming"));
         line(target,Build.VERSION.SDK_INT>=29?"保存到：下载 / Linkloom":"保存到：连屿的应用专属下载目录",8);
+        shelfCard=card(p);heading(shelfCard,"共享文件");
+        shelfHint=line(shelfCard,"",6);
+        publish=action(shelfCard,"共享待发清单",false,this::togglePublish);
+        browse=action(shelfCard,"浏览对方共享",true,this::browseFiles);
+        chatCard=card(p);heading(chatCard,"会话聊天");
+        if(Build.VERSION.SDK_INT>=29)chatCard.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        line(chatCard,"最近 32 条，仅本次连接可见，不写入剪贴板。",6);
+        chatPreview=label(chatCard,"",15,INK,10);
+        chatPreview.setBackground(panel(MINT,12,0));chatPreview.setPadding(dp(12),dp(10),dp(12),dp(10));
+        chatPreview.setMaxLines(2);chatPreview.setEllipsize(TextUtils.TruncateAt.END);
+        chatDraft=sessionField(chatCard,"单行消息，最多 1024 字节");
+        chatDraft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1024)});
+        chatDraft.setOnEditorActionListener((v,action,event)->{
+            if(action==android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                    ||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER)){
+                if(event==null||event.getAction()==KeyEvent.ACTION_DOWN)sendChat();
+                return true;
+            }
+            return false;
+        });
+        LinearLayout chatActions=row(chatCard,10);
+        chatToggle=cell(chatActions,"展开记录",false,()->{chatExpanded=!chatExpanded;renderChat();});
+        cell(chatActions,"发送消息",true,this::sendChat);
+        chatLog=label(chatCard,"",14,INK,12);show(chatLog,false);
         clipCard=card(p);heading(clipCard,"共享剪贴板");
         clipLabel=line(clipCard,"",6);
         clipAction=action(clipCard,"开启本次共享",false,()->emit("clip",0,"",!clip.optBoolean("local")));
@@ -594,6 +861,133 @@ public final class MainActivity extends Activity {
         copyIn=action(clipCard,"复制电脑文字",false,this::copyInbox);
         LinearLayout records=card(p);heading(records,"最近传输");
         history=line(records,"",8);
+    }
+
+    private static boolean validChat(String text){
+        if(text.trim().isEmpty()||text.getBytes(StandardCharsets.UTF_8).length>1024)return false;
+        boolean content=false;
+        for(int i=0;i<text.length();i++){
+            char c=text.charAt(i);
+            if(Character.isISOControl(c)||c>='\u2028'&&c<='\u202e'||c>='\u2066'&&c<='\u2069')return false;
+            if(!Character.isWhitespace(c)&&!Character.isSpaceChar(c))content=true;
+        }
+        return content;
+    }
+    private static String chatLine(JSONObject line){
+        if(line==null)return "";
+        return (line.optBoolean("mine")?"我：":"对方：")+line.optString("text");
+    }
+    private void clearChat(){
+        chatExpanded=false;
+        if(chatDraft!=null)chatDraft.getText().clear();
+        if(chatPreview!=null)set(chatPreview,"");
+        if(chatLog!=null){set(chatLog,"");show(chatLog,false);}
+    }
+    private void sendChat(){
+        if(!foreground||closing||!supports("chat"))return;
+        String text=chatDraft.getText().toString();
+        if(!validChat(text)){
+            toast("仅支持 1–1024 字节的单行消息");return;
+        }
+        emit("chat",0,text,false);
+        chatDraft.getText().clear();
+    }
+    private void renderChat(){
+        boolean on=supports("chat");
+        show(chatCard,on);
+        if(!on){clearChat();return;}
+        JSONArray messages=arr(extra(),"messages");
+        int count=messages.length();
+        if(count==0){
+            chatExpanded=false;
+            set(chatPreview,"本次会话还没有消息");
+            set(chatToggle,"展开记录 (0)");enable(chatToggle,false);
+            set(chatLog,"");show(chatLog,false);
+            return;
+        }
+        set(chatPreview,chatLine(messages.optJSONObject(count-1)));
+        enable(chatToggle,true);
+        set(chatToggle,chatExpanded?"收起记录":"展开记录 ("+count+")");
+        show(chatLog,chatExpanded);
+        if(chatExpanded){
+            StringBuilder log=new StringBuilder();
+            int start=Math.max(0,count-32);
+            for(int k=start;k<count;k++){
+                String line=chatLine(messages.optJSONObject(k));
+                if(line.isEmpty())continue;
+                if(log.length()>0)log.append('\n');
+                log.append(line);
+            }
+            set(chatLog,log.toString());
+        }else set(chatLog,"");
+    }
+    private void togglePublish(){
+        if(!foreground||closing||!supports("shelf"))return;
+        if(extra().optLong("published")!=0){
+            emit("publish",0,"",false);return;
+        }
+        JSONArray files=arr(model,"queue");
+        boolean busy=model.optJSONObject("outgoing")!=null||model.optBoolean("packing");
+        if(busy||model.optJSONObject("sharing")!=null||files.length()==0){
+            toast(files.length()==0?"请先选择待发文件":"当前有传输或远控任务，暂不能共享清单");return;
+        }
+        emit("publish",0,"",true);
+    }
+    private void browseFiles(){
+        if(!foreground||closing||!supports("shelf"))return;
+        long remoteId=extra().optLong("remote_id");
+        JSONArray remote=arr(extra(),"remote");
+        if(remoteId<=0||remote.length()==0)return;
+        if(model.optJSONObject("incoming")!=null||extra().optLong("waiting")!=0){
+            toast("请等待当前接收或取件请求完成");return;
+        }
+        CharSequence[] labels=new CharSequence[remote.length()];
+        for(int i=0;i<remote.length();i++){
+            JSONObject item=remote.optJSONObject(i);
+            labels[i]=item==null?"不可用的文件":item.optString("name")+"\n"+bytes(item.optLong("size"));
+        }
+        AlertDialog.Builder b=new AlertDialog.Builder(this)
+                .setTitle(link.optString("peer")+" 的共享文件")
+                .setItems(labels,(d,slot)->{
+                    if(foreground&&!closing&&supports("shelf")
+                            &&extra().optLong("remote_id")==remoteId
+                            &&extra().optLong("waiting")==0
+                            &&model.optJSONObject("incoming")==null)
+                        emit("fetch",remoteId,String.valueOf(slot),false);
+                })
+                .setNegativeButton("关闭",null);
+        AlertDialog dialog=sessionOptions(b,()->supports("shelf")
+                &&extra().optLong("remote_id")==remoteId
+                &&extra().optLong("waiting")==0
+                &&model.optJSONObject("incoming")==null);
+        ListView list=dialog.getListView();
+        if(list!=null)list.setFilterTouchesWhenObscured(true);
+    }
+    private void renderShelf(){
+        boolean on=supports("shelf");
+        show(shelfCard,on);
+        if(!on)return;
+        long published=extra().optLong("published");
+        long remoteId=extra().optLong("remote_id");
+        JSONArray remote=arr(extra(),"remote");
+        long waiting=extra().optLong("waiting");
+        JSONArray files=arr(model,"queue");
+        boolean busy=model.optJSONObject("outgoing")!=null||model.optBoolean("packing");
+        JSONObject share=model.optJSONObject("sharing");
+        boolean canPublish=published!=0||(!busy&&share==null&&files.length()>0);
+        boolean hasRemote=remoteId>0&&remote.length()>0;
+        boolean incomingBusy=model.optJSONObject("incoming")!=null||waiting!=0;
+        StringBuilder hint=new StringBuilder();
+        if(published!=0)hint.append("已共享 ").append(files.length()).append(" 项待发文件，发送前仍需你逐次确认；撤回后可修改列表。");
+        else if(share!=null)hint.append("当前有远控或投屏进行中，结束后可共享待发清单。");
+        else hint.append("仅共享文件名与大小，不含路径；对方取件时仍须你确认。");
+        if(waiting!=0)hint.append("\n已发起取件申请，等待对方确认。");
+        else if(hasRemote)hint.append("\n对方已共享 ").append(remote.length()).append(" 项文件。");
+        set(shelfHint,hint.toString());
+        set(publish,published!=0?"撤回共享清单":"共享待发清单");
+        enable(publish,canPublish);
+        set(browse,waiting!=0?"等待对方同意取件…":hasRemote?"浏览对方共享 ("+remote.length()+")":"对方暂未共享清单");
+        enable(browse,hasRemote&&!incomingBusy);
     }
 
     private void refreshClipboard(){
@@ -668,19 +1062,96 @@ public final class MainActivity extends Activity {
         else displaySlot.addView(desktop,lp(FULL,WRAP));
         show(top,!full);show(body,!full);show(nav,!full);show(theater,full);
     }
+    private void resetRemoteViews(){
+        controlId=0;
+        expand(false);
+        if(desktop!=null)desktop.stop();
+        if(pad!=null)pad.reset();
+        setShift(false);
+        if(directText!=null)directText.getText().clear();
+        if(keyboard!=null)show(keyboard,false);
+        if(mode!=null)set(mode,"展开键盘");
+        if(controls!=null)show(controls,false);
+    }
     private void clearRemote(){
-        controlId=0;requestSid=-1;awaitingRemote=0;
-        expand(false);desktop.stop();pad.reset();setShift(false);
-        show(keyboard,false);set(mode,"展开键盘");show(controls,false);
+        resetRemoteViews();
+        requestSid=-1;awaitingRemote=0;switchingFrom=0;
+    }
+    private void beginSwitch(long oldId){
+        switchingFrom=oldId;
+        resetRemoteViews();
+        requestSid=seenSid;
+        awaitingRemote=SystemClock.uptimeMillis()+2500;
+        lastSnapshot="";
+        renderRemote();
     }
     private void stopRemote(){
         // Pausing to answer Android's projection consent must NOT cancel a phone host offer.
         if(requestSid<0&&controlId==0)return;
         JSONObject share=obj(model,"sharing");
         if(requestSid==seenSid&&!"phone".equals(share.optString("side")))
-            BridgeService.send("stop",share.optInt("id",controlId),"",false);
+            BridgeService.send("stop",switchingFrom>0?0:share.optLong("id",controlId),"",false);
         clearRemote();lastSnapshot="";
         set(request,"正在结束…");enable(request,false);
+    }
+    private void setQuality(int idx){
+        if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;
+        if(idx<0||idx>=QUALITIES.length)return;
+        emit("quality",controlId,QUALITIES[idx],false);
+    }
+    private void chooseDisplay(){
+        if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;
+        final long activeId=controlId;
+        JSONObject view=obj(extra(),"view");
+        JSONArray displays=arr(view,"displays");
+        if(displays.length()<=1)return;
+        final int current=view.optInt("current",0);
+        final String snapshot=displays.toString();
+        CharSequence[] labels=new CharSequence[displays.length()];
+        for(int i=0;i<displays.length();i++){
+            String name=displays.optString(i,"屏幕 "+(i+1));
+            labels[i]=(i==current?"✓  ":"")+name;
+        }
+        AlertDialog.Builder b=new AlertDialog.Builder(this)
+                .setTitle("切换远程屏幕")
+                .setItems(labels,(d,slot)->{
+                    if(slot==current)return;
+                    if(!foreground||closing||!showVideo||controlId!=activeId
+                            ||requestSid!=seenSid||!supports("desktop"))return;
+                    JSONObject latest=obj(extra(),"view");
+                    if(slot<0||slot>=arr(latest,"displays").length()||slot==latest.optInt("current",0))return;
+                    emit("switchDisplay",activeId,String.valueOf(slot),false);
+                    beginSwitch(activeId);
+                })
+                .setNegativeButton("取消",null);
+        AlertDialog dialog=sessionOptions(b,()->foreground&&page==2&&showVideo&&controlId==activeId
+                &&requestSid==seenSid&&supports("desktop")
+                &&arr(obj(extra(),"view"),"displays").length()>1
+                &&snapshot.equals(arr(obj(extra(),"view"),"displays").toString())
+                &&obj(extra(),"view").optInt("current",0)==current);
+        ListView list=dialog.getListView();
+        if(list!=null)list.setFilterTouchesWhenObscured(true);
+    }
+    private static boolean validUnicode(String s){
+        if(s.isEmpty()||s.length()>256)return false;
+        for(int i=0;i<s.length();i++){
+            char c=s.charAt(i);
+            if(Character.isISOControl(c)||c=='\u2028'||c=='\u2029')return false;
+            if(Character.isHighSurrogate(c)){
+                if(++i>=s.length()||!Character.isLowSurrogate(s.charAt(i)))return false;
+            }else if(Character.isLowSurrogate(c))return false;
+        }
+        return true;
+    }
+    private void sendDirectText(){
+        if(!foreground||closing||!showVideo||!supports("desktop"))return;
+        if(!controlling()){toast("请等待远程画面就绪后再发送输入");return;}
+        String s=directText.getText().toString();
+        if(!validUnicode(s)){toast("请输入 1–256 个字符的单行文字");return;}
+        try{
+            event(new JSONObject().put("unicode",s).toString());
+            directText.getText().clear();
+        }catch(JSONException e){toast("文字格式不可用");}
     }
     private void stopHost(){
         JSONObject s=obj(model,"sharing");
@@ -732,6 +1203,15 @@ public final class MainActivity extends Activity {
         });
         displaySlot.addView(desktop,lp(FULL,WRAP));
         expandButton=action(touch,"放大画面",false,()->expand(true));
+        videoTools=stack(false);add(touch,videoTools,0);
+        LinearLayout qualityRow=row(videoTools,10);
+        String[] qualityLabels={"省流","均衡","清晰"};
+        for(int k=0;k<QUALITIES.length;k++){
+            final int idx=k;
+            qualityButtons[k]=cell(qualityRow,qualityLabels[k],k==1,()->setQuality(idx));
+        }
+        displayButton=action(videoTools,"切换屏幕",false,this::chooseDisplay);
+        show(videoTools,false);
         pad=new Trackpad(this,new Trackpad.Output(){
             public void move(int dx,int dy){event("{\"move\":{\"dx\":"+dx+",\"dy\":"+dy+"}}");}
             public void wheel(int delta){event("{\"wheel\":{\"horizontal\":false,\"delta\":"+delta+"}}");}
@@ -748,6 +1228,14 @@ public final class MainActivity extends Activity {
         cell(shortcuts,"Ctrl+C",false,()->ctrl('C'));
         cell(shortcuts,"Ctrl+V",false,()->ctrl('V'));
         cell(shortcuts,"Ctrl+Z",false,()->ctrl('Z'));
+        LinearLayout moreShortcuts=row(touch,8);
+        TextView[] compact={
+                cell(moreShortcuts,"Ctrl+A",false,()->ctrl('A')),
+                cell(moreShortcuts,"Ctrl+X",false,()->ctrl('X')),
+                cell(moreShortcuts,"Alt+Tab",false,()->{key(164,true);press(9);key(164,false);}),
+                cell(moreShortcuts,"F5",false,()->press(116))
+        };
+        for(TextView btn:compact)btn.setPadding(dp(2),dp(6),dp(2),dp(6));
         mode=action(touch,"展开键盘",true,()->{
             boolean open=keyboard.getVisibility()!=View.VISIBLE;
             show(keyboard,open);set(mode,open?"收起键盘":"展开键盘");
@@ -767,6 +1255,21 @@ public final class MainActivity extends Activity {
         LinearLayout keys=row(keyboard,6);
         cell(keys,"空格",false,()->press(32));cell(keys,"回车",false,()->press(13));
         show(keyboard,false);
+        directCard=card(controls);
+        heading(directCard,"直接输入文字（不经剪贴板）");
+        line(directCard,"发送到当前聚焦的电脑输入框，最多 256 个字符，不经过剪贴板。",5);
+        directText=sessionField(directCard,"输入中文或单行文字");
+        directText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(256)});
+        directText.setOnEditorActionListener((v,action,event)->{
+            if(action==android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                    ||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER)){
+                if(event==null||event.getAction()==KeyEvent.ACTION_DOWN)sendDirectText();
+                return true;
+            }
+            return false;
+        });
+        action(directCard,"发送输入",true,this::sendDirectText);
+        show(directCard,false);
         LinearLayout typing=card(controls);
         heading(typing,"中文与长文本");
         line(typing,"双方先开启剪贴板共享。发送后等电脑收到，再按 Ctrl+V 粘贴。",5);
@@ -781,10 +1284,10 @@ public final class MainActivity extends Activity {
     }
     private void hostSettings(){
         if(model.optJSONObject("sharing")!=null)return;
-        new AlertDialog.Builder(this).setTitle("可选：远程触控")
+        showOptions(new AlertDialog.Builder(this).setTitle("可选：远程触控")
                 .setMessage("仅投屏不需要此权限。若希望电脑点按、滑动、返回和回到主页，请手动启用「连屿 · 远程触控」无障碍服务。\n\n仅在每次单独授权期间，服务根据前台窗口标识、活动与安全状态限制操作范围，不读取控件、文字或按键。可允许桌面和普通应用，也可自己勾选。\n\n对方可以看到共享画面。窗口过滤不能保证识别所有敏感页面，请先关闭私人通知，退出敏感应用。可从通知停止共享，或在系统设置中关闭服务。")
                 .setNegativeButton("取消",null)
-                .setPositiveButton("打开设置",(d,w)->PhoneHost.settings(this)).show();
+                .setPositiveButton("打开设置",(d,w)->PhoneHost.settings(this)));
     }
     private void lesson(LinearLayout p,int figure,String heading,String instructions){
         LinearLayout c=card(p),r=row(c,0);
@@ -793,12 +1296,12 @@ public final class MainActivity extends Activity {
         TextView hint=line(c,instructions,5);hint.setLineSpacing(dp(5),1);
     }
     private void guidePage(LinearLayout p){
-        lesson(p,IslandArt.PAIR,"01   配对电脑",
-                "两端使用新版连屿，连接同一个可信 Wi-Fi。选择电脑名称，或手动输入电脑「设置」中的局域网 IPv4。核对两端三组验证码，完全一致才确认。\n找不到设备？检查专用网络防火墙是否允许 TCP / UDP 47830，访客网络可能隔离设备。");
-        lesson(p,IslandArt.FILES,"02   文件与剪贴板",
-                "在「互传」选择文件并发送，对方确认后开始。直连时须两端都选择相同的文件加密模式，明文文件仅建议在可信网络使用。\n文字共享要两端开启。电脑复制后，在手机点「复制电脑文字」；手机点「发送手机剪贴板文字」后，在电脑按 Ctrl+V。键鼠和剪贴板文字始终加密。");
+        lesson(p,IslandArt.PAIR,"01   配对电脑与设备簿",
+                "两端使用新版连屿，连接同一个可信 Wi-Fi。选择电脑名称，或手动输入电脑「设置」中的局域网 IPv4。核对两端三组验证码，完全一致才确认。\n常用设备可收藏到「本机设备簿」，只保存别名和地址，不保存密钥或一次性密码，连接时仍须双端核验。找不到设备？检查专用网络防火墙是否允许 TCP / UDP 47830，访客网络可能隔离设备。");
+        lesson(p,IslandArt.FILES,"02   文件、共享清单与会话聊天",
+                "在「互传」选择文件并发送，对方确认后开始。直连时须两端选择相同的文件加密模式，明文文件仅建议在可信网络使用。\n加密连接下可把待发文件设为共享清单，对方按需浏览取件，每次发送仍须你确认；也可在「会话聊天」发送单行消息，仅本次连接可见，不写入剪贴板。\n剪贴板共享要两端开启，手机剪贴板仅在你点击发送时读取。键鼠和剪贴板文字始终加密。");
         lesson(p,IslandArt.REMOTE,"03   手机遥控电脑",
-                "「遥控 → 看画面」申请远程桌面，电脑允许后轻点画面、单指定位、长按拖动或双指滚动。点「放大画面」可横屏使用。选「仅键鼠」可节省流量，不传画面。发送中文后另按 Ctrl+V。离开遥控页或切后台即停止。");
+                "「遥控 → 看画面」申请远程桌面，电脑允许后轻点画面、单指定位、长按拖动或双指滚动，点「放大画面」可横屏使用。支持切换省流 / 均衡 / 清晰画质，多屏电脑可申请切换屏幕；还能用「直接输入文字」键入中文，不经剪贴板。\n选「仅键鼠」可节省流量，不传画面；长文本也可走剪贴板再按 Ctrl+V。离开遥控页或切后台即停止。");
         lesson(p,IslandArt.REMOTE,"04   电脑查看手机",
                 "电脑在「远程桌面」发起请求。允许通知，核对来人并确认系统投屏。只看画面无需无障碍权限。\n如需操作，先在「遥控 → 远程触控设置」手动启用服务。收到请求后点「投屏并触控」，允许桌面与普通应用或自行勾选多项。投屏后，先在手机上回到桌面或打开已允许的应用。电脑随后可以点按、滑动、返回或回主页。\n设置、授权弹窗、连屿本身、屏幕边缘或无法识别的窗口可能暂停操作。即使无法操作，对方仍能看到共享画面。请避免分屏和敏感操作。退到后台不会停止，请点通知或红色按钮停止；锁屏、旋转或满 10 分钟会结束。");
         lesson(p,IslandArt.BRAND,"05   收起而不退出",
@@ -806,21 +1309,24 @@ public final class MainActivity extends Activity {
         lesson(p,IslandArt.PAIR,"06   跨网连接",
                 "有虚拟网卡可先手填对方内网 IPv4。使用自建中继时，在「设备 → 手动连接 → 使用自建中继」填服务器地址与密钥。一端发出邀请，另一端填对方的 9 位 ID 和 8 位一次性密码，点「连接 ID」，再核对验证码。ID 只用于寻址，不是登录账号。也可用传统中继，一端等待、一端发起。");
         action(p,"添加桌面小组件",true,()->BridgeService.pin(this));
-        line(p,"连屿 Linkloom  ·  0.6.2",14).setGravity(Gravity.CENTER);
+        line(p,"连屿 Linkloom  ·  0.7.0",14).setGravity(Gravity.CENTER);
     }
     private void refresh(){
         try{
-            if(BridgeService.stopped()){
+            if(BridgeService.exited()){
                 closing=true;finishAndRemoveTask();return;
             }
+            String failure=BridgeService.failure();
+            if(!failure.isEmpty()){serviceFailed(failure);return;}
             String data=BridgeService.snapshot();
             if(data==null||data.equals(lastSnapshot)&&!(awaitingRemote>0&&SystemClock.uptimeMillis()>=awaitingRemote))return;
             JSONObject next=new JSONObject(data);
             if(next.optJSONObject("link")==null)return;
             lastSnapshot=data;model=next;link=obj(model,"link");clip=obj(model,"clip");
-            int sid=model.optInt("sid");
+            long sid=model.optLong("sid");
             if(seenSid!=sid){
                 if(seenSid>=0)text.setText("");
+                clearChat();
                 clearRemote();lastClipSerial=-1;
                 seenSid=sid;
             }
@@ -845,6 +1351,10 @@ public final class MainActivity extends Activity {
     }
     private void render(){
         boolean idle=phase().isEmpty(), ready=ready();
+        JSONObject book=obj(model,"book");
+        String bookError=book.optString("error");
+        set(bookStatus,bookError.isEmpty()?arr(book,"entries").length()+" 个收藏 · 不保存密钥或一次性密码":bookError);
+        enable(bookOpen,model.has("book"));
         boolean udp=!model.isNull("udp_stun");
         set(udpStatus,udp?"本次运行已设置 STUN："+model.optString("udp_stun"):"默认关闭。双端配置 STUN 并确认中继配对后才尝试。");
         set(udpAction,udp?"修改 STUN":"配置 STUN");enable(udpAction,idle);
@@ -906,7 +1416,9 @@ public final class MainActivity extends Activity {
                 String dest=pc.optString("ip");LinearLayout r=row(nearby,10);
                 TextView info=title(pc.optString("name")+"\n"+dest,14,INK,false);
                 r.addView(info,new LinearLayout.LayoutParams(0,WRAP,1));
-                r.addView(button("连接",false,()->dial(dest)),lp(dp(76),dp(46)));
+                r.addView(button("收藏",false,()->editBook(0,pc.optString("name"),"",dest,"","")),lp(dp(61),dp(46)));
+                LinearLayout.LayoutParams dialSize=lp(dp(61),dp(46));dialSize.leftMargin=dp(8);
+                r.addView(button("连接",false,()->dial(dest)),dialSize);
             }
         }
         boolean encrypted=cfg.optBoolean("encrypted",false);
@@ -918,12 +1430,15 @@ public final class MainActivity extends Activity {
         enable(encrypt,idle);
         JSONArray files=arr(model,"queue");
         boolean busy=model.optJSONObject("outgoing")!=null || model.optBoolean("packing");
+        boolean published=extra().optLong("published")!=0;
         set(queue,files.length()==0?"选择手机里的文件，接收方确认后传输。":brief(files,6));
-        enable(pick,!busy);enable(send,!busy&&ready&&files.length()>0);
-        set(send,ready?"发送"+(files.length()>0?" "+files.length()+" 项":""):"请先连接");
-        show(clear,files.length()>0&&!busy);
+        enable(pick,!busy&&!published);enable(send,!busy&&!published&&ready&&files.length()>0);
+        set(send,published?"已共享，撤回后可发送全部":ready?"发送"+(files.length()>0?" "+files.length()+" 项":""):"请先连接");
+        show(clear,files.length()>0&&!busy&&!published);enable(clear,!busy&&!published);
         showProgress("outgoing",upload,upBar,endUpload);
         showProgress("incoming",download,downBar,endDownload);
+        renderShelf();
+        renderChat();
         JSONArray records=arr(model,"history");StringBuilder log=new StringBuilder();
         for(int k=0;k<Math.min(records.length(),6);k++){
             JSONObject r=records.optJSONObject(k);if(r==null)continue;
@@ -937,6 +1452,7 @@ public final class MainActivity extends Activity {
         if(serial!=lastClipSerial&&clip.optBoolean("enabled")&&!clip.optString("inbox").isEmpty())toast("电脑发来文字，前往「互传」复制");
         lastClipSerial=serial;
         renderRemote();
+        if(optionsDialog!=null&&optionsValid!=null&&!optionsValid.getAsBoolean())dismissOptions();
     }
     private void styleMode(TextView choice,boolean active,boolean unlocked){
         if(choice.isSelected()!=active||choice.getTag()==null){
@@ -955,15 +1471,22 @@ public final class MainActivity extends Activity {
         show(hostStop,receiving);
         if(receiving)set(hostStop,(share.optBoolean("touch")?"投屏与触控中":"投屏中")+"  ·  立即停止");
         if(host&&requestSid>=0)clearRemote();
-        if(share!=null||!ready||SystemClock.uptimeMillis()>=awaitingRemote)awaitingRemote=0;
+        long shareId=share==null?0:share.optLong("id");
+        boolean switchingOld=switchingFrom>0&&shareId==switchingFrom&&SystemClock.uptimeMillis()<awaitingRemote;
+        if((share!=null&&!switchingOld)||!ready||SystemClock.uptimeMillis()>=awaitingRemote){
+            awaitingRemote=0;switchingFrom=0;
+        }
         boolean local=requestSid>=0&&requestSid==seenSid&&ready&&foreground&&page==2;
         // After Activity recreation or late approval, never adopt an orphaned session.
         if(ready&&("view".equals(side)||"mobile".equals(side))&&!local)
-            BridgeService.send("stop",share.optInt("id"),"",false);
+            BridgeService.send("stop",shareId,"",false);
         boolean asking=local&&(awaitingRemote>0||"asking".equals(phase));
-        boolean allowed=local&&"sending".equals(phase)&&(showVideo?"view":"mobile").equals(side);
-        int current=allowed?share.optInt("id"):0;
-        if(current<=0&&controlId>0)clearRemote();
+        boolean allowed=local&&!switchingOld&&"sending".equals(phase)&&(showVideo?"view":"mobile").equals(side);
+        long current=allowed?shareId:0;
+        if(current<=0&&controlId>0){
+            if(asking)resetRemoteViews();
+            else clearRemote();
+        }
         if(share==null&&!asking)requestSid=-1;
         boolean live=current>0;
         if(live&&controlId!=current){
@@ -972,9 +1495,26 @@ public final class MainActivity extends Activity {
             panes[2].post(()->panes[2].scrollTo(0,0));
         }
         boolean unlocked=share==null&&!asking;
+        boolean videoExtras=live&&showVideo&&supports("desktop");
         styleMode(viewMode,showVideo,unlocked);styleMode(padMode,!showVideo,unlocked);
         show(controls,live);show(hostAccess,unlocked);show(displaySlot,showVideo);
         show(pad,!showVideo);show(expandButton,showVideo);
+        show(videoTools,videoExtras);show(directCard,videoExtras);
+        if(videoExtras){
+            JSONObject view=obj(extra(),"view");
+            String quality=view.optString("quality","balanced");
+            for(int k=0;k<QUALITIES.length;k++)
+                styleMode(qualityButtons[k],QUALITIES[k].equals(quality),true);
+            JSONArray displays=arr(view,"displays");
+            int currentDisplay=view.optInt("current",0);
+            boolean multi=displays.length()>1;
+            show(displayButton,multi);
+            if(multi){
+                String currentLabel=currentDisplay>=0&&currentDisplay<displays.length()
+                        ?displays.optString(currentDisplay):"屏幕 "+(currentDisplay+1);
+                set(displayButton,"切换屏幕 · "+currentLabel);
+            }
+        }
         set(largeTitle,"正在控制 · "+peer);
         set(touchHint,showVideo?"轻点画面选择，滑动定位，长按拖动，两指上下滚动。放大后可横屏使用。":
                 "单指滑动指针，两指上下滚动。电脑端按 Esc 可停止。");
@@ -991,6 +1531,7 @@ public final class MainActivity extends Activity {
         if(key.equals(modalKey))return;
         dismissPrompt();
         if(PhoneHost.active(sid,id))return;
+        dismissOptions();dismissBook();
         modalKey=key;
         boolean control=PhoneHost.canControl(this);
         String who=link.optString("peer")+"  ·  "+link.optString("addr");
@@ -1032,10 +1573,46 @@ public final class MainActivity extends Activity {
         JSONObject incoming=model.optJSONObject("incoming");
         boolean verify="verify".equals(phase())&&!link.optBoolean("confirmed");
         boolean offer=ready()&&incoming!=null&&"wait".equals(incoming.optString("phase"));
-        int id=offer?incoming.optInt("id"):0;
+        JSONObject pick=!verify&&!offer&&ready()?extra().optJSONObject("pick"):null;
+        if(pick!=null){
+            long pickId=pick.optLong("id");
+            int slot=pick.optInt("slot",-1);
+            JSONObject item=slot>=0?arr(model,"queue").optJSONObject(slot):null;
+            if(pickId<=0||item==null){
+                if(pickId>0)emit("answerFetch",pickId,"",false);
+                dismissPrompt();return;
+            }
+            String key=seenSid+":pick:"+pickId+(host?":projection":"");
+            if(key.equals(modalKey))return;
+            dismissPrompt();dismissOptions();dismissBook();
+            if(requestSid>=0)stopRemote();
+            modalKey=key;
+            String content=link.optString("peer")+"  ·  "+link.optString("addr")+"\n\n"
+                    +item.optString("name")+"  ·  "+bytes(item.optLong("size"))
+                    +"\n\n仅发送此文件。文件内容已加密。";
+            AlertDialog.Builder dialog=new AlertDialog.Builder(this)
+                    .setTitle("对方申请取件？")
+                    .setMessage(content).setCancelable(false)
+                    .setNegativeButton("拒绝",(d,b)->{
+                        if(key.equals(modalKey))emit("answerFetch",pickId,"",false);
+                    })
+                    .setPositiveButton("同意发送",(d,b)->{
+                        if(key.equals(modalKey))emit("answerFetch",pickId,"",true);
+                    });
+            if(host)dialog.setNeutralButton("停止投屏",(d,b)->stopHost());
+            prompt=dialog.create();
+            Window w=prompt.getWindow();
+            if(w!=null)w.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            prompt.show();
+            Button yes=prompt.getButton(AlertDialog.BUTTON_POSITIVE);
+            if(yes!=null)yes.setFilterTouchesWhenObscured(true);
+            return;
+        }
+        long id=offer?incoming.optLong("id"):0;
         String key=!verify&&!offer?"":seenSid+":"+(verify?"pair":id)+(host?":projection":"");
         if(key.equals(modalKey))return;
         dismissPrompt();if(key.isEmpty())return;
+        dismissOptions();dismissBook();
         if(requestSid>=0)stopRemote();
         modalKey=key;
         String peer=link.optString("peer");

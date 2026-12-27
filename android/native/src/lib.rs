@@ -1,8 +1,12 @@
 //! The Android bridge reuses the same pairing, file streaming and session code.
 #[path = "../../../src/account.rs"]
 mod account;
+#[path = "../../../src/address_book.rs"]
+mod address_book;
 #[path = "../../../src/clip_sync.rs"]
 mod clip_sync;
+#[path = "../../../src/features.rs"]
+mod features;
 #[path = "../../../src/files.rs"]
 mod files;
 mod frame_signal;
@@ -42,6 +46,9 @@ use std::{
 // Only the service owns a session. Activity recreation does not replace it.
 static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
 static VIEW_FRAME: frame_signal::Pulse = frame_signal::Pulse::new();
+// Book mutations are serialized across service instances. Input, projection,
+// and network sessions never need this lock.
+static BOOK_IO: Mutex<()> = Mutex::new(());
 
 pub(crate) fn frame_changed() {
     VIEW_FRAME.posted();
@@ -67,13 +74,13 @@ fn stop() {
     }
 }
 
-fn init(name: String, dir: PathBuf, encrypted: bool) -> Result<()> {
+fn init(name: String, dir: PathBuf, private_files: PathBuf, encrypted: bool) -> Result<()> {
     ensure!(model::valid_name(&name), "无效设备名称");
     // BridgeService passes getCanonicalFile() for either app-private downloads path.
     ensure!(
         dir.is_absolute()
             && dir.is_dir()
-            && fs::canonicalize(&dir)? == dir
+            && fs::canonicalize(&dir).is_ok_and(|p| p == dir)
             && (dir.ends_with("app.linkloom/files/Download/Linkloom")
                 || dir.ends_with("app.linkloom/files/Downloads/Linkloom")),
         "接收目录不可用"
@@ -86,9 +93,71 @@ fn init(name: String, dir: PathBuf, encrypted: bool) -> Result<()> {
         encrypted,
         side: model::default_side(),
     });
+    let private_path = private_files.to_str().is_some_and(|raw| {
+        let app_user_dir = |tail: &str| {
+            tail.split_once('/')
+                .is_some_and(|(user, tail)| digits(user) && tail == "app.linkloom/files")
+        };
+        raw == "/data/data/app.linkloom/files"
+            || raw.strip_prefix("/data/user/").is_some_and(app_user_dir)
+            || raw
+                .strip_prefix("/mnt/expand/")
+                .and_then(|tail| tail.split_once("/user/"))
+                .is_some_and(|(volume, tail)| {
+                    volume.len() == 36
+                        && volume.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+                        && app_user_dir(tail)
+                })
+    });
+    {
+        let mut m = app.lock().unwrap();
+        if private_path
+            && private_files.is_dir()
+            && fs::canonicalize(&private_files).is_ok_and(|p| p == private_files)
+        {
+            m.book = address_book::Book::open(private_files.join("address-book.json"));
+        } else {
+            // An unusual OS mount can make the address book unavailable,
+            // but must not disable direct transfer or remote assistance.
+            m.note("未找到应用私有目录，无法保存设备簿");
+        }
+    }
     lan::start(app.clone());
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum BookEdit {
+    Reload,
+    Save { id: u32, draft: address_book::Draft },
+    Remove { id: u32 },
+}
+
+fn edit_book(app: &Shared, edit: BookEdit) -> Result<serde_json::Value> {
+    // This mutex only serializes file operations, not the session model.
+    let _io = BOOK_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = {
+        let m = app.lock().unwrap();
+        ensure!(!m.stopped, "连接服务已停止");
+        m.book.clone()
+    };
+    // No file work under the model lock. Reload makes a restarted service
+    // observe any completed write from its predecessor before modifying it.
+    let status = book.reload().and_then(|()| match edit {
+        BookEdit::Reload => Ok(()),
+        BookEdit::Save { id, draft } => book.save(id, draft).map(|_| ()),
+        BookEdit::Remove { id } => book.remove(id),
+    });
+    let payload = match status {
+        Ok(()) => serde_json::json!({ "ok": true, "book": book }),
+        Err(e) => serde_json::json!({ "ok": false, "book": book, "message": e.to_string() }),
+    };
+    let mut m = app.lock().unwrap();
+    ensure!(!m.stopped, "连接服务已停止");
+    m.book = book;
+    Ok(payload)
 }
 
 #[derive(Deserialize)]
@@ -234,6 +303,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
         "stage" => m.stage(a.paths)?,
         "clear" => {
             ensure!(m.outgoing.is_none(), "发送中不能清空列表");
+            ensure!(m.link.extra.published == 0, "请先撤回共享文件列表");
             m.clear();
         }
         "confirm" if m.link.phase == "verify" => m.command(Cmd::Confirm)?,
@@ -250,6 +320,8 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 "请先完成配对"
             );
             match a.op.as_str() {
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "switchDisplay" =>
+                    features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "send" => m.command(Cmd::Send)?,
                 "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
                 "cancel" => m.command(Cmd::Cancel(a.id))?,
@@ -489,12 +561,40 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeInit(
     _: JClass,
     name: JString,
     receive: JString,
+    private_files: JString,
     encrypted: jboolean,
 ) {
     guarded(env, (), |env| {
         let name: String = env.get_string(&name)?.into();
         let path: String = env.get_string(&receive)?.into();
-        init(name, PathBuf::from(path), encrypted != JNI_FALSE)
+        let private: String = env.get_string(&private_files)?.into();
+        if let Err(problem) = init(
+            name,
+            PathBuf::from(path),
+            PathBuf::from(private),
+            encrypted != JNI_FALSE,
+        ) {
+            // init returns fixed diagnostics only. Do not publish paths,
+            // raw action data or arbitrary JNI errors to the Activity.
+            env.throw_new("java/lang/IllegalStateException", problem.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeEditBook(
+    env: JNIEnv,
+    _: JClass,
+    json: JString,
+) -> jstring {
+    guarded(env, std::ptr::null_mut(), |env| {
+        let raw: String = env.get_string(&json)?.into();
+        ensure!(raw.len() <= 4096, "设备簿请求过大");
+        let edit: BookEdit = serde_json::from_str(&raw)?;
+        let app = current().context("连接服务未启动")?;
+        let payload = edit_book(&app, edit)?;
+        Ok(env.new_string(serde_json::to_string(&payload)?)?.into_raw())
     })
 }
 

@@ -133,6 +133,7 @@ pub struct Nic {
 }
 #[derive(Default, Serialize)]
 pub struct Link {
+    pub extra: crate::features::State,
     pub room: String,
     pub invite: String,
     pub encrypted: bool,
@@ -151,6 +152,7 @@ pub struct Link {
 #[derive(Debug)]
 pub enum Cmd {
     Confirm,
+    Extra(crate::features::Action),
     Send,
     Reply(u32, bool),
     Cancel(u32),
@@ -196,6 +198,8 @@ pub struct Job {
     pub index: usize,
     pub start: u64,
     pub clipboard: bool,
+    #[serde(skip)]
+    pub from_shelf: bool,
 }
 impl Job {
     pub fn new(id: u32, items: Vec<Item>) -> Result<Self> {
@@ -208,6 +212,7 @@ impl Job {
             phase: "wait",
             start: 0,
             clipboard: false,
+            from_shelf: false,
         })
     }
     pub fn start(&mut self) {
@@ -260,9 +265,16 @@ pub struct Model {
     pub clip_epoch: u32,
     pub config: Config,
     pub account: crate::account::State,
+    pub book: crate::address_book::Book,
+    #[cfg(windows)]
+    pub book_busy: bool,
     pub udp_stun: Option<std::net::SocketAddrV4>,
     #[cfg(windows)]
     pub unattended_seconds: u16,
+    #[cfg(windows)]
+    pub screen_selection: String,
+    #[cfg(windows)]
+    pub screens: Vec<crate::screen::MonitorChoice>,
     pub device_id: String,
     pub last_error: String,
     #[cfg(windows)]
@@ -309,9 +321,16 @@ impl Model {
             clip_epoch: 0,
             config,
             account: Default::default(),
+            book: Default::default(),
+            #[cfg(windows)]
+            book_busy: false,
             udp_stun: None,
             #[cfg(windows)]
             unattended_seconds: 0,
+            #[cfg(windows)]
+            screen_selection: String::new(),
+            #[cfg(windows)]
+            screens: Vec::new(),
             device_id: String::new(),
             last_error: String::new(),
             #[cfg(windows)]
@@ -343,6 +362,7 @@ impl Model {
     }
     pub fn stage(&mut self, paths: Vec<PathBuf>) -> Result<()> {
         ensure!(self.outgoing.is_none(), "请先完成正在发送的任务");
+        ensure!(self.link.extra.published == 0, "请先撤回共享文件列表");
         let mut next = self.paths.clone();
         for p in paths {
             if !next.contains(&p) {
@@ -367,7 +387,7 @@ impl Model {
             return;
         };
         let ok = result == "完成";
-        if sent && ok && !job.clipboard {
+        if sent && ok && !job.clipboard && !job.from_shelf {
             self.clear();
         }
         self.note(if ok {

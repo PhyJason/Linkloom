@@ -33,9 +33,9 @@ impl Drop for Kvm {
 }
 
 impl Kvm {
-    pub(crate) fn request(&mut self, app: &Shared, w: &Wire, id: u32, side: String) -> Result<()> {
+    pub(crate) fn request(&mut self, app: &Shared, w: &Wire, id: u32, side: String, switch: Option<(u32,u8)>) -> Result<()> {
         let mut m = app.lock().unwrap();
-        if self.id.is_some()
+        if (self.id.is_some() && switch.is_none())
             || m.stopped
             || !matches!(side.as_str(), "mobile" | "view")
             || m.link.phase != "ready"
@@ -43,7 +43,16 @@ impl Kvm {
         {
             return Ok(());
         }
-        w.send(Msg::Control(id, side.clone()))?;
+        if let Some((old, slot)) = switch {
+            w.send(Msg::SwitchDisplay(id, old, slot))?;
+            *self = Self::default();
+            m.frame = None;
+            #[cfg(target_os = "android")]
+            crate::frame_changed();
+        } else {
+            w.send(Msg::Control(id, side.clone()))?;
+        }
+        m.link.extra.view = Default::default();
         self.id = Some(id);
         self.deadline = Some(Instant::now() + Duration::from_secs(60));
         m.sharing = Some(Sharing {
@@ -174,6 +183,7 @@ impl Kvm {
         *self = Self::default();
         let mut m = app.lock().unwrap();
         m.sharing = None;
+        m.link.extra.view = Default::default();
         m.frame = None;
         #[cfg(target_os = "android")]
         crate::frame_changed();

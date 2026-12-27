@@ -1,27 +1,30 @@
-//! One in-memory primary-display frame per call. The session owns the visible,
+//! One in-memory frame of the locally selected display. The session owns the visible,
 //! consented share, its lifetime and its frame rate. No desktop is ever switched.
 use anyhow::{bail, ensure, Result};
 use jpeg_encoder::{ColorType, Encoder};
+use serde::Serialize;
 use std::{mem::size_of, ptr::null_mut};
-use windows_sys::Win32::{
-    Foundation::{HANDLE, POINT},
-    Graphics::Gdi::*,
-    System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::GetCurrentThreadId},
-    UI::{
-        HiDpi::{
-            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        },
-        WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN,
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{HANDLE, POINT, RECT},
+        Graphics::Gdi::*,
+        System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        UI::{
+            HiDpi::{
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            },
+            WindowsAndMessaging::{
+                GetPhysicalCursorPos, GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CMONITORS,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            },
         },
     },
 };
 use zeroize::Zeroizing;
 
-use crate::video::Frame;
-
-const MAX_JPEG: usize = 400 * 1024;
+use crate::video::{Frame, Quality, MAX_FRAME};
 
 fn named(handle: HANDLE, expected: &str) -> bool {
     let mut name = [0u16; 64];
@@ -95,11 +98,298 @@ pub(crate) fn require_desktop() -> Result<()> {
 }
 
 struct Dpi(DPI_AWARENESS_CONTEXT);
+impl Dpi {
+    fn physical() -> Result<Self> {
+        let old =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure!(!old.is_null(), "无法读取显示器物理坐标");
+        Ok(Self(old))
+    }
+}
 impl Drop for Dpi {
     fn drop(&mut self) {
         unsafe {
             SetThreadDpiAwarenessContext(self.0);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl Rect {
+    fn new(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        // The virtual desktop fits signed 16-bit screen coordinates on
+        // Windows; reject nonsensical lengths before scaling or capture.
+        (width > 0
+            && height > 0
+            && x.checked_add(width).is_some()
+            && y.checked_add(height).is_some())
+        .then_some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn contains(self, p: POINT) -> bool {
+        (self.x..self.x + self.width).contains(&p.x)
+            && (self.y..self.y + self.height).contains(&p.y)
+    }
+
+    fn point(self, x: u16, y: u16) -> POINT {
+        let pixel = |position: u16, length: i32| -> i32 {
+            ((i64::from(position) * i64::from(length - 1) + 32767) / 65535) as i32
+        };
+        POINT {
+            x: self.x + pixel(x, self.width),
+            y: self.y + pixel(y, self.height),
+        }
+    }
+
+    fn cursor(self, point: POINT) -> (u16, u16) {
+        (
+            coordinate(point.x.saturating_sub(self.x), self.width),
+            coordinate(point.y.saturating_sub(self.y), self.height),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Monitor {
+    handle: usize,
+    device: [u16; 32],
+    rect: Rect,
+    primary: bool,
+}
+
+impl Monitor {
+    fn by_handle(handle: HMONITOR) -> Option<Self> {
+        let mut d = MONITORINFOEXW::default();
+        d.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if handle.is_null()
+            || unsafe { GetMonitorInfoW(handle, &mut d.monitorInfo) } == 0
+            || d.szDevice[0] == 0
+            || !d.szDevice.contains(&0)
+        {
+            return None;
+        }
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = d.monitorInfo.rcMonitor;
+        let rect = Rect::new(
+            left,
+            top,
+            right.checked_sub(left)?,
+            bottom.checked_sub(top)?,
+        )?;
+        Some(Self {
+            handle: handle as usize,
+            device: d.szDevice,
+            rect,
+            primary: d.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        })
+    }
+
+    fn device_name(&self) -> String {
+        String::from_utf16_lossy(
+            &self.device[..self
+                .device
+                .iter()
+                .position(|ch| *ch == 0)
+                .unwrap_or(self.device.len())],
+        )
+    }
+
+    fn id(&self) -> String {
+        let r = self.rect;
+        format!(
+            "{}:{:x}:{}:{}:{}:{}",
+            self.device_name(),
+            self.handle,
+            r.x,
+            r.y,
+            r.width,
+            r.height
+        )
+    }
+}
+
+#[cfg(not(test))]
+unsafe extern "system" fn collect(
+    handle: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: isize,
+) -> windows_sys::core::BOOL {
+    let monitors = unsafe { &mut *(data as *mut Vec<Monitor>) };
+    if let Some(monitor) = Monitor::by_handle(handle) {
+        monitors.push(monitor);
+    }
+    1
+}
+
+#[cfg(test)]
+fn synthetic_monitors() -> Vec<Monitor> {
+    [
+        (1, 0, 0, 1920, 1080, true),
+        (2, -1280, -400, 1280, 1024, false),
+    ]
+    .into_iter()
+    .map(|(handle, x, y, width, height, primary)| {
+        let mut device = [0; 32];
+        for (ch, slot) in format!("DISPLAY{handle}").encode_utf16().zip(&mut device) {
+            *slot = ch;
+        }
+        Monitor {
+            handle,
+            device,
+            rect: Rect::new(x, y, width, height).unwrap(),
+            primary,
+        }
+    })
+    .collect()
+}
+
+fn monitors() -> Result<Vec<Monitor>> {
+    #[cfg(test)]
+    return Ok(synthetic_monitors());
+    #[cfg(not(test))]
+    {
+        let _dpi = Dpi::physical()?;
+        let mut monitors = Vec::<Monitor>::new();
+        ensure!(
+            unsafe {
+                EnumDisplayMonitors(
+                    null_mut(),
+                    null_mut(),
+                    Some(collect),
+                    (&mut monitors as *mut Vec<Monitor>) as isize,
+                )
+            } != 0,
+            "无法列出本机显示器"
+        );
+        monitors.sort_unstable_by_key(|m| (!m.primary, m.rect.x, m.rect.y, m.handle));
+        Ok(monitors)
+    }
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+pub struct MonitorChoice {
+    pub id: String,
+    pub label: String,
+    pub primary: bool,
+}
+
+pub fn choices() -> Vec<MonitorChoice> {
+    monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| MonitorChoice {
+            id: m.id(),
+            label: format!(
+                "显示器 {}{} · {} × {}",
+                i + 1,
+                if m.primary { "（主）" } else { "" },
+                m.rect.width,
+                m.rect.height
+            ),
+            primary: m.primary,
+        })
+        .collect()
+}
+
+fn virtual_rect() -> Result<Rect> {
+    unsafe {
+        Rect::new(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+    .ok_or_else(|| anyhow::anyhow!("无法读取虚拟桌面坐标"))
+}
+
+// Freeze the monitor at consent time. A lost/moved display doesn't silently
+// switch remote viewing or input to another display.
+#[derive(Clone, Debug)]
+pub struct Target {
+    monitor: Monitor,
+    desktop: Rect,
+}
+
+impl Target {
+    pub fn id(&self) -> String {
+        self.monitor.id()
+    }
+
+    pub fn resolve(id: &str) -> Result<Self> {
+        if !cfg!(test) {
+            require_desktop()?;
+        }
+        let monitor = monitors()?
+            .into_iter()
+            .find(|m| {
+                if id.is_empty() {
+                    m.primary
+                } else {
+                    m.id() == id
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("选定显示器已断开或位置已变化，请在本机重新选择"))?;
+        let desktop = if cfg!(test) {
+            Rect::new(-1280, -400, 3200, 1480).unwrap()
+        } else {
+            let _dpi = Dpi::physical()?;
+            virtual_rect()?
+        };
+        let r = monitor.rect;
+        ensure!(
+            desktop.contains(r.point(0, 0)) && desktop.contains(r.point(u16::MAX, u16::MAX)),
+            "选定显示器不在当前虚拟桌面内，请重新选择"
+        );
+        let target = Self { monitor, desktop };
+        target.validate()?;
+        Ok(target)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        require_desktop()?;
+        let _dpi = Dpi::physical()?;
+        ensure!(
+            self.matches_configuration(
+                Monitor::by_handle(self.monitor.handle as HMONITOR),
+                virtual_rect()?
+            ),
+            "显示器已断开或布局已变化，请在本机重新选择"
+        );
+        Ok(())
+    }
+
+    fn matches_configuration(&self, monitor: Option<Monitor>, desktop: Rect) -> bool {
+        monitor.as_ref() == Some(&self.monitor) && desktop == self.desktop
+    }
+
+    pub fn point(&self, x: u16, y: u16) -> POINT {
+        self.monitor.rect.point(x, y)
+    }
+
+    pub fn contains(&self, point: POINT) -> bool {
+        self.monitor.rect.contains(point)
     }
 }
 
@@ -123,7 +413,7 @@ impl Drop for Surface {
                 DeleteObject(self.dib);
             }
             if !self.display.is_null() {
-                ReleaseDC(null_mut(), self.display);
+                DeleteDC(self.display);
             }
         }
     }
@@ -155,6 +445,7 @@ fn encode(bgra: &[u8], (w, h): Size, quality: u8) -> Result<Vec<u8>> {
 
 #[derive(Default)]
 pub struct EncodeCache {
+    quality: Quality,
     size: Size,
     pixels: Zeroizing<Vec<u8>>,
     jpeg: Zeroizing<Vec<u8>>,
@@ -169,7 +460,7 @@ impl EncodeCache {
         if self.retry != 0 {
             // Continuous motion: avoid retaining and comparing every frame.
             self.retry -= 1;
-            return compress(pixels, size);
+            return compress(pixels, size, self.quality);
         }
         if self.size == size && !self.jpeg.is_empty() {
             if self.pixels.as_slice() == pixels {
@@ -179,15 +470,16 @@ impl EncodeCache {
             self.misses += 1;
             if self.misses >= 3 {
                 *self = Self {
+                    quality: self.quality,
                     retry: 12,
                     ..Default::default()
                 };
-                return compress(pixels, size);
+                return compress(pixels, size, self.quality);
             }
         } else {
             self.misses = 0;
         }
-        let jpeg = compress(pixels, size)?;
+        let jpeg = compress(pixels, size, self.quality)?;
         if self.pixels.len() != pixels.len() {
             // Drop/wipe the previous frame before resizing its allocation.
             self.pixels = Zeroizing::new(pixels.to_vec());
@@ -201,12 +493,19 @@ impl EncodeCache {
 
     /// Capture exactly one frame. An error ends this share; do not request
     /// elevation or retry against any other desktop.
-    pub fn capture(&mut self) -> Result<Frame> {
-        capture_frame(self)
+    pub fn capture(&mut self, target: &Target, quality: Quality) -> Result<Frame> {
+        // Even a static frame can need a different JPEG at the same size.
+        if self.quality != quality {
+            *self = Self {
+                quality,
+                ..Default::default()
+            };
+        }
+        capture_frame(self, target)
     }
 }
 
-fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
+fn capture_frame(cache: &mut EncodeCache, target: &Target) -> Result<Frame> {
     // Session integration tests must never sample the user's actual desktop.
     if cfg!(test) {
         return Ok(Frame {
@@ -215,13 +514,12 @@ fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
             y: 456,
         });
     }
-    require_desktop()?;
-    let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    ensure!(!old.is_null(), "无法读取主屏物理尺寸");
-    let _dpi = Dpi(old);
-    let source = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    ensure!(source.0 > 0 && source.1 > 0, "主显示器不可用");
-    let display = unsafe { GetDC(null_mut()) };
+    target.validate()?;
+    let _dpi = Dpi::physical()?;
+    let source = target.monitor.rect;
+    // An explicit DISPLAY DC covers the virtual desktop. StretchBlt copies
+    // only the frozen logical monitor rectangle, including negative offsets.
+    let display = unsafe { CreateDCW(w!("DISPLAY"), null_mut(), null_mut(), null_mut()) };
     ensure!(!display.is_null(), "无法获取屏幕设备");
     let mut surface = Surface {
         display,
@@ -229,7 +527,10 @@ fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
     };
     surface.memory = unsafe { CreateCompatibleDC(display) };
     ensure!(!surface.memory.is_null(), "无法创建设备上下文");
-    let (width, height) = fit(source, (1280, 800));
+    let (width, height) = fit(
+        (source.width, source.height),
+        cache.quality.profile().max_size,
+    );
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -265,14 +566,26 @@ fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
             .cast::<u8>()
             .write_bytes(0, (width * height * 4) as usize);
         ensure!(
-            StretchBlt(dc, 0, 0, width, height, display, 0, 0, source.0, source.1, SRCCOPY) != 0
+            StretchBlt(
+                dc,
+                0,
+                0,
+                width,
+                height,
+                display,
+                source.x,
+                source.y,
+                source.width,
+                source.height,
+                SRCCOPY
+            ) != 0
                 && GdiFlush() != 0,
-            "无法读取主屏画面"
+            "无法读取所选显示器的画面"
         );
     }
     let mut cursor = POINT::default();
     ensure!(
-        unsafe { GetCursorPos(&mut cursor) } != 0,
+        unsafe { GetPhysicalCursorPos(&mut cursor) } != 0,
         "无法读取指针位置"
     );
     // After GdiFlush the DIB is exclusively read until the surface drops.
@@ -280,23 +593,27 @@ fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
         unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), (width * height * 4) as usize) };
     let jpeg = cache.encode(pixels, (width, height))?;
     drop(surface);
-    require_desktop()?;
-    Ok(Frame {
-        jpeg,
-        x: coordinate(cursor.x, source.0),
-        y: coordinate(cursor.y, source.1),
-    })
+    target.validate()?;
+    let (x, y) = source.cursor(cursor);
+    Ok(Frame { jpeg, x, y })
 }
 
 #[cfg(test)]
 pub fn capture() -> Result<Frame> {
-    EncodeCache::default().capture()
+    EncodeCache::default().capture(&Target::resolve("")?, Quality::default())
 }
 
-fn compress(pixels: &[u8], size: Size) -> Result<Vec<u8>> {
-    let first = encode(pixels, size, 74)?;
-    if first.len() <= MAX_JPEG {
+fn compress(pixels: &[u8], size: Size, quality: Quality) -> Result<Vec<u8>> {
+    let first = encode(pixels, size, quality.profile().jpeg)?;
+    if first.len() <= MAX_FRAME {
         return Ok(first);
+    }
+    // Try balanced at full resolution before sacrificing detail in Sharp.
+    if quality == Quality::Sharp {
+        let balanced = encode(pixels, size, Quality::Balanced.profile().jpeg)?;
+        if balanced.len() <= MAX_FRAME {
+            return Ok(balanced);
+        }
     }
     // Downsample the same frame; never take a second screen sample on retry.
     let (w, h) = fit(size, (960, 600));
@@ -308,9 +625,12 @@ fn compress(pixels: &[u8], size: Size) -> Result<Vec<u8>> {
             small.extend_from_slice(&pixels[start..start + 4]);
         }
     }
-    for quality in [58, 36, 20] {
-        let jpeg = encode(&small, (w, h), quality)?;
-        if jpeg.len() <= MAX_JPEG {
+    for q in [58, 36, 20] {
+        if q >= quality.profile().jpeg {
+            continue;
+        }
+        let jpeg = encode(&small, (w, h), q)?;
+        if jpeg.len() <= MAX_FRAME {
             return Ok(jpeg);
         }
     }
@@ -329,6 +649,76 @@ mod tests {
         assert_eq!(coordinate(99, 100), 65535);
         assert_eq!(coordinate(1, 3), 32768);
     }
+
+    #[test]
+    fn profiles_fit_decoder_and_limit_noisy_frames() -> Result<()> {
+        for (quality, size) in [
+            (Quality::Saver, (960, 600)),
+            (Quality::Balanced, (1280, 800)),
+            (Quality::Sharp, (1280, 800)),
+        ] {
+            assert_eq!(fit((3840, 2400), quality.profile().max_size), size);
+            let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+            let mut noise = 1u32;
+            for p in pixels.as_chunks_mut::<4>().0 {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                p.copy_from_slice(&noise.to_le_bytes());
+            }
+            if quality == Quality::Sharp {
+                assert!(encode(&pixels, size, quality.profile().jpeg)?.len() > MAX_FRAME);
+            }
+            let jpeg = compress(&pixels, size, quality)?;
+            assert!(jpeg.len() <= MAX_FRAME);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_physical_points_are_clipped_to_the_selected_monitor() {
+        let choices = choices();
+        assert_eq!(choices.len(), 2);
+        assert!(choices[0].primary);
+        let main = Target::resolve("").unwrap();
+        assert!(main.monitor.primary);
+        let secondary = Target::resolve(&choices[1].id).unwrap();
+        assert!(!secondary.monitor.primary);
+        let first = secondary.point(0, 0);
+        let last = secondary.point(u16::MAX, u16::MAX);
+        assert_eq!((first.x, first.y), (-1280, -400));
+        assert_eq!((last.x, last.y), (-1, 623));
+        let middle = secondary.point(32768, 32768);
+        assert_eq!((middle.x, middle.y), (-640, 112));
+        for p in [first, middle, last] {
+            assert!(secondary.contains(p));
+            let (x, y) = secondary.monitor.rect.cursor(p);
+            let roundtrip = secondary.point(x, y);
+            assert_eq!((roundtrip.x, roundtrip.y), (p.x, p.y));
+        }
+        assert!(!secondary.contains(main.point(0, 0)));
+        assert!(Target::resolve("previous display").is_err());
+    }
+
+    #[test]
+    fn monitor_identity_change_never_falls_back_to_another_display() {
+        let m = Target::resolve(&choices()[1].id).unwrap();
+        assert!(m.matches_configuration(Some(m.monitor.clone()), m.desktop));
+        assert!(!m.matches_configuration(None, m.desktop));
+        let mut replaced = m.monitor.clone();
+        replaced.handle += 1;
+        assert!(!m.matches_configuration(Some(replaced), m.desktop));
+        let mut resized = m.monitor.clone();
+        resized.rect.height += 1;
+        assert!(!m.matches_configuration(Some(resized), m.desktop));
+        assert!(!m.matches_configuration(
+            Some(m.monitor.clone()),
+            Rect {
+                x: m.desktop.x + 1,
+                ..m.desktop
+            }
+        ));
+    }
     #[test]
     fn synthetic_colour_blocks_only() {
         let mut pixels = Vec::new();
@@ -339,34 +729,44 @@ mod tests {
                 }
             }
         }
-        let jpeg = compress(&pixels, (72, 48)).unwrap();
+        let jpeg = compress(&pixels, (72, 48), Quality::default()).unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
-        assert!(jpeg.len() <= MAX_JPEG);
-        assert!(compress(&pixels, (71, 48)).is_err());
+        assert!(jpeg.len() <= MAX_FRAME);
+        assert!(compress(&pixels, (71, 48), Quality::default()).is_err());
     }
     #[test]
     fn cached_frames_match_encoder_even_after_pixel_or_dimension_change() {
         let mut encoder = EncodeCache::default();
         let mut pixels = vec![120; 72 * 48 * 4];
-        let expected = compress(&pixels, (72, 48)).unwrap();
+        let expected = compress(&pixels, (72, 48), Quality::default()).unwrap();
         assert_eq!(encoder.encode(&pixels, (72, 48)).unwrap(), expected);
         assert_eq!(encoder.encode(&pixels, (72, 48)).unwrap(), expected);
         pixels[..256].fill(0);
         let changed = encoder.encode(&pixels, (72, 48)).unwrap();
-        assert_eq!(changed, compress(&pixels, (72, 48)).unwrap());
+        assert_eq!(
+            changed,
+            compress(&pixels, (72, 48), Quality::default()).unwrap()
+        );
         assert_ne!(changed, expected);
         let rotated = encoder.encode(&pixels, (48, 72)).unwrap();
-        assert_eq!(rotated, compress(&pixels, (48, 72)).unwrap());
+        assert_eq!(
+            rotated,
+            compress(&pixels, (48, 72), Quality::default()).unwrap()
+        );
         assert_ne!(rotated, changed);
         assert!(encoder.encode(&pixels[..4], (48, 72)).is_err());
     }
     #[test]
     fn continuous_motion_bypasses_cache_and_then_recovers() {
-        let mut encoder = EncodeCache::default();
+        let mut encoder = EncodeCache {
+            quality: Quality::Sharp,
+            ..Default::default()
+        };
         for color in 0..4 {
             encoder.encode(&[color; 64], (4, 4)).unwrap();
         }
         assert_eq!(encoder.retry, 12);
+        assert_eq!(encoder.quality, Quality::Sharp);
         assert!(encoder.pixels.is_empty());
         for left in (0..12).rev() {
             encoder.encode(&[55; 64], (4, 4)).unwrap();
@@ -412,7 +812,7 @@ mod tests {
                 for i in 0..FRAMES {
                     let pixels = black_box(if i % 2 == 0 { &a } else { second });
                     let start = Instant::now();
-                    black_box(compress(pixels, size).unwrap());
+                    black_box(compress(pixels, size, Quality::default()).unwrap());
                     base += start.elapsed().as_secs_f64();
                     let start = Instant::now();
                     black_box(cache.encode(pixels, size).unwrap());

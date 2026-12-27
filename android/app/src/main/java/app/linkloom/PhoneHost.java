@@ -77,7 +77,10 @@ public final class PhoneHost extends Service {
             if(current!=this)return;
             current=null;
             token=null;
-            if(picker!=null)picker.dismiss();
+            AlertDialog dialog=picker;
+            picker=null;
+            // The timed request check can run after the window has detached.
+            if(dialog!=null)try{dialog.dismiss();}catch(IllegalArgumentException ignored){}
             BridgeService.hostPermit(sid,id,false,false);
         }
         void check(){
@@ -94,6 +97,12 @@ public final class PhoneHost extends Service {
     public static boolean active(long sid,long id){
         Request q=current;
         return q!=null && q.sid==sid && q.id==id;
+    }
+    static void dismissPicker(Activity owner){
+        Request q=current;
+        // The system projection prompt itself pauses the activity. Only
+        // reject an app-owned picker, never an outstanding system result.
+        if(q!=null&&q.picker!=null&&q.picker.getOwnerActivity()==owner)q.reject();
     }
     public static boolean canControl(Context c){return touch!=null;}
     public static void settings(Activity a){
@@ -176,14 +185,16 @@ public final class PhoneHost extends Service {
                         +"可点按、滑动、返回和回到主页。\n\n触控范围不裁剪共享画面。窗口过滤不等于安全隔离，请关闭私人通知，避免分屏、悬浮窗和敏感应用。")
                 .setNegativeButton("拒绝",(d,i)->q.reject())
                 .setNeutralButton("自行勾选",(d,i)->{
-                    if(q.phase("offer"))chooseSubset(a,q,apps,eligible);
+                    if(!q.phase("offer")||a.isFinishing()||a.isDestroyed()){q.reject();return;}
+                    try{chooseSubset(a,q,apps,eligible);}
+                    catch(RuntimeException e){q.reject();message(a,"无法显示操作范围，请重试。");}
                 })
                 .setPositiveButton(desktop.isEmpty()?"普通应用":"桌面和普通应用",(d,i)->{
                     q.picker=null;
                     q.targets.putAll(eligible);
                     project(a,q);
                 }).setOnCancelListener(d->q.reject()).show();
-        protectPicker(q.picker);
+        protectPicker(a,q.picker);
     }
     private static void chooseSubset(Activity a,Request q,TreeMap<String,String> apps,HashMap<String,Integer> eligible){
         ArrayList<String> keys=new ArrayList<>(apps.keySet());
@@ -202,9 +213,10 @@ public final class PhoneHost extends Service {
                 .setNegativeButton("拒绝",(d,i)->q.reject())
                 .setOnCancelListener(d->q.reject()).show();
         q.picker.getListView().setFilterTouchesWhenObscured(true);
-        protectPicker(q.picker);
+        protectPicker(a,q.picker);
     }
-    private static void protectPicker(AlertDialog picker){
+    private static void protectPicker(Activity owner,AlertDialog picker){
+        picker.setOwnerActivity(owner);
         picker.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         for(int which:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEUTRAL}){
             if(picker.getButton(which)!=null)picker.getButton(which).setFilterTouchesWhenObscured(true);
@@ -238,10 +250,10 @@ public final class PhoneHost extends Service {
         Request q=current;
         if(q==null||code!=q.code||!q.waiting)return true;
         q.waiting=false;
-        if(result!=Activity.RESULT_OK||data==null||!q.phase("offer")||!unlocked(a)){
-            q.reject();return true;
-        }
         try{
+            if(result!=Activity.RESULT_OK||data==null||!q.phase("offer")||!unlocked(a)){
+                q.reject();return true;
+            }
             q.token=data;
             a.startForegroundService(new Intent(a,PhoneHost.class).putExtra("ticket",q.code));
         }catch(RuntimeException e){
@@ -291,22 +303,27 @@ public final class PhoneHost extends Service {
     @Override public IBinder onBind(Intent i){return null;}
     @Override public int onStartCommand(Intent i,int flags,int startId){
         Request q=current;
-        if(q==null||i==null||i.getIntExtra("ticket",-1)!=q.code){
+        int ticket=i==null?-1:i.getIntExtra("ticket",-1);
+        // STOP uses PendingIntent.getService(), not startForegroundService().
+        if(i==null||STOP.equals(i.getAction())){
+            if(q!=null&&ticket==q.code)cancel();
             if(running==null)stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if(STOP.equals(i.getAction())){
-            cancel();stopSelf(startId);return START_NOT_STICKY;
-        }
         if(running!=null)return START_NOT_STICKY;
-        if(q.token==null||!q.phase("offer")){q.reject();stopSelf(startId);return START_NOT_STICKY;}
-        session=q;running=this;start=now();
-        Intent grant=q.token;q.token=null;
         try{
-            Notification n=notification("正在准备共享 · 点按返回连屿");
+            // onResult starts this service only after Android grants consent.
+            // Even if that offer was just cancelled, complete foreground
+            // promotion first. Never consume a stale or mismatched grant.
+            Notification n=notification(ticket,"正在准备共享 · 点按返回连屿");
             if(Build.VERSION.SDK_INT>=29)startForeground(NOTIFICATION,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
             else startForeground(NOTIFICATION,n);
-            if(!unlocked(this)||!notices(this)){end(null);return START_NOT_STICKY;}
+            if(q==null||ticket!=q.code){
+                stopForeground(STOP_FOREGROUND_REMOVE);stopSelf(startId);return START_NOT_STICKY;
+            }
+            session=q;running=this;start=now();
+            Intent grant=q.token;q.token=null;
+            if(grant==null||!q.phase("offer")||!unlocked(this)||!notices(this)){end(null);return START_NOT_STICKY;}
             IntentFilter f=new IntentFilter(Intent.ACTION_SCREEN_OFF);
             if(Build.VERSION.SDK_INT>=33)registerReceiver(off,f,Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(off,f);
@@ -326,13 +343,21 @@ public final class PhoneHost extends Service {
             if(Build.VERSION.SDK_INT<34||!q.controls())permit(true);
             else MAIN.postDelayed(()->{if(running==this&&!permitted)permit(false);},1500);
             MAIN.post(poll);
-        }catch(RuntimeException e){end("无法创建投屏，请检查系统授权。");}
+        }catch(RuntimeException e){
+            String explanation="无法创建投屏，请检查系统授权。";
+            if(running==this)end(explanation);
+            else{
+                if(q!=null&&ticket==q.code)q.reject();
+                stopSelf(startId);
+                message(this,explanation);
+            }
+        }
         return START_NOT_STICKY;
     }
 
-    private Notification notification(String detail){
-        Intent i=new Intent(this,PhoneHost.class).setAction(STOP).putExtra("ticket",session.code);
-        PendingIntent stop=PendingIntent.getService(this,session.code,i,
+    private Notification notification(int ticket,String detail){
+        Intent i=new Intent(this,PhoneHost.class).setAction(STOP).putExtra("ticket",ticket);
+        PendingIntent stop=PendingIntent.getService(this,ticket,i,
                 PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b=new Notification.Builder(this,CHANNEL)
                 .setSmallIcon(R.drawable.ic_status).setContentTitle(allowTouch?"正在共享手机屏幕和触控":"正在共享手机屏幕")
@@ -350,7 +375,7 @@ public final class PhoneHost extends Service {
         try{
             if(allowTouch)touch.listen(true);
             getSystemService(NotificationManager.class).notify(NOTIFICATION,
-                    notification((allowTouch?"远程触控":"仅观看")+" · 最多 10 分钟 · 点按返回连屿"));
+                    notification(session.code,(allowTouch?"远程触控":"仅观看")+" · 最多 10 分钟 · 点按返回连屿"));
             if(allowTouch)message(this,"请先回到桌面或打开已允许的应用。随时可从通知停止。");
             else if(session.controls())message(this,"无法确认全屏坐标或触控权限，仅共享画面。");
             permitted=true;
@@ -383,7 +408,7 @@ public final class PhoneHost extends Service {
                     if(input!=null&&!input.isEmpty())touch.send(PhoneHost.this,input);
                 }
                 MAIN.postDelayed(this,allowTouch?55:150);
-            }catch(RuntimeException e){end("手机投屏已停止。");}
+            }catch(RuntimeException|LinkageError e){end("手机投屏已停止。");}
         }
     };
     private boolean geometry(){
@@ -402,9 +427,12 @@ public final class PhoneHost extends Service {
         }
         if(permitted)BridgeService.hostStop(session.sid,session.id);
         else BridgeService.hostPermit(session.sid,session.id,false,false);
-        if(registered){unregisterReceiver(off);registered=false;}
-        if(projection!=null)projection.unregisterCallback(events);
-        if(display!=null)display.release();
+        if(registered){
+            try{unregisterReceiver(off);}catch(IllegalArgumentException ignored){}
+            registered=false;
+        }
+        try{if(projection!=null)projection.unregisterCallback(events);}catch(RuntimeException ignored){}
+        try{if(display!=null)display.release();}catch(RuntimeException ignored){}
         if(reader!=null){
             if(worker!=null){worker.post(reader::close);encoder.quitSafely();}
             else reader.close();
@@ -537,7 +565,7 @@ public final class PhoneHost extends Service {
                     lastFrame=now();
                 }
                 if(valid())worker.postDelayed(this,Math.max(1,200-(now()-start)));
-            }catch(RuntimeException|OutOfMemoryError e){
+            }catch(RuntimeException|LinkageError|OutOfMemoryError e){
                 MAIN.post(()->{if(current==request)end("画面编码失败，已停止共享。");});
             }
         }

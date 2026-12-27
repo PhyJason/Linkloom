@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 mod account;
+mod address_book;
 mod clip_sync;
 // Unit tests replace OS clipboard access with an isolated in-memory sink.
 #[cfg_attr(test, allow(dead_code))]
 mod clipboard;
 mod desktop;
+mod features;
 mod files;
 mod firewall;
 mod folder;

@@ -1,6 +1,6 @@
 [package]
 name = "linkloom"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Linkloom · 连屿 — Windows 两台电脑间的文件和键鼠共享"
 

@@ -1,4 +1,4 @@
-//! One explicitly approved primary display, in memory only. No audio or history.
+//! One explicitly approved display, in memory only. No audio or history.
 //! Bounded queues apply backpressure; the WebView consumes only the newest frame.
 #[cfg(windows)]
 use crate::screen;
@@ -7,13 +7,47 @@ use anyhow::{ensure, Result};
 use crossbeam_channel::Sender as Queue;
 #[cfg(windows)]
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Duration;
 #[cfg(windows)]
-use std::{thread, time::Instant};
+use std::{sync::Mutex, thread, time::Instant};
+
+#[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    Saver,
+    #[default]
+    Balanced,
+    Sharp,
+}
+
+#[cfg(windows)]
+pub(crate) struct Profile {
+    pub max_size: (i32, i32),
+    pub jpeg: u8,
+    interval: Duration,
+}
+
+#[cfg(windows)]
+impl Quality {
+    pub(crate) fn profile(self) -> Profile {
+        // Keep every profile within the existing desktop and phone decoder limits.
+        let (max_size, jpeg, ms) = match self {
+            Self::Saver => ((960, 600), 54, 250),
+            Self::Balanced => ((1280, 800), 74, 167),
+            Self::Sharp => ((1280, 800), 89, 125),
+        };
+        Profile {
+            max_size,
+            jpeg,
+            interval: Duration::from_millis(ms),
+        }
+    }
+}
 
 pub struct Frame {
     pub jpeg: Vec<u8>,
@@ -21,7 +55,7 @@ pub struct Frame {
     pub y: u16,
 }
 
-const MAX_FRAME: usize = 400 * 1024;
+pub(crate) const MAX_FRAME: usize = 400 * 1024;
 const CHUNK: usize = 60_000;
 pub(crate) fn publish(
     tx: &Queue<Msg>,
@@ -57,29 +91,42 @@ pub(crate) fn publish(
 pub struct Sender {
     stop: Arc<AtomicBool>,
     error: Receiver<String>,
+    quality: Arc<Mutex<Quality>>,
 }
 #[cfg(windows)]
 impl Sender {
     // Called only after an explicit "view" permission, never for edge/keyboard sharing.
-    pub fn start(id: u32, tx: Queue<Msg>) -> Self {
+    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let (fail, error) = bounded(1);
+        let quality = Arc::new(Mutex::new(Quality::default()));
+        let selected = quality.clone();
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             while !signal.load(Ordering::Acquire) {
                 let tick = Instant::now();
+                // Take exactly one snapshot per frame. Never hold the lock
+                // through capture, JPEG encoding, backpressure or sleep.
+                let quality = *selected.lock().unwrap();
                 if let Err(e) = capture
-                    .capture()
+                    .capture(&target, quality)
                     .and_then(|frame| publish(&tx, &signal, id, &frame))
                 {
                     let _ = fail.try_send(e.to_string());
                     break;
                 }
-                thread::sleep(Duration::from_millis(167).saturating_sub(tick.elapsed()));
+                thread::sleep(quality.profile().interval.saturating_sub(tick.elapsed()));
             }
         });
-        Self { stop, error }
+        Self {
+            stop,
+            error,
+            quality,
+        }
+    }
+    pub fn set_quality(&self, quality: Quality) {
+        *self.quality.lock().unwrap() = quality;
     }
     pub fn failure(&self) -> Option<String> {
         match self.error.try_recv() {
@@ -140,6 +187,55 @@ mod tests {
     use super::*;
     use crate::wire::Wire;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn quality_names_and_defaults_are_stable() {
+        assert_eq!(Quality::default(), Quality::Balanced);
+        for (quality, name, ms) in [
+            (Quality::Saver, "saver", 250),
+            (Quality::Balanced, "balanced", 167),
+            (Quality::Sharp, "sharp", 125),
+        ] {
+            assert_eq!(serde_json::to_value(quality).unwrap(), name);
+            assert_eq!(quality.profile().interval, Duration::from_millis(ms));
+        }
+    }
+
+    #[test]
+    fn live_quality_change_reencodes_static_synthetic_frame() -> Result<()> {
+        let target = screen::Target::resolve("")?;
+        let (tx, rx) = bounded(2);
+        let sender = Sender::start(1, tx, target.clone());
+        let mut decoder = Decoder::default();
+        let mut previous = Vec::new();
+        for quality in [
+            Quality::Balanced,
+            Quality::Sharp,
+            Quality::Saver,
+            Quality::Balanced,
+        ] {
+            let expected = screen::EncodeCache::default()
+                .capture(&target, quality)?
+                .jpeg;
+            assert_ne!(previous, expected);
+            if !previous.is_empty() {
+                sender.set_quality(quality);
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(frame) = decoder.push(rx.recv_deadline(deadline)?)? {
+                    if frame.jpeg == expected {
+                        break;
+                    }
+                    // One or more frames may have already been in flight.
+                    assert_eq!(frame.jpeg, previous);
+                }
+            }
+            previous = expected;
+        }
+        Ok(())
+    }
+
     #[test]
     fn synthetic_video_over_clear_file_profile() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;

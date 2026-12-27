@@ -49,6 +49,7 @@ final class DesktopSurface extends View {
         stop();
         sid=session;id=request;
         ticket=BridgeService.beginFrameWait();
+        if(ticket==0){main.post(expire);return;}
         schedule();
         main.postDelayed(expire,8000);
     }
@@ -109,7 +110,7 @@ final class DesktopSurface extends View {
                 gotAt=SystemClock.uptimeMillis();
                 identical=sameJpeg(bytes,previous);
                 if(!identical)bitmap=decode(bytes);
-            } catch(RuntimeException|OutOfMemoryError ignored){ /* lack of fresh frames ends control */ }
+            } catch(RuntimeException|LinkageError|OutOfMemoryError ignored){ /* lack of fresh frames ends control */ }
             final Bitmap decoded=bitmap;
             final byte[] payload=bytes;
             final long next=gotAt+130; // retain the original rate cap under bursts

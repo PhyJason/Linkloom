@@ -4,6 +4,7 @@ use crate::input::{self, InputEvent};
 use crate::mobile_kvm::Kvm;
 use crate::{
     clip_sync,
+    features::{self, Action, Capabilities},
     files::{self, Sink},
     lan,
     model::*,
@@ -266,6 +267,8 @@ pub(crate) fn run_session(
     let mut local_ok = false;
     let mut peer_ok = false;
     let mut peer_udp = false;
+    let mut probed = false;
+    let mut negotiated = false;
     let mut hello = false;
     let start = Instant::now();
     let mut last = Instant::now();
@@ -306,10 +309,27 @@ pub(crate) fn run_session(
                     let id=next;
                     next=next.checked_add(2).context("请重新连接")?;
                     match action{
+                        Cmd::Extra(Action::Switch(old,slot))=>{
+                            let valid = {
+                                let m = app.lock().unwrap();
+                                let view = &m.link.extra.view;
+                                features::viewer(&m,old) && view.current != slot && usize::from(slot) < view.displays.len()
+                            };
+                            if valid && kvm.id==Some(old) && kvm.viewing {
+                                kvm.request(app,&wire,id,"view".into(),Some((old,slot)))?;
+                            }
+                        }
+                        Cmd::Extra(a)=>{
+                            if let Some((item,path))=features::command(app,&wire,id,a)? {
+                                transfers.sent=Some(id);
+                                transfers.source_override=Some(vec![path]);
+                                wire.send(Msg::Offer(id,vec![item]))?;
+                            }
+                        }
                         Cmd::Send=>transfers.offer(app,&wire,id)?,
                         Cmd::Reply(i,ok)=>transfers.accept(app,&wire,i,ok)?,
                         Cmd::Cancel(i)=>transfers.cancel(app,&wire,i,"已取消",true)?,
-                        Cmd::Request(side)=>kvm.request(app,&wire,id,side)?,
+                        Cmd::Request(side)=>kvm.request(app,&wire,id,side,None)?,
                         #[cfg(windows)]
                         Cmd::Permit(i,ok)=>kvm.permit(app,&wire,i,ok)?,
                         #[cfg(windows)]
@@ -337,7 +357,11 @@ pub(crate) fn run_session(
                         }
                         #[cfg(windows)]
                         Cmd::ViewInput(i,e)=>{
-                            let allowed=app.lock().unwrap().sharing.as_ref().is_some_and(|k|k.id==i&&k.side=="view"&&k.phase=="sending");
+                            let allowed={
+                                let m=app.lock().unwrap();
+                                m.sharing.as_ref().is_some_and(|k|k.id==i&&k.side=="view"&&k.phase=="sending")
+                                    && (!matches!(e, InputEvent::Unicode(_)) || features::viewer(&m, i))
+                            };
                             if allowed && !matches!(e,InputEvent::Begin|InputEvent::Move{..}) {
                                 // Dropping only the point would click at a stale position.
                                 if wire.input_room()==0 {
@@ -368,6 +392,9 @@ pub(crate) fn run_session(
                         },
                         #[cfg(target_os="android")]
                         Cmd::MobileEvent(i,e)=>if kvm.id==Some(i)&&app.lock().unwrap().sharing.as_ref().is_some_and(|s|s.phase=="sending"){
+                            if matches!(e,crate::input::InputEvent::Unicode(_)) && !features::viewer(&app.lock().unwrap(),i) {
+                                continue;
+                            }
                             if wire.input_room()==0 {
                                 kvm.stop(app,&wire,i,true)?;
                             } else {
@@ -404,6 +431,57 @@ pub(crate) fn run_session(
                     Msg::Confirm if hello && !peer_ok=>peer_ok=true,
                     Msg::ConfirmUdp if hello && !peer_ok=>{peer_ok=true;peer_udp=true;},
                     _ if !ready=>bail!("未完成双端核验，已断开"),
+                    Msg::Saved(0) if !probed=>{
+                        probed=true;
+                        wire.send(Msg::Capabilities(Capabilities::local(encrypted)))?;
+                    }
+                    Msg::Capabilities(mut caps) if probed && !negotiated=>{
+                        let mut m=app.lock().unwrap();
+                        caps.shelf &= encrypted;
+                        caps.desktop &= !m.link.mobile;
+                        m.link.extra.caps=caps;
+                        negotiated=true;
+                    }
+                    Msg::Chat(text)=>app.lock().unwrap().link.extra.receive_chat(text)?,
+                    Msg::Shelf(id,items)=>{
+                        if id!=0 {validate_id(id,&mut peer_id,dial)?;}
+                        app.lock().unwrap().link.extra.receive_shelf(id,items)?;
+                    }
+                    Msg::Fetch(id,generation,slot) if negotiated && encrypted=>{
+                        validate_id(id,&mut peer_id,dial)?;
+                        features::incoming_fetch(app,&wire,id,generation,slot)?;
+                    }
+                    Msg::FetchResult(id,approved) if negotiated && encrypted=>{
+                        let mut m=app.lock().unwrap();
+                        if id!=0 && m.link.extra.waiting==id{
+                            m.link.extra.waiting=0;
+                            if !approved {m.note("取件未获同意，或对方暂时无法发送");}
+                        }
+                    }
+                    Msg::Displays(id,labels,current) if negotiated=>{
+                        let mut m=app.lock().unwrap();
+                        if kvm.viewing && kvm.id==Some(id) && m.link.extra.caps.desktop {
+                            ensure!(labels.len()<=32 && usize::from(current)<labels.len()
+                                && labels.iter().all(|s|!s.is_empty() && s.len()<=96 && !s.chars().any(char::is_control)),
+                                "无效显示器列表");
+                            let view=&mut m.link.extra.view;
+                            view.displays=labels;
+                            view.current=current;
+                        }
+                    }
+                    #[cfg(windows)]
+                    Msg::SwitchDisplay(id,old,slot) if negotiated=>{
+                        validate_id(id,&mut peer_id,dial)?;
+                        kvm.switch_display(app,&wire,id,old,slot)?;
+                    }
+                    #[cfg(windows)]
+                    Msg::Quality(id,quality) if negotiated && kvm.id==Some(id)=>{
+                        if let Some(sender)=kvm.sender.as_ref(){
+                            sender.set_quality(quality);
+                            app.lock().unwrap().link.extra.view.quality=quality;
+                        }
+                    }
+                    Msg::Quality(..) if negotiated=>{},
                     Msg::Clip(on)=>if !clip_sync::permissions(app,&wire,false,on)?{transfers.disable_clip(app,&wire)?;},
                     Msg::Text(s)=>clip_sync::received_text(app,s),
                     Msg::Return(id)=>kvm.rearm(app,&wire,id)?,
@@ -422,6 +500,7 @@ pub(crate) fn run_session(
                     Msg::Touch(id,gesture)=>kvm.touch(app,id,gesture),
                     #[cfg(target_os="android")]
                     Msg::Navigate(id,nav)=>kvm.navigate(app,id,nav),
+                    Msg::Event(_,crate::input::InputEvent::Unicode(_)) if !negotiated || !app.lock().unwrap().link.extra.caps.viewer=>bail!("输入能力未协商"),
                     Msg::Event(id,e)=>kvm.event(app,&wire,id,e)?,
                     Msg::Picture{id,..}=>{
                         if kvm.id==Some(id) && kvm.viewing {
@@ -481,6 +560,10 @@ pub(crate) fn run_session(
                 return Ok(());
             }
             ready = true;
+            // A real transfer ID is never zero. v0.6 ignores Saved(0) as
+            // a stale receipt; only send new variants after a mutual probe.
+            // Probe *after* any UDP upgrade, never during verification.
+            wire.send(Msg::Saved(0))?;
             let mut m = app.lock().unwrap();
             m.link.phase = "ready";
             let note = if m.link.route == "UDP 直连" {
@@ -525,7 +608,7 @@ impl Progress {
 }
 #[derive(Default)]
 struct Transfers {
-    clipboard_source: Option<Vec<std::path::PathBuf>>,
+    source_override: Option<Vec<std::path::PathBuf>>,
     received: Vec<std::path::PathBuf>,
     clip_sequence: u32,
     clipboard_total: u64,
@@ -579,7 +662,7 @@ impl Transfers {
         job.clipboard = true;
         w.send(Msg::ClipboardFiles(id, items))?;
         self.sent = Some(id);
-        self.clipboard_source = Some(paths);
+        self.source_override = Some(paths);
         let mut m = app.lock().unwrap();
         m.outgoing = Some(job);
         m.note("正在同步复制的文件");
@@ -636,6 +719,10 @@ impl Transfers {
         }
         let items = {
             let mut m = app.lock().unwrap();
+            if m.link.extra.published != 0 {
+                m.note("请先撤回共享文件列表，再发送全部文件");
+                return Ok(());
+            }
             if m.packing || m.queue.is_empty() {
                 m.note("请先选择文件，或等待文件夹打包完成");
                 return Ok(());
@@ -656,7 +743,7 @@ impl Transfers {
             m.outgoing.as_mut().unwrap().start();
             (
                 m.outgoing.as_ref().unwrap().items.clone(),
-                self.clipboard_source.as_ref().unwrap_or(&m.paths).clone(),
+                self.source_override.as_ref().unwrap_or(&m.paths).clone(),
             )
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -770,7 +857,7 @@ impl Transfers {
                 stop.store(true, Ordering::Relaxed);
             }
             self.sent = None;
-            self.clipboard_source = None;
+            self.source_override = None;
             self.upload_done = false;
             self.saved = false;
             app.lock().unwrap().finalize(true, reason);
@@ -816,6 +903,8 @@ struct Kvm {
     viewing: bool,
     decoder: crate::video::Decoder,
     sender: Option<crate::video::Sender>,
+    displays: Vec<crate::screen::MonitorChoice>,
+    requested: Option<crate::screen::MonitorChoice>,
     id: Option<u32>,
     deadline: Option<Instant>,
     capturing: Option<Arc<AtomicBool>>,
@@ -844,7 +933,13 @@ impl Kvm {
             "无效屏幕位置"
         );
         let phone = side == "phone";
-        app.lock().unwrap().sharing = Some(Sharing {
+        let mut m = app.lock().unwrap();
+        m.frame = None;
+        m.link.extra.view = Default::default();
+        if let Some(s) = &self.requested {
+            m.link.extra.view.requested = s.label.clone();
+        }
+        m.sharing = Some(Sharing {
             id,
             phase,
             side,
@@ -854,7 +949,14 @@ impl Kvm {
         self.deadline = Some(Instant::now() + Duration::from_secs(if phone { 120 } else { 60 }));
         Ok(())
     }
-    fn request(&mut self, app: &Shared, w: &Wire, id: u32, side: String) -> Result<()> {
+    fn request(&mut self, app: &Shared, w: &Wire, id: u32, side: String, switch: Option<(u32,u8)>) -> Result<()> {
+        if let Some((old, slot)) = switch {
+            // A switch is a new authorization with a fresh wire ID. Frames
+            // and input queued for the old display cannot target the new one.
+            *self = Self::default();
+            self.setup(app, id, "asking", "view".into())?;
+            return w.send(Msg::SwitchDisplay(id, old, slot));
+        }
         if self.id.is_some()
             || app.lock().unwrap().link.mobile != (side == "phone")
             || side == "mobile"
@@ -863,6 +965,18 @@ impl Kvm {
         }
         self.setup(app, id, "asking", side.clone())?;
         w.send(Msg::Control(id, side))
+    }
+    fn switch_display(&mut self, app: &Shared, w: &Wire, id: u32, old: u32, slot: u8) -> Result<()> {
+        if self.id != Some(old) || self.sender.is_none() || self.lease.armed() {
+            return w.send(Msg::Stop(id));
+        }
+        let target = self.displays.drain(..).nth(usize::from(slot));
+        self.stop(app, w, old, false)?;
+        let Some(target) = target else {return w.send(Msg::Stop(id))};
+        self.requested = Some(target);
+        self.setup(app, id, "offer", "view".into())?;
+        app.lock().unwrap().note("对方申请切换显示器，请重新确认共享范围");
+        Ok(())
     }
     fn incoming(&mut self, app: &Shared, w: &Wire, id: u32, side: String) -> Result<()> {
         if self.id.is_some()
@@ -931,20 +1045,62 @@ impl Kvm {
         if self.lease.active(id) && !self.unattended_allowed() {
             return self.revoke_unattended(app, w, "当前不能安全共享，已关闭临时无人值守");
         }
-        let screen = {
-            let mut m = app.lock().unwrap();
-            let k = m.sharing.as_mut().unwrap();
-            if k.phase != "offer" {
+        let (side, selection) = {
+            let m = app.lock().unwrap();
+            let Some(k) = m
+                .sharing
+                .as_ref()
+                .filter(|k| k.id == id && k.phase == "offer")
+            else {
                 return Ok(());
-            }
-            k.phase = "receiving";
-            self.injector = Some(input::Injector::new(k.side.trim_start_matches("edge-")));
-            self.deadline = None;
-            k.side == "view"
+            };
+            (
+                k.side.clone(),
+                self.requested
+                    .take()
+                    .map_or_else(|| m.screen_selection.clone(), |d| d.id),
+            )
         };
+        let screen = if side == "view" {
+            match crate::screen::Target::resolve(&selection) {
+                Ok(screen) => Some(screen),
+                Err(e) => {
+                    self.stop(app, w, id, true)?;
+                    app.lock().unwrap().note(e.to_string());
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        {
+            let mut m = app.lock().unwrap();
+            let Some(k) = m
+                .sharing
+                .as_mut()
+                .filter(|k| k.id == id && k.phase == "offer")
+            else {
+                return Ok(());
+            };
+            k.phase = "receiving";
+            self.injector = Some(match &screen {
+                Some(screen) => input::Injector::view(screen.clone()),
+                None => input::Injector::new(k.side.trim_start_matches("edge-")),
+            });
+            m.link.extra.view.requested.clear();
+            self.deadline = None;
+        }
         w.send(Msg::Allow(id))?;
-        if screen {
-            self.sender = Some(crate::video::Sender::start(id, w.tx.clone()));
+        if let Some(screen) = screen {
+            if !self.lease.armed() && app.lock().unwrap().link.extra.caps.viewer {
+                let choices = crate::screen::choices();
+                if let Some(current) = choices.iter().position(|s| s.id == screen.id()).filter(|_| choices.len()<=32) {
+                    let labels = choices.iter().map(|s| s.label.clone()).collect();
+                    w.send(Msg::Displays(id, labels, current as u8))?;
+                    self.displays = choices;
+                }
+            }
+            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen));
         }
         Ok(())
     }
@@ -1109,6 +1265,7 @@ impl Kvm {
             *self = Self::default();
             let mut m = app.lock().unwrap();
             m.unattended_seconds = 0;
+            m.link.extra.view = Default::default();
             let screen = m
                 .sharing
                 .take()
