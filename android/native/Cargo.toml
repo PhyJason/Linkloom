@@ -1,0 +1,28 @@
+[package]
+name = "linkloom-mobile"
+version = "0.6.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "linkloom"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+crossbeam-channel = "0.5"
+if-addrs = "0.16"
+jni = "0.21"
+linkloom-relay = { path = "../../relay" }
+linkloom-accounts = { path = "../../accounts", default-features = false, features = ["client"] }
+linkloom-nat = { path = "../../nat" }
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.10"
+tempfile = "3"
+
+[profile.release]
+strip = true

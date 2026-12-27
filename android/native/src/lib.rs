@@ -1,0 +1,483 @@
+//! The Android bridge reuses the same pairing, file streaming and session code.
+#[path = "../../../src/account.rs"]
+mod account;
+#[path = "../../../src/clip_sync.rs"]
+mod clip_sync;
+#[path = "../../../src/files.rs"]
+mod files;
+mod input;
+#[path = "../../../src/lan.rs"]
+mod lan;
+pub(crate) mod mobile_kvm;
+#[path = "../../../src/model.rs"]
+mod model;
+#[path = "../../../src/session.rs"]
+mod session;
+#[path = "../../../src/udp_session.rs"]
+mod udp_session;
+#[path = "../../../src/video.rs"]
+mod video;
+#[path = "../../../src/wire.rs"]
+mod wire;
+
+use anyhow::{bail, ensure, Context, Result};
+use input::InputEvent;
+use jni::{
+    objects::{JByteArray, JClass, JString},
+    sys::{jboolean, jbyteArray, jlong, jstring, JNI_FALSE},
+    JNIEnv,
+};
+use model::{Cmd, Config, Model, Shared};
+use serde::Deserialize;
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Mutex},
+};
+
+// Only the service owns a session. Activity recreation does not replace it.
+static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
+
+fn current() -> Option<Shared> {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn stop() {
+    let previous = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(app) = previous {
+        let mut m = app.lock().unwrap_or_else(|e| e.into_inner());
+        m.stopped = true;
+        m.config.visible = false;
+        m.link.cancel.store(true, Ordering::Release);
+        m.pack_stop.store(true, Ordering::Release);
+        m.sharing = None;
+        m.frame = None;
+        m.gesture = None;
+        m.clip = Default::default();
+    }
+}
+
+fn init(name: String, dir: PathBuf, encrypted: bool) -> Result<()> {
+    ensure!(model::valid_name(&name), "无效设备名称");
+    // BridgeService passes getCanonicalFile() for either app-private downloads path.
+    ensure!(
+        dir.is_absolute()
+            && dir.is_dir()
+            && fs::canonicalize(&dir)? == dir
+            && (dir.ends_with("app.linkloom/files/Download/Linkloom")
+                || dir.ends_with("app.linkloom/files/Downloads/Linkloom")),
+        "接收目录不可用"
+    );
+    stop();
+    let app = Model::new(Config {
+        name,
+        dir,
+        visible: true,
+        encrypted,
+        side: model::default_side(),
+    });
+    lan::start(app.clone());
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    op: String,
+    id: u32,
+    sid: u32,
+    value: String,
+    ok: bool,
+    #[serde(default)]
+    extra: String,
+    #[serde(default)]
+    room: String,
+    #[serde(default)]
+    pin: String,
+    #[serde(default)]
+    paths: Vec<PathBuf>,
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn stage_path(path: &Path) -> Result<()> {
+    let raw = path.to_str().context("文件路径编码无效")?;
+    let nested = if let Some(rest) = raw.strip_prefix("/data/user/") {
+        let (user, nested) = rest.split_once('/').context("缓存路径无效")?;
+        ensure!(digits(user), "无效用户目录");
+        nested
+    } else {
+        raw.strip_prefix("/data/data/")
+            .context("不在应用的私有缓存中")?
+    };
+    let mut parts = nested
+        .strip_prefix("app.linkloom/cache/outbox/")
+        .context("只允许系统文件选择器暂存的文件")?
+        .split('/');
+    let batch = parts.next().unwrap_or_default();
+    let index = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    ensure!(
+        batch.strip_prefix("batch-").is_some_and(digits)
+            && digits(index)
+            && index.parse::<u32>().is_ok_and(|n| n < 64)
+            && parts.next().is_none(),
+        "无效的暂存文件"
+    );
+    files::check_name(name)?;
+    // The OS can alias /data/data to /data/user/0. Only trust ancestors above
+    // the app's cache directory; refuse links anywhere below that boundary.
+    for parent in path.ancestors().skip(1).take(4) {
+        ensure!(parent.symlink_metadata()?.is_dir(), "暂存文件夹不可用");
+    }
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_file() && meta.nlink() == 1, "不支持特殊文件或链接");
+    Ok(())
+}
+
+fn dispatch(app: &Shared, a: Action) -> Result<()> {
+    if matches!(
+        a.op.as_str(),
+        "accountLogin" | "accountRefresh" | "accountLogout"
+    ) {
+        return account::action(app, &a.op, a.sid, a.value, a.extra, a.pin);
+    }
+    if a.op == "stage" {
+        ensure!((1..=64).contains(&a.paths.len()), "请选择 1–64 项文件");
+        for p in &a.paths {
+            stage_path(p)?;
+        }
+    }
+    let mut m = app.lock().unwrap();
+    ensure!(!m.stopped, "连接服务已停止");
+    if a.op == "deviceId" {
+        ensure!(
+            m.device_id.is_empty() && model::valid_id(&a.value),
+            "设备 ID 无效"
+        );
+        m.device_id = a.value;
+        return Ok(());
+    }
+    if a.op == "exported" {
+        // The original is left untouched even if the next session has started.
+        let p = Path::new(&a.value);
+        ensure!(
+            a.ok && p.is_absolute() && p.parent() == Some(&m.config.dir),
+            "无效导出路径"
+        );
+        m.exports.retain(|item| item.as_os_str() != p.as_os_str());
+        return Ok(());
+    }
+    ensure!(m.sid == a.sid, "连接已更换，请重新确认");
+    match a.op.as_str() {
+        "udpStun" => udp_session::configure(&mut m, a.sid, &a.value)?,
+        "clearError" => m.last_error.clear(),
+        "invite" => {
+            drop(m);
+            return session::connect(
+                app,
+                session::Target::Invite {
+                    server: a.value,
+                    secret: a.extra,
+                    dial: a.ok,
+                    room: a.room,
+                    pin: a.pin,
+                },
+            );
+        }
+        "dial" => {
+            let ip = a
+                .value
+                .trim()
+                .parse()
+                .context("请输入对方的局域网 IPv4 地址")?;
+            drop(m);
+            return session::connect(app, session::Target::Direct(ip));
+        }
+        "relay" => {
+            let server = a.value.trim();
+            ensure!(
+                server.len() <= 255 && server.contains(':'),
+                "请填写中继地址和端口"
+            );
+            drop(m);
+            return session::connect(
+                app,
+                session::Target::Relay {
+                    server: server.to_owned(),
+                    secret: a.extra,
+                    dial: a.ok,
+                },
+            );
+        }
+        "quit" => m.link.cancel.store(true, Ordering::Release),
+        "encrypt" => {
+            ensure!(m.link.phase.is_empty(), "断开后才能更改加密模式");
+            m.config.encrypted = a.ok;
+        }
+        "stage" => m.stage(a.paths)?,
+        "clear" => {
+            ensure!(m.outgoing.is_none(), "发送中不能清空列表");
+            m.clear();
+        }
+        "confirm" if m.link.phase == "verify" => m.command(Cmd::Confirm)?,
+        "stop" => {
+            if m.link.phase == "ready" && m.command(Cmd::Stop(a.id)).is_err() {
+                // Never let a saturated motion queue defeat an emergency stop.
+                m.link.cancel.store(true, Ordering::Release);
+            }
+        }
+        _ => {
+            ensure!(
+                m.link.phase == "ready" && !m.link.cancel.load(Ordering::Acquire),
+                "请先完成配对"
+            );
+            match a.op.as_str() {
+                "send" => m.command(Cmd::Send)?,
+                "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
+                "cancel" => m.command(Cmd::Cancel(a.id))?,
+                "clip" => m.command(Cmd::Clip(a.ok))?,
+                "text" => {
+                    ensure!(m.clip.enabled, "请先在两台设备开启剪贴板共享");
+                    ensure!(
+                        !a.value.is_empty() && !a.value.contains('\0') && a.value.len() <= 16384,
+                        "仅支持 16 KiB 以内的纯文本"
+                    );
+                    m.command(Cmd::Text(a.value))?;
+                }
+                "request" if matches!(a.value.as_str(), "mobile" | "view") && !m.link.mobile => {
+                    m.command(Cmd::Request(a.value))?
+                }
+                "hostPermit" => {
+                    if m.sharing
+                        .as_ref()
+                        .is_some_and(|s| s.id == a.id && s.side == "phone" && s.phase == "offer")
+                        && m.command(Cmd::HostPermit(a.id, a.ok, a.ok && a.value == "touch"))
+                            .is_err()
+                    {
+                        m.link.cancel.store(true, Ordering::Release);
+                    }
+                }
+                "event" => {
+                    let Some(k) = m.sharing.as_ref().filter(|s| {
+                        s.id == a.id
+                            && matches!(s.side.as_str(), "mobile" | "view")
+                            && s.phase == "sending"
+                    }) else {
+                        return Ok(());
+                    };
+                    let ev: InputEvent = serde_json::from_str(&a.value)?;
+                    ensure!(
+                        !matches!(ev, InputEvent::Begin)
+                            && !(k.side == "mobile" && matches!(ev, InputEvent::Point { .. }))
+                            && !(k.side == "view" && matches!(ev, InputEvent::Move { .. })),
+                        "无效的键鼠事件"
+                    );
+                    let motion = matches!(ev, InputEvent::Move { .. } | InputEvent::Wheel { .. });
+                    if m.command(Cmd::MobileEvent(a.id, ev)).is_err() && !motion {
+                        // Key and button releases must never get lost.
+                        m.link.cancel.store(true, Ordering::Release);
+                    }
+                }
+                _ => bail!("该操作不可用"),
+            }
+        }
+    }
+    Ok(())
+}
+
+// Frame data never travels through the JSON snapshot or persists to disk.
+fn sharing(m: &Model, sid: jlong, id: jlong, side: &str, phase: &str) -> bool {
+    !m.stopped
+        && !m.link.cancel.load(Ordering::Acquire)
+        && m.link.phase == "ready"
+        && i64::from(m.sid) == sid
+        && m.sharing
+            .as_ref()
+            .is_some_and(|s| i64::from(s.id) == id && s.phase == phase && s.side == side)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeTakeFrame(
+    env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    id: jlong,
+) -> jbyteArray {
+    guarded(env, std::ptr::null_mut(), |env| {
+        let Some(app) = current() else {
+            return Ok(std::ptr::null_mut());
+        };
+        let frame = {
+            let mut m = app.lock().unwrap();
+            if !sharing(&m, sid, id, "view", "sending") {
+                return Ok(std::ptr::null_mut());
+            }
+            m.frame.take()
+        };
+        let Some(f) = frame else {
+            return Ok(std::ptr::null_mut());
+        };
+        let mut data = Vec::with_capacity(4 + f.jpeg.len());
+        data.extend(f.x.to_be_bytes());
+        data.extend(f.y.to_be_bytes());
+        data.extend(f.jpeg);
+        Ok(env.byte_array_from_slice(&data)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostFrame(
+    env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    id: jlong,
+    bytes: JByteArray,
+) -> jboolean {
+    guarded(env, JNI_FALSE, |env| {
+        let Some(app) = current() else {
+            return Ok(JNI_FALSE);
+        };
+        if !(5..=409600).contains(&env.get_array_length(&bytes)?) {
+            return Ok(JNI_FALSE);
+        }
+        let jpeg = env.convert_byte_array(bytes)?;
+        if !jpeg.starts_with(&[255, 216, 255]) || !jpeg.ends_with(&[255, 217]) {
+            return Ok(JNI_FALSE);
+        }
+        let mut m = app.lock().unwrap();
+        if !sharing(&m, sid, id, "phone", "receiving") {
+            return Ok(JNI_FALSE);
+        }
+        m.frame = Some(video::Frame { jpeg, x: 0, y: 0 });
+        Ok(1)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostPhase(
+    env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    id: jlong,
+    offer: jboolean,
+) -> jboolean {
+    guarded(env, JNI_FALSE, |_| {
+        Ok(current().is_some_and(|app| {
+            sharing(
+                &app.lock().unwrap(),
+                sid,
+                id,
+                "phone",
+                if offer == 0 { "receiving" } else { "offer" },
+            )
+        }) as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostInput(
+    env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    id: jlong,
+) -> jstring {
+    guarded(env, std::ptr::null_mut(), |env| {
+        let mut s = String::new();
+        if let Some(app) = current() {
+            let mut m = app.lock().unwrap();
+            if sharing(&m, sid, id, "phone", "receiving")
+                && m.sharing.as_ref().is_some_and(|k| k.touch)
+            {
+                if let Some((_, gesture)) = m
+                    .gesture
+                    .take()
+                    .filter(|(t, _)| t.elapsed().as_millis() < 300)
+                {
+                    s = serde_json::to_string(&gesture)?;
+                }
+            }
+        }
+        Ok(env.new_string(s)?.into_raw())
+    })
+}
+
+// Do not unwind across JNI or clobber an exception already raised by ART.
+fn guarded<T>(mut env: JNIEnv<'_>, fallback: T, f: impl FnOnce(&mut JNIEnv<'_>) -> Result<T>) -> T {
+    match catch_unwind(AssertUnwindSafe(|| f(&mut env))) {
+        Ok(Ok(value)) => value,
+        _ => {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new(
+                    "java/lang/IllegalStateException",
+                    "Linkloom native operation failed",
+                );
+            }
+            fallback
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeInit(
+    env: JNIEnv,
+    _: JClass,
+    name: JString,
+    receive: JString,
+    encrypted: jboolean,
+) {
+    guarded(env, (), |env| {
+        let name: String = env.get_string(&name)?.into();
+        let path: String = env.get_string(&receive)?.into();
+        init(name, PathBuf::from(path), encrypted != JNI_FALSE)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeSnapshot(
+    env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    guarded(env, std::ptr::null_mut(), |env| {
+        let state = match current() {
+            Some(app) => serde_json::to_string(&*app.lock().unwrap())?,
+            None => "{}".to_owned(),
+        };
+        Ok(env.new_string(state)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeAction(
+    env: JNIEnv,
+    _: JClass,
+    json: JString,
+) {
+    guarded(env, (), |env| {
+        let raw: String = env.get_string(&json)?.into();
+        ensure!(raw.len() <= 128 * 1024, "请求过大");
+        let a: Action = serde_json::from_str(&raw)?;
+        let app = current().context("连接服务未启动")?;
+        let staging = a.op == "stage";
+        if let Err(e) = dispatch(&app, a) {
+            app.lock().unwrap().note(e.to_string());
+            if staging {
+                return Err(e);
+            } // Service reclaims the rejected SAF batch.
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeStop(env: JNIEnv, _: JClass) {
+    guarded(env, (), |_| {
+        stop();
+        Ok(())
+    })
+}

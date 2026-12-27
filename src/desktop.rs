@@ -1,0 +1,593 @@
+use crate::{
+    folder, lan,
+    model::*,
+    session::{self, Target},
+};
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rfd::FileDialog;
+use serde::Deserialize;
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, UserAttentionType, Window, WindowBuilder},
+};
+use wry::{DragDropEvent, WebContext, WebViewBuilder};
+
+enum Ui {
+    Action(String),
+    Drop(Vec<PathBuf>),
+    Drag(bool),
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Action {
+    op: String,
+    value: String,
+    extra: String,
+    room: String,
+    pin: String,
+    id: u32,
+    ok: bool,
+    sid: u32,
+}
+fn add(app: &Shared, paths: Vec<PathBuf>) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut m = app.lock().unwrap();
+    ensure!(!m.packing && m.outgoing.is_none(), "请等待当前任务完成");
+    if !paths.iter().any(|p| p.is_dir()) {
+        return m.stage(paths);
+    }
+    ensure!(paths.len() == 1, "文件夹请逐个添加");
+    let stop = Arc::new(AtomicBool::new(false));
+    m.pack_stop = stop.clone();
+    m.packing = true;
+    let app = app.clone();
+    thread::spawn(move || {
+        let result = folder::pack(&paths[0], &stop);
+        let mut m = app.lock().unwrap();
+        m.packing = false;
+        match result.and_then(|(temp, path)| {
+            ensure!(!stop.load(Ordering::Relaxed), "已取消打包");
+            m.stage(vec![path])?;
+            m.packs.push(temp);
+            Ok(())
+        }) {
+            Ok(()) => m.note("文件夹已打包成 ZIP，原目录保持不变"),
+            Err(e) => m.note(e.to_string()),
+        }
+    });
+    Ok(())
+}
+fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
+    match a.op.as_str() {
+        "accountLogin" | "accountRefresh" | "accountLogout" => {
+            crate::account::action(app, &a.op, a.sid, a.value, a.extra, a.pin)?;
+        }
+        "udpStun" => {
+            crate::udp_session::configure(&mut app.lock().unwrap(), a.sid, &a.value)?;
+        }
+        "diagnose" | "firewall" => {
+            {
+                let m = app.lock().unwrap();
+                ensure!(
+                    !m.mini && m.link.phase.is_empty() && m.sid == a.sid && m.sharing.is_none(),
+                    "请先断开连接再修改本机规则"
+                );
+            }
+            if a.op == "diagnose" {
+                crate::firewall::diagnose(app)?;
+            } else {
+                crate::firewall::change(app, a.ok)?;
+            }
+        }
+        "clearError" => app.lock().unwrap().last_error.clear(),
+        "side" => {
+            ensure!(valid_side(&a.value), "无效屏幕位置");
+            let mut m = app.lock().unwrap();
+            ensure!(m.sharing.is_none(), "请先停止共享再改变屏幕位置");
+            m.config.side = a.value;
+            m.config.save()?;
+        }
+        "encrypt" => {
+            let mut m = app.lock().unwrap();
+            ensure!(m.link.phase.is_empty(), "请先断开连接再更改文件加密模式");
+            m.config.encrypted = a.ok;
+            m.config.save()?;
+            m.note(if a.ok {
+                "直连文件将加密传输"
+            } else {
+                "文件内容将以明文传输，请仅在可信局域网内使用"
+            });
+        }
+        "copyLast" => {
+            let mut m = app.lock().unwrap();
+            let paths = m.last_files.clone();
+            crate::clip_sync::place(&mut m, paths)?;
+        }
+        "pick" => {
+            if let Some(p) = FileDialog::new()
+                .set_parent(window)
+                .set_title("选择要发送的文件")
+                .pick_files()
+            {
+                add(app, p)?
+            }
+        }
+        "folder" => {
+            if let Some(p) = FileDialog::new()
+                .set_parent(window)
+                .set_title("选择文件夹并暂存为 ZIP")
+                .pick_folder()
+            {
+                add(app, vec![p])?
+            }
+        }
+        "unpack" => app.lock().unwrap().pack_stop.store(true, Ordering::Relaxed),
+        "remove" | "clear" => {
+            let mut m = app.lock().unwrap();
+            ensure!(m.outgoing.is_none(), "发送中不能更改队列");
+            if a.op == "clear" {
+                m.clear();
+            } else if (a.id as usize) < m.queue.len() {
+                let path = m.paths.remove(a.id as usize);
+                m.queue.remove(a.id as usize);
+                m.packs.retain(|tmp| !path.starts_with(tmp.path()));
+            }
+        }
+        "open" => {
+            let dir = app.lock().unwrap().config.dir.clone();
+            fs::create_dir_all(&dir).context("接收文件夹不可用")?;
+            Command::new("explorer.exe").arg(dir).spawn()?;
+        }
+        "dir" => {
+            if let Some(dir) = FileDialog::new()
+                .set_parent(window)
+                .set_title("选择接收目录")
+                .pick_folder()
+            {
+                let mut m = app.lock().unwrap();
+                ensure!(m.incoming.is_none(), "请先处理接收任务");
+                m.config.dir = dir;
+                m.config.save()?;
+                m.note("接收目录已更新");
+            }
+        }
+        "rename" => {
+            let name = a.value.trim();
+            ensure!(
+                valid_name(name),
+                "名称限 1–24 个字，支持中英文、数字、空格和 . _ - ·"
+            );
+            let mut m = app.lock().unwrap();
+            ensure!(m.link.phase.is_empty(), "断开连接后才能改名");
+            m.config.name = name.into();
+            m.config.save()?;
+            m.note("名称已更新");
+        }
+        "visible" => {
+            let mut m = app.lock().unwrap();
+            m.config.visible = a.ok;
+            m.config.save()?;
+        }
+        "erase" => {
+            let mut m = app.lock().unwrap();
+            m.history.clear();
+            m.last_files.clear();
+        }
+        "dial" => session::connect(
+            app,
+            Target::Direct(a.value.trim().parse().context("请填写有效的 IPv4 地址")?),
+        )?,
+        "invite" => session::connect(
+            app,
+            Target::Invite {
+                server: a.value,
+                secret: a.extra,
+                dial: a.ok,
+                room: a.room,
+                pin: a.pin,
+            },
+        )?,
+        "relay" => {
+            let server = a.value.trim();
+            ensure!(
+                server.len() <= 255 && server.contains(':'),
+                "请填写中继地址和端口"
+            );
+            session::connect(
+                app,
+                Target::Relay {
+                    server: server.into(),
+                    secret: a.extra,
+                    dial: a.ok,
+                },
+            )?
+        }
+        _ => {
+            let m = app.lock().unwrap();
+            ensure!(m.sid == a.sid, "连接已更换，请重新确认");
+            match a.op.as_str() {
+                "quit" => m.link.cancel.store(true, Ordering::Release),
+                "confirm" => m.command(Cmd::Confirm)?,
+                "send" => m.command(Cmd::Send)?,
+                "clip" => m.command(Cmd::Clip(a.ok))?,
+                "phoneNav" | "phoneTouch" => {
+                    if !m.mini
+                        && m.sharing.as_ref().is_some_and(|k| {
+                            k.id == a.id && k.phase == "sending" && k.side == "phone" && k.touch
+                        })
+                    {
+                        if a.op == "phoneNav" {
+                            let nav = match a.value.as_str() {
+                                "home" => crate::wire::Navigation::Home,
+                                "back" => crate::wire::Navigation::Back,
+                                _ => bail!("不支持此导航操作"),
+                            };
+                            m.command(Cmd::Navigate(a.id, nav))?;
+                        } else {
+                            m.command(Cmd::Touch(a.id, serde_json::from_str(&a.value)?))?;
+                        }
+                    }
+                }
+                "viewInput" => {
+                    // A late blur or point may arrive after the peer has stopped.
+                    if m.mini
+                        || !m.sharing.as_ref().is_some_and(|k| {
+                            k.id == a.id && k.phase == "sending" && k.side == "view"
+                        })
+                    {
+                        return Ok(());
+                    }
+                    let input = serde_json::from_str(&a.value)?;
+                    if m.command(Cmd::ViewInput(a.id, input)).is_err() {
+                        // Never silently drop a button-up or release on congestion.
+                        m.link.cancel.store(true, Ordering::Release);
+                        bail!("控制通道拥堵，正在断开连接");
+                    }
+                }
+                "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
+                "cancel" => m.command(Cmd::Cancel(a.id))?,
+                "request" => m.command(Cmd::Request(a.value))?,
+                "permit" => m.command(Cmd::Permit(a.id, a.ok))?,
+                "unattended" => {
+                    if a.ok {
+                        ensure!(
+                            !m.mini && m.link.phase == "ready" && m.link.encrypted,
+                            "请先核对并建立加密连接，再在主窗口开启"
+                        );
+                    }
+                    if m.command(Cmd::Unattended(a.ok)).is_err() {
+                        ensure!(!a.ok, "暂时无法开启，请重试");
+                        // Revocation must work even when the command channel is full.
+                        m.link.cancel.store(true, Ordering::Release);
+                    }
+                }
+                "stop" => {
+                    if m.command(Cmd::Stop(a.id)).is_err() {
+                        m.link.cancel.store(true, Ordering::Release);
+                    }
+                }
+                _ => bail!("操作不可用"),
+            }
+        }
+    }
+    Ok(())
+}
+fn shutdown(app: &Shared, window: &Window) -> bool {
+    let busy = {
+        let m = app.lock().unwrap();
+        m.incoming.is_some() || m.outgoing.is_some() || m.sharing.is_some() || m.packing
+    };
+    if busy
+        && rfd::MessageDialog::new()
+            .set_parent(window)
+            .set_title("退出连屿？")
+            .set_description("当前传输或共享将被中断。已完整接收的文件会保留。")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            != rfd::MessageDialogResult::Yes
+    {
+        return false;
+    }
+    {
+        let mut m = app.lock().unwrap();
+        m.config.visible = false;
+        m.link.cancel.store(true, Ordering::Release);
+        m.pack_stop.store(true, Ordering::Release);
+    }
+    for _ in 0..100 {
+        let mut m = app.lock().unwrap();
+        if !m.packing && m.link.phase.is_empty() {
+            m.clear();
+            return true;
+        }
+        drop(m);
+        thread::sleep(Duration::from_millis(25));
+    }
+    app.lock().unwrap().clear();
+    true
+}
+fn ui_builder(context: &mut WebContext) -> WebViewBuilder<'_> {
+    let html = include_str!("../ui/index.html")
+        .replace("/*STYLE*/", include_str!("../ui/style.css"))
+        .replace("<!--ILLUSTRATION-->", include_str!("../ui/art.svg"))
+        .replace("/*APP*/", include_str!("../ui/app.js"));
+    WebViewBuilder::new_with_web_context(context)
+        .with_devtools(false)
+        .with_background_color((245, 247, 251, 255))
+        .with_navigation_handler(|url| {
+            #[cfg(test)]
+            eprintln!("navigation: {}", url.chars().take(55).collect::<String>());
+            matches!(
+                url.as_str(),
+                "http://linkloom.localhost/"
+                    | "https://linkloom.localhost/"
+                    | "linkloom://localhost/"
+            )
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_custom_protocol("linkloom".into(), move |_, req| {
+            let home = req.uri().path() == "/";
+            wry::http::Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .status(if home { 200 } else { 404 })
+                .body(if home {
+                    html.as_bytes().to_vec().into()
+                } else {
+                    Vec::new().into()
+                })
+                .unwrap()
+        })
+        .with_url("linkloom://localhost/")
+}
+
+#[test]
+#[ignore = "requires a Windows desktop with WebView2; renders an isolated hidden window"]
+fn native_ui_smoke() -> Result<()> {
+    use tao::platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows};
+    let temp = tempfile::tempdir()?;
+    let mut events = EventLoopBuilder::<String>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let proxy = events.create_proxy();
+    let window = WindowBuilder::new().with_visible(false).build(&events)?;
+    let mut context = WebContext::new(Some(temp.path().join("webview")));
+    let view = ui_builder(&mut context)
+        .with_on_page_load_handler(|_, url| eprintln!("page: {url}"))
+        .with_ipc_handler(move |r| {
+            eprintln!("ipc: {}", r.body());
+            let _ = proxy.send_event(r.body().clone());
+        })
+        .build(&window)?;
+    let state = Model::new(Config {
+        name: "Test".into(),
+        dir: temp.path().to_owned(),
+        visible: false,
+        encrypted: false,
+        side: default_side(),
+    });
+    let state = serde_json::to_string(&*state.lock().unwrap())?;
+    let mut ok = false;
+    let end = Instant::now() + Duration::from_secs(10);
+    events.run_return(|e,_,control|{
+        if let Event::UserEvent(s)=e {
+            if s=="ready"{
+                let _=view.evaluate_script(&format!("window.sync({state}); if (document.querySelectorAll('.grid article').length===2) window.ipc.postMessage('rendered')"));
+            }else if s=="rendered"{ok=true;}
+        }
+        *control=if ok || Instant::now()>=end{ControlFlow::Exit}else{ControlFlow::WaitUntil(end)};
+    });
+    ensure!(ok, "WebView2 did not render the two file panels");
+    Ok(())
+}
+
+struct MainBounds {
+    pos: Option<PhysicalPosition<i32>>,
+    size: PhysicalSize<u32>,
+    maximized: bool,
+}
+fn resize(app: &Shared, window: &Window, full: &mut Option<MainBounds>, mini: bool) {
+    if full.is_some() == mini {
+        return;
+    }
+    if mini {
+        {
+            let m = app.lock().unwrap();
+            if let Some(k) = m.sharing.as_ref().filter(|k| {
+                matches!(k.side.as_str(), "view" | "phone")
+                    && matches!(k.phase, "asking" | "sending")
+            }) {
+                if m.command(Cmd::Stop(k.id)).is_err() {
+                    m.link.cancel.store(true, Ordering::Release);
+                }
+            }
+        }
+        let maximized = window.is_maximized();
+        if maximized {
+            window.set_maximized(false);
+        }
+        *full = Some(MainBounds {
+            pos: window.outer_position().ok(),
+            size: window.inner_size(),
+            maximized,
+        });
+        window.set_min_inner_size(Some(LogicalSize::new(340., 138.)));
+        window.set_inner_size(LogicalSize::new(340., 138.));
+        window.set_resizable(false);
+        window.set_always_on_top(true);
+        window.set_title("连屿 · 小组件");
+        if let Some(mon) = window.current_monitor() {
+            let start = mon.position();
+            let size = mon.size();
+            let x = start.x + size.width as i32 - (375. * window.scale_factor()) as i32;
+            let y = start.y + size.height as i32 - (275. * window.scale_factor()) as i32;
+            window.set_outer_position(PhysicalPosition::new(x.max(start.x), y.max(start.y)));
+        }
+    } else if let Some(old) = full.take() {
+        window.set_always_on_top(false);
+        window.set_resizable(true);
+        window.set_min_inner_size(Some(LogicalSize::new(820., 580.)));
+        if let Some(pos) = old.pos {
+            window.set_outer_position(pos);
+        }
+        window.set_inner_size(old.size);
+        if old.maximized {
+            window.set_maximized(true);
+        }
+        window.set_title("连屿  ·  Linkloom");
+    }
+    app.lock().unwrap().mini = mini;
+}
+pub fn run() -> Result<()> {
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let drag = proxy.clone();
+    let window = WindowBuilder::new()
+        .with_title("连屿  ·  Linkloom")
+        .with_inner_size(LogicalSize::new(1120., 746.))
+        .with_min_inner_size(LogicalSize::new(820., 580.))
+        .with_window_icon(Icon::from_resource(1, None).ok())
+        .with_taskbar_icon(Icon::from_resource(1, None).ok())
+        .build(&event_loop)?;
+    let app = Model::new(Config::load());
+    app.lock().unwrap().config.save()?;
+    app.lock().unwrap().device_id = load_device_id(&data_dir())?;
+    let mut context = WebContext::new(Some(data_dir().join("WebView")));
+    let view = ui_builder(&mut context)
+        .with_ipc_handler(move |req| {
+            if req.body().len() <= 2048 {
+                let _ = proxy.send_event(Ui::Action(req.body().clone()));
+            }
+        })
+        .with_drag_drop_handler(move |ev| {
+            match ev {
+                DragDropEvent::Drop { paths, .. } => {
+                    let _ = drag.send_event(Ui::Drop(paths));
+                }
+                DragDropEvent::Enter { .. } => {
+                    let _ = drag.send_event(Ui::Drag(true));
+                }
+                DragDropEvent::Leave => {
+                    let _ = drag.send_event(Ui::Drag(false));
+                }
+                _ => {}
+            }
+            true
+        })
+        .build(&window)
+        .context("无法创建应用窗口，请检查 Microsoft Edge WebView2 运行时")?;
+    lan::start(app.clone());
+    let mut last = String::new();
+    let mut last_notice = false;
+    let mut initialized = false;
+    let mut full = None;
+    let mut next = Instant::now();
+    event_loop.run(move |event, _, control| {
+        let _keep_context = &context;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if full.is_none() && initialized {
+                    resize(&app, &window, &mut full, true);
+                    next = Instant::now();
+                } else if shutdown(&app, &window) {
+                    *control = ControlFlow::Exit;
+                    return;
+                }
+            }
+            Event::UserEvent(msg) => {
+                let result = match msg {
+                    Ui::Action(raw) => {
+                        if raw == "ready" {
+                            initialized = true;
+                            last.clear();
+                            Ok(())
+                        } else {
+                            serde_json::from_str::<Action>(&raw)
+                                .map_err(|_| anyhow::anyhow!("无效的界面请求"))
+                                .and_then(|a| match a.op.as_str() {
+                                    "mini" | "restore" => {
+                                        resize(&app, &window, &mut full, a.op == "mini");
+                                        Ok(())
+                                    }
+                                    "exit" => {
+                                        if shutdown(&app, &window) {
+                                            *control = ControlFlow::Exit;
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => action(&app, a, &window),
+                                })
+                        }
+                    }
+                    Ui::Drop(paths) => {
+                        resize(&app, &window, &mut full, false);
+                        let _ = view.evaluate_script("drag(false);go('files')");
+                        add(&app, paths)
+                    }
+                    Ui::Drag(b) => {
+                        let _ = view.evaluate_script(&format!("drag({b})"));
+                        Ok(())
+                    }
+                };
+                if let Err(e) = result {
+                    app.lock().unwrap().note(e.to_string());
+                }
+                if matches!(*control, ControlFlow::Exit) {
+                    return;
+                }
+                next = Instant::now();
+            }
+            _ => {}
+        }
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_millis(130);
+            if initialized {
+                let mut m = app.lock().unwrap();
+                let notice = m.link.phase == "verify" && !m.link.confirmed
+                    || m.sharing.as_ref().is_some_and(|k| k.phase == "offer")
+                    || (m.unattended_seconds > 0
+                        && m.sharing
+                            .as_ref()
+                            .is_some_and(|k| k.phase == "receiving" && k.side == "view"))
+                    || m.incoming.as_ref().is_some_and(|j| j.phase == "wait");
+                let state = serde_json::to_string(&*m).unwrap();
+                let frame = m.frame.take();
+                drop(m);
+                if notice && !last_notice {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
+                }
+                last_notice = notice;
+                if state != last {
+                    let _ = view.evaluate_script(&format!("window.sync({state})"));
+                    last = state;
+                }
+                if let Some(f) = frame {
+                    let data = STANDARD.encode(f.jpeg);
+                    let _ =
+                        view.evaluate_script(&format!("window.frame?.('{data}',{},{})", f.x, f.y));
+                }
+            }
+        }
+        *control = ControlFlow::WaitUntil(next);
+    })
+}

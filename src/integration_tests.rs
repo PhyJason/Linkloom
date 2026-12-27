@@ -1,0 +1,712 @@
+//! Two real Noise peers. Tests use only 127.0.0.1, disposable directories and
+//! in-memory commands. Test builds substitute a synthetic screen and no-op inputs.
+use crate::{
+    model::{Cmd, Config, Model, Shared},
+    session::{self, Target},
+    wire::Wire,
+};
+use anyhow::{ensure, Result};
+use std::{
+    fs,
+    net::{TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+fn wait(app: &Shared, stage: &str, done: impl Fn(&Model) -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let m = app.lock().unwrap();
+            ensure!(
+                !m.link.phase.is_empty() && Instant::now() < deadline,
+                "{}: waiting for {stage}, phase={}, note={}",
+                m.config.name,
+                m.link.phase,
+                m.note.1
+            );
+            if done(&m) {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn cmd(app: &Shared, action: Cmd) -> Result<()> {
+    app.lock().unwrap().command(action)
+}
+
+fn offer(app: &Shared) -> Result<u32> {
+    wait(app, "file offer", |m| m.incoming.is_some())?;
+    let m = app.lock().unwrap();
+    let job = m.incoming.as_ref().unwrap();
+    assert_eq!(job.phase, "wait");
+    assert_eq!(job.done, 0);
+    Ok(job.id)
+}
+
+// Direct dialing normally excludes localhost. Supply our own loopback socket
+// here rather than weakening the production address checks for test builds.
+fn direct(app: &Shared, socket: TcpStream, dial: bool) {
+    let (tx, rx) = crossbeam_channel::bounded(32);
+    let app = app.clone();
+    let encrypted = app.lock().unwrap().config.encrypted;
+    let cancel = {
+        let mut m = app.lock().unwrap();
+        m.link.phase = "dial";
+        m.link.encrypted = encrypted;
+        m.link.sender = Some(tx);
+        m.link.cancel.clone()
+    };
+    thread::spawn(move || {
+        let result = Wire::connect(socket, dial, encrypted)
+            .and_then(|w| session::run_session(&app, w, rx, dial, &cancel));
+        if let Err(e) = result {
+            let mut m = app.lock().unwrap();
+            m.link.phase = "";
+            m.note(format!("{e:#}"));
+        }
+    });
+}
+
+struct Pair {
+    a: Shared,
+    b: Shared,
+    stop_relay: Arc<AtomicBool>,
+}
+
+impl Pair {
+    fn start(root: &Path, relay: bool) -> Result<Self> {
+        Self::modes(root, relay, false, false)
+    }
+    fn modes(root: &Path, relay: bool, a: bool, b: bool) -> Result<Self> {
+        let peer = |name: &str| {
+            Model::new(Config {
+                name: name.to_owned(),
+                dir: root.join(name),
+                visible: true,
+                side: crate::model::default_side(),
+                encrypted: if name == "Alpha" { a } else { b },
+            })
+        };
+        let pair = Self {
+            a: peer("Alpha"),
+            b: peer("Beta"),
+            stop_relay: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        if relay {
+            let secret = linkloom_relay::generate_secret()?;
+            let key = secret.clone();
+            let stop = pair.stop_relay.clone();
+            thread::spawn(move || linkloom_relay::serve(listener, &key, &stop));
+            for (app, dial) in [(&pair.a, true), (&pair.b, false)] {
+                session::connect(
+                    app,
+                    Target::Relay {
+                        server: addr.to_string(),
+                        secret: secret.clone(),
+                        dial,
+                    },
+                )?;
+            }
+        } else {
+            let client = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+            let (server, _) = listener.accept()?;
+            server.set_nonblocking(true)?;
+            direct(&pair.a, client, true);
+            direct(&pair.b, server, false);
+        }
+        for (app, other) in [(&pair.a, "Beta"), (&pair.b, "Alpha")] {
+            wait(app, "Noise verification", |m| m.link.phase == "verify")?;
+            let m = app.lock().unwrap();
+            assert_eq!(m.link.peer, other);
+            assert!(!m.link.code.is_empty());
+            if relay {
+                assert_eq!(m.link.route, "中继");
+                assert!(m.link.encrypted);
+            }
+        }
+        let code = pair.a.lock().unwrap().link.code.clone();
+        assert_eq!(code, pair.b.lock().unwrap().link.code);
+        Ok(pair)
+    }
+
+    fn confirm(&self) -> Result<()> {
+        cmd(&self.a, Cmd::Confirm)?;
+        cmd(&self.b, Cmd::Confirm)?;
+        for app in [&self.a, &self.b] {
+            wait(app, "both confirmations", |m| m.link.phase == "ready")?;
+        }
+        Ok(())
+    }
+
+    fn completed(&self, count: usize) -> Result<()> {
+        for app in [&self.a, &self.b] {
+            wait(app, "saved acknowledgments", |m| m.history.len() == count)?;
+            let m = app.lock().unwrap();
+            assert!(m.incoming.is_none() && m.outgoing.is_none());
+            assert!(m.queue.is_empty());
+            for job in &m.history {
+                assert_eq!(job.result, "完成");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        self.stop_relay.store(true, Ordering::Relaxed);
+        for app in [&self.a, &self.b] {
+            if let Ok(m) = app.lock() {
+                m.link.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[test]
+fn temporary_unattended_is_encrypted_scoped_and_revocable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for encrypted in [false, true] {
+        let pair = Pair::modes(tmp.path(), false, encrypted, encrypted)?;
+        cmd(&pair.b, Cmd::Unattended(true))?;
+        pair.confirm()?;
+        assert_eq!(pair.b.lock().unwrap().unattended_seconds, 0);
+        cmd(&pair.b, Cmd::Unattended(true))?;
+        if !encrypted {
+            wait(&pair.b, "clear-file connection was denied", |m| {
+                m.note.1.contains("仅可在已核验的加密连接中")
+            })?;
+            assert_eq!(pair.b.lock().unwrap().unattended_seconds, 0);
+            continue;
+        }
+        wait(&pair.b, "host opted in", |m| m.unattended_seconds > 0)?;
+        assert_eq!(pair.a.lock().unwrap().unattended_seconds, 0);
+        cmd(&pair.a, Cmd::Request("edge-left".into()))?;
+        wait(&pair.b, "keyboard still needs specific consent", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer")
+        })?;
+        cmd(&pair.b, Cmd::Stop(0))?;
+        for app in [&pair.a, &pair.b] {
+            wait(app, "no active sharing", |m| m.sharing.is_none())?;
+        }
+        assert_eq!(pair.b.lock().unwrap().unattended_seconds, 0);
+        cmd(&pair.b, Cmd::Unattended(true))?;
+        wait(&pair.b, "host opted in again", |m| m.unattended_seconds > 0)?;
+        cmd(&pair.a, Cmd::Request("view".into()))?;
+        wait(&pair.a, "approved synthetic frame", |m| m.frame.is_some())?;
+        assert_eq!(
+            pair.b.lock().unwrap().sharing.as_ref().unwrap().phase,
+            "receiving"
+        );
+        cmd(&pair.b, Cmd::Unattended(false))?;
+        for app in [&pair.a, &pair.b] {
+            wait(app, "explicit revocation ended sharing", |m| {
+                m.sharing.is_none() && m.frame.is_none() && m.unattended_seconds == 0
+            })?;
+        }
+        cmd(&pair.a, Cmd::Request("view".into()))?;
+        wait(&pair.b, "new view requires new consent", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer")
+        })?;
+        assert!(pair.a.lock().unwrap().frame.is_none());
+        cmd(&pair.b, Cmd::Stop(0))?;
+        for app in [&pair.a, &pair.b] {
+            wait(app, "request was stopped", |m| m.sharing.is_none())?;
+        }
+        cmd(&pair.b, Cmd::Unattended(true))?;
+        wait(&pair.b, "host opted in for a third time", |m| {
+            m.unattended_seconds > 0
+        })?;
+        pair.b
+            .lock()
+            .unwrap()
+            .link
+            .cancel
+            .store(true, Ordering::Release);
+        wait(&pair.b, "disconnect removed the lease", |m| {
+            m.unattended_seconds == 0
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn device_id_is_local_stable_and_validated() -> Result<()> {
+    use crate::model::{load_device_id, valid_id};
+    let tmp = tempfile::tempdir()?;
+    let id = load_device_id(tmp.path())?;
+    assert!(valid_id(&id));
+    assert_eq!(load_device_id(tmp.path())?, id);
+    for v in [
+        "",
+        "10000000",
+        "000000000",
+        "1234567890",
+        "100 00223",
+        "test",
+    ] {
+        assert!(!valid_id(v));
+    }
+    fs::write(tmp.path().join("device-id"), "not an id")?;
+    assert!(valid_id(&load_device_id(tmp.path())?));
+    Ok(())
+}
+
+#[test]
+fn one_time_invite_gate_precedes_verification() -> Result<()> {
+    for correct in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let make = |name: &str, id: &str| {
+            let m = Model::new(Config {
+                name: name.to_owned(),
+                dir: tmp.path().join(name),
+                visible: true,
+                side: crate::model::default_side(),
+                encrypted: false,
+            });
+            m.lock().unwrap().device_id = id.into();
+            m
+        };
+        let pair = Pair {
+            a: make("Desk", "123456789"),
+            b: make("Phone", "987654321"),
+            stop_relay: Arc::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let server = listener.local_addr()?.to_string();
+        let secret = linkloom_relay::generate_secret()?;
+        let key = secret.clone();
+        let stop = pair.stop_relay.clone();
+        thread::spawn(move || linkloom_relay::serve(listener, &key, &stop));
+        let invite = |dial, room: &str, pin: &str| Target::Invite {
+            server: server.clone(),
+            secret: secret.clone(),
+            dial,
+            room: room.into(),
+            pin: pin.into(),
+        };
+        assert!(session::connect(&pair.a, invite(true, "123456789", "12345678")).is_err());
+        assert!(session::connect(&pair.a, invite(true, "987654321", "no-code")).is_err());
+        session::connect(&pair.b, invite(false, "", ""))?;
+        let (room, mut pin) = {
+            let m = pair.b.lock().unwrap();
+            assert_eq!(m.link.phase, "dial");
+            assert!(m.link.encrypted);
+            assert_eq!(m.link.invite.len(), 8);
+            assert_eq!(m.link.room, m.device_id);
+            (m.link.room.clone(), m.link.invite.clone())
+        };
+        if !correct {
+            pin.replace_range(..1, "0");
+        }
+        session::connect(&pair.a, invite(true, &room, &pin))?;
+        assert!(pair.a.lock().unwrap().link.invite.is_empty());
+        if correct {
+            for app in [&pair.a, &pair.b] {
+                wait(app, "password accepted before human confirmation", |m| {
+                    m.link.phase == "verify"
+                })?;
+                let m = app.lock().unwrap();
+                assert!(m.link.invite.is_empty() && m.link.encrypted && !m.link.confirmed);
+                assert!(m.sharing.is_none() && !m.clip.enabled);
+                let public = serde_json::to_string(&*m)?;
+                assert!(
+                    !public.contains(&secret) && !public.contains(&format!("\"invite\":\"{pin}\""))
+                );
+            }
+            pair.confirm()?;
+        } else {
+            let end = Instant::now() + Duration::from_secs(10);
+            for app in [&pair.a, &pair.b] {
+                loop {
+                    {
+                        let m = app.lock().unwrap();
+                        assert_ne!(m.link.phase, "verify");
+                        assert_ne!(m.link.phase, "ready");
+                        if m.link.phase.is_empty() {
+                            assert!(m.link.invite.is_empty() && m.sharing.is_none());
+                            assert!(!m.last_error.is_empty() && !m.last_error.contains(&pin));
+                            break;
+                        }
+                    }
+                    ensure!(Instant::now() < end, "unsuccessful invite must disconnect");
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn simultaneous_multifile_transfers_preserve_existing_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let pair = Pair::start(root, false)?;
+    pair.confirm()?;
+    let a = vec![0xA5; 8 * 1024 * 1024 + 13];
+    let b = vec![0x5A; 6 * 1024 * 1024 + 1];
+    fs::write(root.join("空.txt"), [])?;
+    fs::write(root.join("照片.bin"), &a)?;
+    fs::write(root.join("反向.bin"), &b)?;
+    fs::create_dir(root.join("Beta"))?;
+    fs::write(root.join("Beta/照片.bin"), b"original")?;
+    pair.a
+        .lock()
+        .unwrap()
+        .stage(vec![root.join("空.txt"), root.join("照片.bin")])?;
+    pair.b.lock().unwrap().stage(vec![root.join("反向.bin")])?;
+    cmd(&pair.a, Cmd::Send)?;
+    cmd(&pair.b, Cmd::Send)?;
+    let to_a = offer(&pair.a)?;
+    let to_b = offer(&pair.b)?;
+    assert_ne!(to_a, to_b);
+    cmd(&pair.a, Cmd::Reply(to_a, true))?;
+    cmd(&pair.b, Cmd::Reply(to_b, true))?;
+    pair.completed(2)?;
+    assert_eq!(fs::read(root.join("Alpha/反向.bin"))?, b);
+    assert_eq!(fs::metadata(root.join("Beta/空.txt"))?.len(), 0);
+    assert_eq!(fs::read(root.join("Beta/照片.bin"))?, b"original");
+    assert_eq!(fs::read(root.join("Beta/照片 (1).bin"))?, a);
+    assert_eq!(fs::read_dir(root.join("Beta"))?.count(), 3);
+    let m = pair.b.lock().unwrap();
+    let received = m.history.iter().find(|job| !job.sent).unwrap();
+    assert_eq!(received.items[1].name, "照片 (1).bin");
+    assert_eq!(received.total, a.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn require_dual_consent_and_honor_file_and_control_refusals() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pair = Pair::start(tmp.path(), false)?;
+    let path = tmp.path().join("private.txt");
+    fs::write(&path, b"private")?;
+    pair.a.lock().unwrap().stage(vec![path])?;
+
+    // FIFO commands: seeing confirmed proves the two premature commands ran.
+    cmd(&pair.a, Cmd::Send)?;
+    cmd(&pair.a, Cmd::Request("left".into()))?;
+    cmd(&pair.a, Cmd::Confirm)?;
+    wait(&pair.a, "local confirmation", |m| m.link.confirmed)?;
+    for app in [&pair.a, &pair.b] {
+        let m = app.lock().unwrap();
+        assert_eq!(m.link.phase, "verify");
+        assert!(m.outgoing.is_none() && m.incoming.is_none() && m.sharing.is_none());
+    }
+    cmd(&pair.b, Cmd::Confirm)?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "peer confirmation", |m| m.link.phase == "ready")?;
+    }
+    cmd(&pair.a, Cmd::Send)?;
+    let id = offer(&pair.b)?;
+    cmd(&pair.b, Cmd::Reply(id, false))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "refused offer", |m| !m.history.is_empty())?;
+        let m = app.lock().unwrap();
+        assert_ne!(m.history[0].result, "完成");
+        assert!(m.outgoing.is_none() && m.incoming.is_none());
+    }
+    assert!(!tmp.path().join("Beta").exists());
+    cmd(&pair.a, Cmd::Request("right".into()))?;
+    wait(&pair.b, "control offer", |m| m.sharing.is_some())?;
+    let id = {
+        let m = pair.b.lock().unwrap();
+        let control = m.sharing.as_ref().unwrap();
+        assert_eq!(control.phase, "offer");
+        assert_eq!(control.side, "right");
+        control.id
+    };
+    cmd(&pair.b, Cmd::Permit(id, false))?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "declined control", |m| m.sharing.is_none())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_desktop_requires_its_own_consent_and_clears_on_stop() -> Result<()> {
+    use crate::input::InputEvent;
+    for relay in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let pair = Pair::start(tmp.path(), relay)?;
+        pair.confirm()?;
+        let ask = || -> Result<u32> {
+            cmd(&pair.a, Cmd::Request("view".into()))?;
+            wait(&pair.b, "explicit screen offer", |m| {
+                m.sharing
+                    .as_ref()
+                    .is_some_and(|s| s.phase == "offer" && s.side == "view")
+            })?;
+            let m = pair.b.lock().unwrap();
+            assert!(m.frame.is_none());
+            Ok(m.sharing.as_ref().unwrap().id)
+        };
+        let denied = ask()?;
+        cmd(&pair.b, Cmd::Permit(denied, false))?;
+        for app in [&pair.a, &pair.b] {
+            wait(app, "screen declined", |m| m.sharing.is_none())?;
+            assert!(app.lock().unwrap().frame.is_none());
+        }
+        let id = ask()?;
+        assert_ne!(denied, id);
+        // Stale permission for a prior request must not start this one.
+        cmd(&pair.b, Cmd::Permit(denied, true))?;
+        cmd(&pair.b, Cmd::Clip(true))?;
+        wait(&pair.a, "command barrier", |m| m.clip.remote)?;
+        {
+            let m = pair.a.lock().unwrap();
+            assert_eq!(m.sharing.as_ref().unwrap().phase, "asking");
+            assert!(m.frame.is_none());
+        }
+        cmd(&pair.b, Cmd::Permit(id, true))?;
+        wait(&pair.a, "synthetic frame", |m| m.frame.is_some())?;
+        {
+            let mut m = pair.a.lock().unwrap();
+            let f = m.frame.take().unwrap();
+            assert_eq!(m.sharing.as_ref().unwrap().phase, "sending");
+            assert_eq!((f.x, f.y), (123, 456));
+            assert!(f.jpeg.starts_with(&[255, 216, 255]));
+        }
+        cmd(
+            &pair.a,
+            Cmd::ViewInput(id, InputEvent::Point { x: 11, y: 22 }),
+        )?;
+        cmd(&pair.a, Cmd::ViewInput(id, InputEvent::Release))?;
+        wait(&pair.a, "next synthetic frame", |m| m.frame.is_some())?;
+        let stopper = if relay { &pair.a } else { &pair.b };
+        cmd(stopper, Cmd::Stop(id))?;
+        for app in [&pair.a, &pair.b] {
+            wait(app, "sharing ended", |m| m.sharing.is_none())?;
+            let m = app.lock().unwrap();
+            assert!(m.frame.is_none());
+            assert_eq!(m.link.phase, "ready");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn encrypted_file_transfer_over_local_relay() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pair = Pair::start(tmp.path(), true)?;
+    pair.confirm()?;
+    let path = tmp.path().join("relay.bin");
+    let payload: Vec<u8> = (0..160_013).map(|i| (i % 251) as u8).collect();
+    fs::write(&path, &payload)?;
+    pair.b.lock().unwrap().stage(vec![path])?;
+    cmd(&pair.b, Cmd::Send)?;
+    cmd(&pair.a, Cmd::Reply(offer(&pair.a)?, true))?;
+    pair.completed(1)?;
+    assert_eq!(fs::read(tmp.path().join("Alpha/relay.bin"))?, payload);
+    Ok(())
+}
+
+// Run the actual Android session state machine against the Windows session
+// over an encrypted loopback wire. No JNI, screen APIs or OS input in tests.
+#[test]
+fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result<()> {
+    use crate::{
+        input::InputEvent,
+        mobile_kvm::Kvm,
+        wire::{Gesture, Msg},
+    };
+    let tmp = tempfile::tempdir()?;
+    let make = |name: &str| {
+        Model::new(Config {
+            name: name.to_owned(),
+            dir: tmp.path().join(name),
+            visible: true,
+            side: "right".into(),
+            encrypted: false,
+        })
+    };
+    let pc = make("Desk");
+    let phone = make("Pocket");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let socket = TcpStream::connect(listener.local_addr()?)?;
+    direct(&pc, listener.accept()?.0, false);
+    let wire = Wire::connect(socket, true, false)?;
+    let next = || -> Result<Msg> {
+        loop {
+            let msg = wire.rx.recv_timeout(Duration::from_secs(3))?;
+            if !matches!(msg, Msg::Ping) {
+                return Ok(msg);
+            }
+        }
+    };
+    wire.send(Msg::Hello("Pocket".into(), false, true))?;
+    assert!(matches!(next()?, Msg::Hello(_, false, false)));
+    wait(&pc, "phone verification", |m| {
+        m.link.phase == "verify" && m.link.mobile
+    })?;
+    cmd(&pc, Cmd::Confirm)?;
+    assert!(matches!(next()?, Msg::Confirm));
+    wire.send(Msg::Confirm)?;
+    wait(&pc, "phone confirmed", |m| m.link.phase == "ready")?;
+    phone.lock().unwrap().link.phase = "ready";
+    let mut mobile = Kvm::default();
+    mobile.request(&phone, &wire, 1, "view".into())?;
+    wait(&pc, "phone requesting screen", |m| {
+        m.sharing
+            .as_ref()
+            .is_some_and(|s| s.side == "view" && s.phase == "offer")
+    })?;
+    cmd(&pc, Cmd::Permit(1, true))?;
+    assert!(matches!(next()?, Msg::Allow(1)));
+    mobile.begin(&phone, &wire, 1)?;
+    assert!(mobile.viewing);
+    let frame = loop {
+        if let Some(frame) = mobile.decoder.push(next()?)? {
+            break frame;
+        }
+    };
+    assert_eq!((frame.x, frame.y), (123, 456));
+    wire.send(Msg::Event(1, InputEvent::Point { x: 42, y: 74 }))?;
+    wire.send(Msg::Event(1, InputEvent::Release))?;
+    mobile.stop(&phone, &wire, 1, true)?;
+    wait(&pc, "phone ended control", |m| m.sharing.is_none())?;
+    assert!(!mobile.viewing);
+    // The same pairing, with a fresh Windows-initiated offer each time.
+    for control in [false, true] {
+        cmd(&pc, Cmd::Request("phone".into()))?;
+        let id = loop {
+            match next()? {
+                Msg::Control(id, side) if side == "phone" => break id,
+                Msg::Picture { id: 1, .. } => continue,
+                msg => anyhow::bail!("unexpected mobile request {msg:?}"),
+            }
+        };
+        mobile.incoming(&phone, &wire, id, "phone".into())?;
+        let g = Gesture {
+            x: 11000,
+            y: 43000,
+            to_x: 11000,
+            to_y: 20000,
+            ms: 240,
+        };
+        mobile.touch(&phone, id, g);
+        assert!(phone.lock().unwrap().gesture.is_none());
+        mobile.permit(&phone, &wire, id + 2, true, true)?;
+        assert_eq!(
+            phone.lock().unwrap().sharing.as_ref().unwrap().phase,
+            "offer"
+        );
+        mobile.permit(&phone, &wire, id, true, control)?;
+        phone.lock().unwrap().frame = Some(crate::screen::capture()?);
+        mobile.poll(&phone, &wire)?;
+        wait(&pc, "phone screen", |m| {
+            m.frame.is_some()
+                && m.sharing.as_ref().is_some_and(|s| {
+                    s.phase == "sending" && s.side == "phone" && s.touch == control
+                })
+        })?;
+        // An ordinary key packet must never generate a touch.
+        mobile.event(&phone, &wire, id, InputEvent::Begin)?;
+        assert!(phone.lock().unwrap().gesture.is_none());
+        cmd(&pc, Cmd::Touch(id, g))?;
+        cmd(&pc, Cmd::Navigate(id, crate::wire::Navigation::Back))?;
+        // Stop is a FIFO barrier; view-only sends no gesture to the other peer.
+        cmd(&pc, Cmd::Stop(id))?;
+        if control {
+            let Msg::Touch(n, gesture) = next()? else {
+                anyhow::bail!("missing single gesture")
+            };
+            mobile.touch(&phone, n, gesture);
+            let (_, received) = phone.lock().unwrap().gesture.take().unwrap();
+            assert!(matches!(received,crate::wire::PhoneInput::Gesture(g) if g.to_y==20000));
+            let Msg::Navigate(n, nav) = next()? else {
+                anyhow::bail!("missing phone navigation")
+            };
+            mobile.navigate(&phone, n, nav);
+            let (_, received) = phone.lock().unwrap().gesture.take().unwrap();
+            assert_eq!(serde_json::to_string(&received)?, r#"{"nav":"back"}"#);
+        } else {
+            mobile.touch(&phone, id, g);
+            mobile.navigate(&phone, id, crate::wire::Navigation::Home);
+            assert!(phone.lock().unwrap().gesture.is_none());
+        }
+        assert!(matches!(next()?,Msg::Stop(n) if n==id));
+        mobile.stop(&phone, &wire, id, false)?;
+        mobile.touch(&phone, id, g);
+        assert!(phone.lock().unwrap().gesture.is_none());
+        assert!(pc.lock().unwrap().frame.is_none());
+    }
+    mobile.rearm(&phone, &wire, 0)?;
+    pc.lock()
+        .unwrap()
+        .link
+        .cancel
+        .store(true, Ordering::Release);
+    Ok(())
+}
+
+#[test]
+fn no_silent_downgrade_and_v1_config_migration() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg: Config = serde_json::from_str(r#"{"name":"Old","dir":"D:/Temp","visible":true}"#)?;
+    assert!(!cfg.encrypted);
+    assert_eq!(cfg.side, "right");
+    assert!(Pair::modes(tmp.path(), false, true, false).is_err());
+    assert!(Pair::modes(tmp.path(), false, false, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn copy_needs_both_then_delivers_to_peer_without_erasing_manual_queue() -> Result<()> {
+    use crate::clipboard::Content;
+    for encrypted in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let pair = Pair::modes(root, false, encrypted, encrypted)?;
+        pair.confirm()?;
+        cmd(&pair.a, Cmd::Clip(true))?;
+        wait(&pair.b, "remote opted in", |m| m.clip.remote)?;
+        assert!(!pair.b.lock().unwrap().clip.enabled);
+        cmd(&pair.b, Cmd::Clip(true))?;
+        wait(&pair.a, "consent", |m| m.clip.enabled)?;
+        let epoch = pair.a.lock().unwrap().clip_epoch;
+        cmd(
+            &pair.a,
+            Cmd::Copied(epoch, Content::Text("共享文字".into())),
+        )?;
+        wait(&pair.b, "mock text received", |m| {
+            m.note.1 == "模拟剪贴板: 共享文字"
+        })?;
+        let keep = root.join("手动队列.txt");
+        fs::write(&keep, b"not sent")?;
+        pair.a.lock().unwrap().stage(vec![keep])?;
+        let file = root.join("文件.txt");
+        let payload = vec![2u8; 500_001];
+        fs::write(&file, &payload)?;
+        cmd(&pair.a, Cmd::Copied(epoch, Content::Files(vec![file])))?;
+        wait(&pair.b, "file committed", |m| m.last_files.len() == 1)?;
+        wait(&pair.a, "acknowledged", |m| !m.history.is_empty())?;
+        assert_eq!(pair.a.lock().unwrap().queue[0].name, "手动队列.txt");
+        assert_eq!(
+            pair.b.lock().unwrap().last_files[0],
+            root.join("Beta/文件.txt")
+        );
+        assert_eq!(fs::read(root.join("Beta/文件.txt"))?, payload);
+        assert!(!root.join("Beta/手动队列.txt").exists());
+        cmd(&pair.b, Cmd::Clip(false))?;
+        wait(&pair.a, "consent revoked", |m| !m.clip.enabled)?;
+        cmd(&pair.a, Cmd::Copied(epoch, Content::Text("stale".into())))?;
+        cmd(&pair.a, Cmd::Request("edge-bottom-right".into()))?;
+        wait(&pair.b, "edge request", |m| m.sharing.is_some())?;
+        let sharing = pair.b.lock().unwrap();
+        assert!(!sharing.note.1.contains("stale"));
+        assert_eq!(sharing.sharing.as_ref().unwrap().side, "edge-bottom-right");
+    }
+    Ok(())
+}

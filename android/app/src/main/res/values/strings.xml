@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">连屿 Linkloom</string>
+    <string name="widget_name">连屿 · 设备连接</string>
+    <string name="widget_title">连屿</string>
+    <string name="widget_idle">轻触打开</string>
+    <string name="widget_description">查看连接与传输进度，点按回到连屿。</string>
+    <string name="touch_service">连屿 · 远程触控</string>
+    <string name="touch_description">投屏时，允许已获你本次批准的电脑在默认桌面和普通应用中点击、滑动、返回和回到主页。可选择缩小范围。仅在授权期间检查窗口所属应用、活动标识与安全状态，不读取控件、文字或按键。窗口过滤不能保证识别所有敏感页面。每次仍需系统投屏确认，对方可看到共享画面。请勿在支付、密码等敏感页面共享。可随时从通知停止或在此关闭服务。</string>
+</resources>

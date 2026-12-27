@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 188" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="artFrame" x2=".7" y2="1">
+      <stop stop-color="#fff"/><stop offset=".58" stop-color="#e9f4f3"/><stop offset="1" stop-color="#a9c6cc"/>
+    </linearGradient>
+    <linearGradient id="artDeck" x1=".12" y1=".9" x2=".7" y2="0">
+      <stop stop-color="#fff"/><stop offset=".65" stop-color="#dfefee"/><stop offset="1" stop-color="#aecad0"/>
+    </linearGradient>
+    <linearGradient id="artEdge">
+      <stop stop-color="#91b5bb"/><stop offset=".3" stop-color="#d7e6e7"/><stop offset=".73" stop-color="#a6c3c9"/><stop offset=".81" stop-color="#71949d"/><stop offset="1" stop-color="#b7cfd1"/>
+    </linearGradient>
+    <linearGradient id="artSky" x1=".2" y1="0" x2=".7" y2="1">
+      <stop stop-color="#42c5c4"/><stop offset=".43" stop-color="#a1ebda"/><stop offset=".68" stop-color="#e6f9ce"/><stop offset="1" stop-color="#ffedb0"/>
+    </linearGradient>
+    <linearGradient id="artWater" x1=".65" y1="0" x2=".36" y2="1">
+      <stop stop-color="#84e9d8"/><stop offset=".45" stop-color="#24c6b5"/><stop offset="1" stop-color="#078c91"/>
+    </linearGradient>
+    <linearGradient id="artHills" x1=".5" y1="0" x2=".7" y2="1">
+      <stop stop-color="#23b993"/><stop offset="1" stop-color="#006e70"/>
+    </linearGradient>
+    <linearGradient id="artGold" x1=".42" y1="0" x2=".64" y2="1">
+      <stop stop-color="#ffe78b"/><stop offset=".4" stop-color="#ffd04d"/><stop offset="1" stop-color="#ffab29"/>
+    </linearGradient>
+    <linearGradient id="artPaper" x1=".8" y1=".05" x2=".35" y2="1">
+      <stop stop-color="#fff"/><stop offset=".6" stop-color="#fcfffe"/><stop offset="1" stop-color="#c5edeb"/>
+    </linearGradient>
+    <clipPath id="artView"><rect x="7" y="7" width="168" height="95" rx="3"/></clipPath>
+    <filter id="artBlur" x="-50%" y="-100%" width="200%" height="300%"><feGaussianBlur stdDeviation="6"/></filter>
+    <filter id="artLift" x="-40%" y="-40%" width="200%" height="210%">
+      <feDropShadow dx="1" dy="6" stdDeviation="5" flood-color="#046b63" flood-opacity=".19"/>
+    </filter>
+    <pattern id="artKeys" width="10.3" height="6.4" patternUnits="userSpaceOnUse">
+      <rect width="9" height="5.2" rx="1.3" fill="#36616a"/>
+      <path d="M1 1h7" stroke="#63838a" stroke-width=".7"/>
+    </pattern>
+  </defs>
+
+  <ellipse cx="185" cy="154" rx="118" ry="14" transform="rotate(4 185 154)" fill="#197c76" opacity=".24" filter="url(#artBlur)"/>
+  <path class="trail" d="M10 93c-4 30 38 40 55 18 10-13-7-27-14-16-10 15 27 24 23-21" stroke="#23ad92" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="2 6"/>
+  <g class="sparkles" fill="#fff">
+    <path d="M33 22q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9m310 28q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9M49 139q1 6 6 7-5 1-6 7-1-6-6-7 5-1 6-7"/>
+    <circle cx="321" cy="39" r="3.3"/><circle cx="89" cy="96" r="2.5"/>
+  </g>
+  <circle cx="353" cy="82" r="3" fill="#42c6aa"/>
+  <circle cx="101" cy="17" r="3" fill="#ffd16a"/>
+
+  <g transform="matrix(1 .075 -.09 1 126 15)">
+    <rect x="1" y="-.9" width="184" height="112" rx="8.5" fill="#779ca6"/>
+    <rect width="183" height="111" rx="8" fill="url(#artFrame)" stroke="#f8ffff" stroke-width="1.3"/>
+    <rect x="2.6" y="2.5" width="177" height="106" rx="6.5" fill="#113f4d"/>
+    <circle cx="91" cy="4.9" r="1.1" fill="#72a4ae"/>
+    <g clip-path="url(#artView)">
+      <path fill="url(#artSky)" d="M6 6h170v64H6z"/>
+      <circle cx="125" cy="34" r="18" fill="#fff8bf" opacity=".28"/>
+      <circle cx="125" cy="34" r="12" fill="#fffaca"/>
+      <path fill="#f7ffed" opacity=".64" d="M24 33c4-5 10-6 15-4 5-11 19-13 26-3 7-2 12 0 15 4 7 0 14 1 16 3zm114-11c6-4 9-4 14-3 7-8 16-8 23-1l9 4z"/>
+      <path fill="#79d7c1" d="M5 51 33 40q11-4 22 3l12 5 13-6q8-4 16 1l21 12 26-16q9-6 18-1l17 5v25H5z"/>
+      <path fill="#39b7a7" d="M6 60V44q17-5 34 3l20 8 10-3q12-4 25 3l11 5zm115 1 26-13q13-7 29-8v22z"/>
+      <path fill="url(#artWater)" d="M5 59h172v48H5z"/>
+      <path d="M113 61h25m-20 3h11m-20 3h22m-15 4h7m-26 7h22m-32 5h10m-21-9h9m49 2h20m-37 13h9m-23 6h13" stroke="#eaffdf" stroke-width="1.5" stroke-linecap="round" opacity=".8"/>
+      <path d="M7 41q20-7 36 1c11 6 17 14 28 16 9 1 20 3 25 7H7z" fill="url(#artHills)"/>
+      <path d="M5 43q13-5 25 0l14 8q5 4 16 5l11 5q-13-1-23 2l-43-1z" fill="#55d59d"/>
+      <path d="M5 63q36-8 47-2c11 6 17 3 36 5-15 1-32 5-48 2-16-4-21 1-35 3z" fill="#e8efae"/>
+      <path d="M175 58q-13 3-20 13c-6 9-29 9-32 14q20 3 52-2zM4 76c27-6 20 4 43 7s23 10 45 10q-8 10-38 11H4z" fill="#a5ebc7"/>
+      <path d="M175 60q-16 5-23 16-7 5-20 7l43 1zm-171 18c34-5 32 7 49 8s16 6 33 8q-6 8-37 11H4z" fill="#fcf2b8"/>
+      <path d="M175 54c-15 8-10 14-26 23l-11 5 37 1zm-171 17c21-3 28 7 38 13s25 4 38 11q-6 4-21 9H4z" fill="#038d78"/>
+      <path d="M5 79q19 0 30 14l19 12H5zm164-9-11 12 21 1V63z" fill="#075e62"/>
+      <path d="M86 23q4-1 7 2 2-4 6-4m-29-3q3-1 5 1 2-3 5-3" stroke="#137b77" stroke-linecap="round" stroke-width="1.5"/>
+    </g>
+  </g>
+
+  <path d="M64 153v5q0 3 5 4l173 13q6 0 10-3l46-28q3-2 1-8z" fill="url(#artEdge)"/>
+  <g transform="matrix(1 .075 -.91 .55 116 125)">
+    <rect width="183" height="57" rx="6" fill="url(#artDeck)" stroke="#faffff" stroke-width="1.2"/>
+    <rect x="16" y="-.8" width="151" height="3.6" rx="1.8" fill="#729098"/>
+    <rect x="12" y="6" width="159" height="34" rx="3" fill="#9eb9be"/>
+    <g transform="translate(14 7)">
+      <rect width="154" height="31" rx="2" fill="url(#artKeys)"/>
+      <rect x="46" y="25" width="60" height="6.4" fill="#9eb9be"/>
+      <rect x="47" y="25.6" width="58" height="5.2" rx="1.1" fill="#39616a"/>
+    </g>
+    <rect x="65" y="42" width="52" height="13" rx="2" fill="#e2efef" stroke="#b3cccf"/>
+  </g>
+  <path d="m136 162 38 2.9-3 2-33-2.5z" fill="#83a5ab"/>
+  <path d="m263 162 7-4m4-2 7-4" stroke="#426b75" stroke-width="1.7" stroke-linecap="round"/>
+
+  <g class="paperPlane" filter="url(#artLift)">
+    <path d="M34 58 117 20 73 79 65 64z" fill="#95d8d8"/>
+    <path d="m73 79 11-13 33-46z" fill="#359a9c"/>
+    <path d="M34 58 117 20 65 64zM117 20 74 68l27 12z" fill="url(#artPaper)" stroke="#fff" stroke-linejoin="round" stroke-width="1.2"/>
+    <path d="m74 68-1 11-5-15 49-44z" fill="#bce8e9"/>
+  </g>
+  <g transform="translate(277 83) rotate(10 34 25)" filter="url(#artLift)">
+    <path d="M0 7q0-6 6-6h17q4 0 6 3l4 5h25q6 0 6 6v35q0 6-6 6H7q-7 0-7-7z" fill="#f09920" stroke="#ffe37c" stroke-width="1.3"/>
+    <rect x="6" y="13" width="54" height="34" rx="3" fill="#fff7c3"/>
+    <rect x="9" y="16" width="52" height="31" rx="3" fill="#fff"/>
+    <path d="M7 25q1-5 6-5h51q6 0 5 6l-5 25q-1 6-7 6H7q-6 0-5-6z" fill="url(#artGold)" stroke="#fff0a4" stroke-width="1.2"/>
+    <path d="M14 25h28" stroke="#fffde1" stroke-opacity=".58" stroke-width="2" stroke-linecap="round"/>
+  </g>
+</svg>

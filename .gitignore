@@ -1,0 +1,15 @@
+/target/
+/relay/target/
+/accounts/target/
+/nat/target/
+/dist/
+*.log
+/.qa/
+/android/native/target/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/.gradle/
+/android/build/
+/android/local.properties
+*.keystore
+*.jks

@@ -1,0 +1,43 @@
+[package]
+name = "linkloom"
+version = "0.6.0"
+edition = "2021"
+description = "Linkloom · 连屿 — Windows 两台电脑间的文件和键鼠共享"
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+base64 = "0.22"
+jpeg-encoder = "0.6"
+crossbeam-channel = "0.5"
+linkloom-relay = { path = "relay" }
+linkloom-accounts = { path = "accounts", default-features = false, features = ["client"] }
+linkloom-nat = { path = "nat" }
+zeroize = "1"
+dirs = "5"
+if-addrs = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.10"
+tempfile = "3"
+zip = { version = "2.4.2", default-features = false }
+tao = "0.38"
+wry = "0.58"
+rfd = "0.18"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Security",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input",
+    "Win32_UI_Input_Ime", "Win32_UI_HiDpi", "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops", "Win32_System_RemoteDesktop", "Win32_System_Threading",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+strip = true
+
