@@ -1,6 +1,6 @@
 [package]
 name = "linkloom-mobile"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 publish = false
 
@@ -26,3 +26,5 @@ tempfile = "3"
 
 [profile.release]
 strip = true
+lto = "thin"
+codegen-units = 1

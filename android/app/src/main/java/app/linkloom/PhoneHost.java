@@ -418,15 +418,21 @@ public final class PhoneHost extends Service {
     @Override public void onDestroy(){end(null);super.onDestroy();}
 
     // Read only the latest image at a bounded rate; no audio, screenshots or files.
+    private static final class EncodedFrame extends ByteArrayOutputStream {
+        EncodedFrame(){super(96*1024);}
+        // Only the encoder worker holds this buffer. The bridge reads and
+        // copies its used bytes synchronously before any subsequent reset.
+        boolean send(Request q){return BridgeService.hostFrame(q.sid,q.id,buf,count);}
+    }
     private final class Frames implements Runnable {
         private final Request request;
         private final ImageReader images;
-        private final ByteArrayOutputStream bytes=new ByteArrayOutputStream(96*1024);
+        private final EncodedFrame bytes=new EncodedFrame();
+        private final int[] qualities={72,46,28,14};
         private Bitmap bitmap;
         private ByteBuffer tight;
-        private byte[] last;
         Frames(ImageReader images,Request request){this.images=images;this.request=request;}
-        private byte[] jpeg(Image image){
+        private void jpeg(Image image){
             int w=image.getWidth(),h=image.getHeight();
             Image.Plane plane=image.getPlanes()[0];
             if(plane.getPixelStride()!=4||plane.getRowStride()<w*4)throw new IllegalArgumentException();
@@ -443,10 +449,10 @@ public final class PhoneHost extends Service {
                 ((Buffer)tight).flip();pixels=tight;
             }
             bitmap.copyPixelsFromBuffer(pixels);
-            for(int quality:new int[]{72,46,28,14}){
+            for(int quality:qualities){
                 bytes.reset();
                 if(bitmap.compress(Bitmap.CompressFormat.JPEG,quality,bytes)&&bytes.size()<=400*1024)
-                    return bytes.toByteArray();
+                    return;
             }
             throw new IllegalStateException();
         }
@@ -460,11 +466,11 @@ public final class PhoneHost extends Service {
                 boolean changed;
                 try(Image im=images.acquireLatestImage()){
                     changed=im!=null;
-                    if(changed){lastImage=now();last=jpeg(im);}
+                    if(changed){lastImage=now();jpeg(im);}
                 }
                 // Static phone displays do not always produce new buffers.
-                if(valid()&&last!=null&&(changed||now()-lastFrame>=850)){
-                    if(!BridgeService.hostFrame(request.sid,request.id,last)){
+                if(valid()&&bytes.size()!=0&&(changed||now()-lastFrame>=850)){
+                    if(!bytes.send(request)){
                         MAIN.post(()->{if(current==request)end(null);});return;
                     }
                     lastFrame=now();

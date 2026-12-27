@@ -1,6 +1,11 @@
 # Windows; PowerShell 5.1+, JDK 21, Android SDK 35 / Build Tools 36.0.0.
 # -SkipRust packages existing release .so files. This signs TEST builds only.
-param([switch]$SkipRust)
+# -Abi optionally builds a smaller device-specific APK; default includes all three ABIs.
+param(
+    [switch]$SkipRust,
+    [ValidateSet('universal','arm64-v8a','armeabi-v7a','x86_64')]
+    [string]$Abi = 'universal'
+)
 $ErrorActionPreference = 'Stop'
 
 function Run([string]$exe, [string[]]$params) {
@@ -18,13 +23,18 @@ $src = "$PSScriptRoot\app\src\main"
 # An isolated scratch folder avoids stale .class / dex entries and recursive deletes.
 $work = Join-Path $PSScriptRoot ("build\" + [guid]::NewGuid().ToString('N'))
 $dist = "$root\dist"
-$apk = "$dist\Linkloom-Android-0.6.0.apk"
+$abiSuffix = if ($Abi -eq 'universal') { '' } else { '-' + $Abi.ToLowerInvariant() }
+$apk = "$dist\Linkloom-Android-0.6.1$abiSuffix.apk"
 $key = "$root\.qa\android-test.keystore"
 $passwordFile = "$root\.qa\android-test.dpapi"
 $targets = [ordered]@{
     'aarch64-linux-android' = 'arm64-v8a'
     'x86_64-linux-android' = 'x86_64'
     'armv7-linux-androideabi' = 'armeabi-v7a'
+}
+if ($Abi -ne 'universal') {
+    $target = @($targets.Keys | Where-Object { $targets[$_] -eq $Abi })[0]
+    $targets = [ordered]@{ $target = $targets[$target] }
 }
 $androidClang = @{
     'aarch64-linux-android' = 'aarch64-linux-android26'
@@ -48,11 +58,9 @@ try {
     if (!$SkipRust) {
         if (Test-Path -LiteralPath "$root\.qa\rustup\toolchains") { $env:RUSTUP_HOME = "$root\.qa\rustup" }
         $cargo = if (Test-Path -LiteralPath "$HOME\.cargo\bin\cargo.exe") { "$HOME\.cargo\bin\cargo.exe" } else { 'cargo.exe' }
-        $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndk\aarch64-linux-android26-clang.cmd"
-        $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "$ndk\x86_64-linux-android26-clang.cmd"
-        $env:CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER = "$ndk\armv7a-linux-androideabi26-clang.cmd"
         foreach ($target in $targets.Keys) {
             $suffix = $target.Replace('-','_')
+            [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($suffix.ToUpperInvariant())_LINKER", "$ndk\$($androidClang[$target])-clang.cmd")
             [Environment]::SetEnvironmentVariable("CC_$suffix", "$ndk\clang.exe")
             [Environment]::SetEnvironmentVariable("AR_$suffix", "$ndk\llvm-ar.exe")
             [Environment]::SetEnvironmentVariable("CFLAGS_$suffix", "--target=$($androidClang[$target])")

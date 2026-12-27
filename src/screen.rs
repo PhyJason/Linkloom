@@ -17,6 +17,7 @@ use windows_sys::Win32::{
         },
     },
 };
+use zeroize::Zeroizing;
 
 use crate::video::Frame;
 
@@ -152,13 +153,64 @@ fn encode(bgra: &[u8], (w, h): Size, quality: u8) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 
-/// Capture exactly one frame. Any error must end sharing, not request
-/// elevated permissions or retry against another desktop.
-pub fn capture() -> Result<Frame> {
+#[derive(Default)]
+pub struct EncodeCache {
+    size: Size,
+    pixels: Zeroizing<Vec<u8>>,
+    jpeg: Zeroizing<Vec<u8>>,
+    misses: u8,
+    retry: u8,
+}
+
+impl EncodeCache {
+    // Cursor location is separate from JPEG on the wire. Reuse only for
+    // byte-identical pixels from this share, never across permissions.
+    fn encode(&mut self, pixels: &[u8], size: Size) -> Result<Vec<u8>> {
+        if self.retry != 0 {
+            // Continuous motion: avoid retaining and comparing every frame.
+            self.retry -= 1;
+            return compress(pixels, size);
+        }
+        if self.size == size && !self.jpeg.is_empty() {
+            if self.pixels.as_slice() == pixels {
+                self.misses = 0;
+                return Ok(self.jpeg.to_vec());
+            }
+            self.misses += 1;
+            if self.misses >= 3 {
+                *self = Self {
+                    retry: 12,
+                    ..Default::default()
+                };
+                return compress(pixels, size);
+            }
+        } else {
+            self.misses = 0;
+        }
+        let jpeg = compress(pixels, size)?;
+        if self.pixels.len() != pixels.len() {
+            // Drop/wipe the previous frame before resizing its allocation.
+            self.pixels = Zeroizing::new(pixels.to_vec());
+        } else {
+            self.pixels.copy_from_slice(pixels);
+        }
+        self.jpeg = Zeroizing::new(jpeg.clone());
+        self.size = size;
+        Ok(jpeg)
+    }
+
+    /// Capture exactly one frame. An error ends this share; do not request
+    /// elevation or retry against any other desktop.
+    pub fn capture(&mut self) -> Result<Frame> {
+        capture_frame(self)
+    }
+}
+
+fn capture_frame(cache: &mut EncodeCache) -> Result<Frame> {
     // Session integration tests must never sample the user's actual desktop.
     if cfg!(test) {
         return Ok(Frame {
-            jpeg: compress(&[0x68; 32 * 24 * 4], (32, 24))?,
+            jpeg: cache.encode(&[0x68; 32 * 24 * 4], (32, 24))?,
             x: 123,
             y: 456,
         });
@@ -226,7 +278,7 @@ pub fn capture() -> Result<Frame> {
     // After GdiFlush the DIB is exclusively read until the surface drops.
     let pixels =
         unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), (width * height * 4) as usize) };
-    let jpeg = compress(pixels, (width, height))?;
+    let jpeg = cache.encode(pixels, (width, height))?;
     drop(surface);
     require_desktop()?;
     Ok(Frame {
@@ -234,6 +286,11 @@ pub fn capture() -> Result<Frame> {
         x: coordinate(cursor.x, source.0),
         y: coordinate(cursor.y, source.1),
     })
+}
+
+#[cfg(test)]
+pub fn capture() -> Result<Frame> {
+    EncodeCache::default().capture()
 }
 
 fn compress(pixels: &[u8], size: Size) -> Result<Vec<u8>> {
@@ -286,5 +343,92 @@ mod tests {
         assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
         assert!(jpeg.len() <= MAX_JPEG);
         assert!(compress(&pixels, (71, 48)).is_err());
+    }
+    #[test]
+    fn cached_frames_match_encoder_even_after_pixel_or_dimension_change() {
+        let mut encoder = EncodeCache::default();
+        let mut pixels = vec![120; 72 * 48 * 4];
+        let expected = compress(&pixels, (72, 48)).unwrap();
+        assert_eq!(encoder.encode(&pixels, (72, 48)).unwrap(), expected);
+        assert_eq!(encoder.encode(&pixels, (72, 48)).unwrap(), expected);
+        pixels[..256].fill(0);
+        let changed = encoder.encode(&pixels, (72, 48)).unwrap();
+        assert_eq!(changed, compress(&pixels, (72, 48)).unwrap());
+        assert_ne!(changed, expected);
+        let rotated = encoder.encode(&pixels, (48, 72)).unwrap();
+        assert_eq!(rotated, compress(&pixels, (48, 72)).unwrap());
+        assert_ne!(rotated, changed);
+        assert!(encoder.encode(&pixels[..4], (48, 72)).is_err());
+    }
+    #[test]
+    fn continuous_motion_bypasses_cache_and_then_recovers() {
+        let mut encoder = EncodeCache::default();
+        for color in 0..4 {
+            encoder.encode(&[color; 64], (4, 4)).unwrap();
+        }
+        assert_eq!(encoder.retry, 12);
+        assert!(encoder.pixels.is_empty());
+        for left in (0..12).rev() {
+            encoder.encode(&[55; 64], (4, 4)).unwrap();
+            assert_eq!(encoder.retry, left);
+        }
+        let expected = encoder.encode(&[55; 64], (4, 4)).unwrap();
+        assert!(!encoder.pixels.is_empty());
+        assert_eq!(encoder.encode(&[55; 64], (4, 4)).unwrap(), expected);
+    }
+    #[test]
+    #[ignore = "synthetic timing; run explicitly in release"]
+    fn synthetic_encoder_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let size = (1280, 720);
+        let mut a = vec![0; (size.0 * size.1 * 4) as usize];
+        for (i, p) in a.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i % size.0 as usize;
+            let y = i / size.0 as usize;
+            p.copy_from_slice(&[
+                (x / 4 + y / 8) as u8,
+                (x / 5 + y / 3) as u8,
+                if (x / 43 + y / 29).is_multiple_of(2) {
+                    168
+                } else {
+                    58
+                },
+                0,
+            ]);
+        }
+        let mut b = a.clone();
+        for p in b[0..1280 * 200 * 4].as_chunks_mut::<4>().0 {
+            p[0] = p[0].wrapping_add(35);
+        }
+        let other_copy = a.clone();
+        const FRAMES: usize = 120;
+        for (label, second) in [("identical", &other_copy), ("changing", &b)] {
+            let mut baseline = vec![];
+            let mut updated = vec![];
+            for _ in 0..3 {
+                let mut cache = EncodeCache::default();
+                let mut base = 0.0;
+                let mut next = 0.0;
+                for i in 0..FRAMES {
+                    let pixels = black_box(if i % 2 == 0 { &a } else { second });
+                    let start = Instant::now();
+                    black_box(compress(pixels, size).unwrap());
+                    base += start.elapsed().as_secs_f64();
+                    let start = Instant::now();
+                    black_box(cache.encode(pixels, size).unwrap());
+                    next += start.elapsed().as_secs_f64();
+                }
+                baseline.push(base);
+                updated.push(next);
+            }
+            baseline.sort_by(f64::total_cmp);
+            updated.sort_by(f64::total_cmp);
+            println!(
+                "{label}: {:.3} -> {:.3} ms/frame ({:.2}x), median of 3 x {FRAMES}",
+                baseline[1] * 1000.0 / FRAMES as f64,
+                updated[1] * 1000.0 / FRAMES as f64,
+                baseline[1] / updated[1]
+            );
+        }
     }
 }

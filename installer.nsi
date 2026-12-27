@@ -9,7 +9,7 @@ AllowSkipFiles off
 !include "x64.nsh"
 
 !define PRODUCT "连屿 Linkloom"
-!define VERSION "0.6.0"
+!define VERSION "0.6.1"
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linkloom"
 !define UNINSTALLER "Uninstall-Linkloom.exe"
 

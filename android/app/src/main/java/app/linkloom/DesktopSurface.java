@@ -28,6 +28,7 @@ final class DesktopSurface extends View {
     private final float density;
     private final int slop;
     private Bitmap frame;
+    private byte[] displayedJpeg;
     private long sid,id,generation,lastFrame;
     private int cursorX,cursorY;
     private boolean closed,reading;
@@ -57,7 +58,7 @@ final class DesktopSurface extends View {
         generation++;sid=0;id=0;lastFrame=0;
         main.removeCallbacks(poll);main.removeCallbacks(expire);
         // Never recycle an already displayed bitmap: RenderThread may still reference it.
-        frame=null;image.setEmpty();invalidate();
+        frame=null;displayedJpeg=null;image.setEmpty();invalidate();
     }
     void close(){closed=true;stop();decoder.shutdownNow();}
     private void expired(){
@@ -74,32 +75,49 @@ final class DesktopSurface extends View {
         opt.inJustDecodeBounds=false;
         return BitmapFactory.decodeByteArray(data,4,data.length-4,opt);
     }
+    static boolean sameJpeg(byte[] incoming,byte[] displayed){
+        if(incoming==null||displayed==null||incoming.length!=displayed.length||incoming.length<=4)
+            return false;
+        // The four byte cursor prefix changes independently of the image.
+        // Compare every JPEG byte (no hash collisions or validity shortcut).
+        for(int i=4;i<incoming.length;i++)
+            if(incoming[i]!=displayed[i])return false;
+        return true;
+    }
     private void read(){
         if(id==0||closed)return;
         main.postDelayed(poll,130);
         if(reading)return;
         final long token=generation,s=sid,k=id;
+        final byte[] previous=displayedJpeg;
         reading=true;
         decoder.execute(()->{
             byte[] bytes=null;
             Bitmap bitmap=null;
+            boolean identical=false;
             try {
                 bytes=BridgeService.takeFrame(s,k);
-                bitmap=decode(bytes);
+                identical=sameJpeg(bytes,previous);
+                if(!identical)bitmap=decode(bytes);
             } catch(RuntimeException|OutOfMemoryError ignored){ /* lack of fresh frames ends control */ }
             final Bitmap decoded=bitmap;
-            final int x=decoded==null?0:((bytes[0]&255)<<8)|(bytes[1]&255);
-            final int y=decoded==null?0:((bytes[2]&255)<<8)|(bytes[3]&255);
+            final byte[] payload=bytes;
+            final boolean reuse=identical;
+            final boolean valid=reuse||decoded!=null;
+            final int x=valid?((payload[0]&255)<<8)|(payload[1]&255):0;
+            final int y=valid?((payload[2]&255)<<8)|(payload[3]&255):0;
             main.post(()->{
                 reading=false;
-                if(decoded==null)return;
-                if(closed||id==0||token!=generation){decoded.recycle();return;}
-                boolean changed=frame==null||frame.getWidth()!=decoded.getWidth()||frame.getHeight()!=decoded.getHeight();
+                if(!valid)return;
+                if(closed||id==0||token!=generation){if(decoded!=null)decoded.recycle();return;}
+                boolean changed=!reuse&&(frame==null||frame.getWidth()!=decoded.getWidth()||frame.getHeight()!=decoded.getHeight());
+                boolean draw=!reuse||cursorX!=x||cursorY!=y;
                 if(changed)resetTouch();
-                frame=decoded;cursorX=x;cursorY=y;lastFrame=SystemClock.elapsedRealtime();
+                if(!reuse){frame=decoded;displayedJpeg=payload;}
+                cursorX=x;cursorY=y;lastFrame=SystemClock.elapsedRealtime();
                 main.removeCallbacks(expire);main.postDelayed(expire,5000);
                 if(changed){fit();requestLayout();}
-                invalidate();
+                if(draw)invalidate();
             });
         });
     }

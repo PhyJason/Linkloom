@@ -499,7 +499,7 @@ function settings(){
  ${m.device_id?line('设备 ID',spaced(m.device_id),btn('copyId','复制 ID','copy','white')):''}
  ${line('接收文件夹',c.dir,btn('open','打开','folder','white')+btn('dir','更改','','white',0,!!m.incoming))}
  ${line('小组件','收起后保留连接和传输。你发起的远控会结束；对方查看本机主屏和共享剪贴板则会继续。',btn('mini','收起','mini','white'))}
- </section><section class="sheet">${line('连屿 Linkloom · 0.6.0','直连和自建中继不要求登录。',btn('guide','使用教程','guide','white'))}</section>`;
+ </section><section class="sheet">${line('连屿 Linkloom · 0.6.1','直连和自建中继不要求登录。',btn('guide','使用教程','guide','white'))}</section>`;
  if(section==='network')content=`<section class="sheet">
  ${rowTitle('网络与诊断','wifi',btn('repair','连接修复','tools','white',0,locked))}
  ${line('局域网可见','允许附近设备发现并主动连接本机。关闭不影响当前连接。',btn(c.visible?'hide':'show',c.visible?'已开启':'已关闭','',c.visible?'primary':'white'))}

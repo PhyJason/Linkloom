@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -81,13 +82,16 @@ pub enum Msg {
     Chunk(u32, Vec<u8>),
 }
 
-fn encode(msg: Msg) -> Result<Vec<u8>> {
+fn has_pairing_secret(msg: &Msg) -> bool {
+    matches!(msg, Msg::Invite(..) | Msg::UdpOffer(..))
+}
+
+fn encode(msg: &Msg, mut dst: &mut [u8]) -> Result<usize> {
+    let size = dst.len();
     if let Msg::Chunk(id, bytes) = msg {
-        let mut v = Vec::with_capacity(bytes.len() + 5);
-        v.push(0);
-        v.extend(id.to_be_bytes());
-        v.extend_from_slice(&bytes);
-        Ok(v)
+        dst.write_all(&[0])?;
+        dst.write_all(&id.to_be_bytes())?;
+        dst.write_all(bytes)?;
     } else if let Msg::Picture {
         id,
         first,
@@ -99,16 +103,15 @@ fn encode(msg: Msg) -> Result<Vec<u8>> {
     } = msg
     {
         ensure!((1..=60000).contains(&data.len()), "画面分块过大");
-        let mut v = Vec::with_capacity(data.len() + 10);
-        v.extend([2, u8::from(first) | (u8::from(last) << 1)]);
-        v.extend(id.to_be_bytes());
-        v.extend(x.to_be_bytes());
-        v.extend(y.to_be_bytes());
-        v.extend(data);
-        Ok(v)
+        dst.write_all(&[2, u8::from(*first) | (u8::from(*last) << 1)])?;
+        dst.write_all(&id.to_be_bytes())?;
+        dst.write_all(&x.to_be_bytes())?;
+        dst.write_all(&y.to_be_bytes())?;
+        dst.write_all(data)?;
     } else {
-        Ok(serde_json::to_vec(&msg)?)
+        serde_json::to_writer(&mut dst, msg)?;
     }
+    Ok(size - dst.len())
 }
 fn decode(b: &[u8]) -> Result<Msg> {
     if b.first() == Some(&0) {
@@ -272,7 +275,8 @@ impl Wire {
         let close_reader = close.clone();
         thread::spawn(move || {
             let mut run = || -> Result<()> {
-                let mut b = vec![0; 65537];
+                let mut b = Zeroizing::new(vec![0; 65537]);
+                let mut plain = Zeroizing::new(vec![0; 65535]);
                 loop {
                     // Keep control traffic responsive even with a saturated upload.
                     // Chunk and End always share the same ordered bulk queue.
@@ -290,13 +294,20 @@ impl Wire {
                         continue;
                     }
                     let direct = !encrypted && matches!(msg, Msg::Chunk(..));
-                    let plain = encode(msg)?;
                     if direct {
-                        b[2..2 + plain.len()].copy_from_slice(&plain);
-                        write_frame(&mut wr, &mut b, plain.len())?;
+                        let n = encode(&msg, &mut b[2..])?;
+                        write_frame(&mut wr, &mut b, n)?;
                     } else {
+                        let size = encode(&msg, &mut plain)?;
                         b[2] = 1;
-                        let n = enc.lock().unwrap().write_message(&plain, &mut b[3..])?;
+                        let result = enc
+                            .lock()
+                            .unwrap()
+                            .write_message(&plain[..size], &mut b[3..]);
+                        if has_pairing_secret(&msg) {
+                            plain[..size].zeroize();
+                        }
+                        let n = result?;
                         write_frame(&mut wr, &mut b, n + 1)?;
                     }
                 }
@@ -306,15 +317,19 @@ impl Wire {
         });
         thread::spawn(move || {
             let mut run = || -> Result<()> {
-                let mut b = vec![0; 65535];
-                let mut plain = vec![0; 65535];
+                let mut b = Zeroizing::new(vec![0; 65535]);
+                let mut plain = Zeroizing::new(vec![0; 65535]);
                 loop {
                     let n = read_frame(&mut rd, &mut b)?;
                     let message = match b[0] {
                         0 if !encrypted => decode(&b[..n])?,
                         1 => {
                             let m = cipher.lock().unwrap().read_message(&b[1..n], &mut plain)?;
-                            decode(&plain[..m])?
+                            let message = decode(&plain[..m])?;
+                            if has_pairing_secret(&message) {
+                                plain[..m].zeroize();
+                            }
+                            message
                         }
                         _ => anyhow::bail!("无效传输模式"),
                     };
@@ -368,6 +383,30 @@ mod tests {
         for bad in [vec![], vec![0, 0, 1], vec![0; 5], vec![0; 61446]] {
             assert!(decode(&bad).is_err());
         }
+    }
+    #[test]
+    fn reusable_encoder_keeps_exact_frame_payloads() -> Result<()> {
+        let mut bytes = [0xff; 64];
+        let n = encode(&Msg::Chunk(0x01020304, vec![7, 8]), &mut bytes)?;
+        assert_eq!(&bytes[..n], &[0, 1, 2, 3, 4, 7, 8]);
+        let n = encode(
+            &Msg::Picture {
+                stop: None,
+                id: 3,
+                first: true,
+                last: true,
+                x: 100,
+                y: 257,
+                data: vec![9],
+            },
+            &mut bytes,
+        )?;
+        assert_eq!(&bytes[..n], &[2, 3, 0, 0, 0, 3, 0, 100, 1, 1, 9]);
+        let msg = Msg::Text("hello 连屿".into());
+        let n = encode(&msg, &mut bytes)?;
+        assert_eq!(&bytes[..n], &serde_json::to_vec(&msg)?);
+        assert!(encode(&msg, &mut bytes[..2]).is_err());
+        Ok(())
     }
     #[test]
     fn duplex() {

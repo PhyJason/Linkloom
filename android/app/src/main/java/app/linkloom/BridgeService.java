@@ -40,7 +40,7 @@ public final class BridgeService extends Service {
     private static native void nativeAction(String json);
     private static native void nativeStop();
     private static native byte[] nativeTakeFrame(long sid,long id);
-    private static native boolean nativeHostFrame(long sid,long id,byte[] jpeg);
+    private static native boolean nativeHostFrame(long sid,long id,byte[] jpeg,int length);
     private static native String nativeHostInput(long sid,long id);
     private static native boolean nativeHostPhase(long sid,long id,boolean offer);
 
@@ -72,9 +72,9 @@ public final class BridgeService extends Service {
             return active==null?null:nativeTakeFrame(sid,id);
         }
     }
-    static boolean hostFrame(long sid,long id,byte[] jpeg){
+    static boolean hostFrame(long sid,long id,byte[] jpeg,int length){
         synchronized(NATIVE){
-            return active!=null && jpeg!=null && nativeHostFrame(sid,id,jpeg);
+            return active!=null && jpeg!=null && nativeHostFrame(sid,id,jpeg,length);
         }
     }
     static String hostInput(long sid,long id){

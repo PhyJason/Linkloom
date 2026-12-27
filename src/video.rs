@@ -66,10 +66,12 @@ impl Sender {
         let signal = stop.clone();
         let (fail, error) = bounded(1);
         thread::spawn(move || {
+            let mut capture = screen::EncodeCache::default();
             while !signal.load(Ordering::Acquire) {
                 let tick = Instant::now();
-                if let Err(e) =
-                    screen::capture().and_then(|frame| publish(&tx, &signal, id, &frame))
+                if let Err(e) = capture
+                    .capture()
+                    .and_then(|frame| publish(&tx, &signal, id, &frame))
                 {
                     let _ = fail.try_send(e.to_string());
                     break;
@@ -112,12 +114,15 @@ impl Decoder {
         };
         if first {
             self.bytes.clear();
+            ensure!(data.len() <= MAX_FRAME, "画面帧异常");
+            self.bytes = data;
+        } else {
+            ensure!(
+                !self.bytes.is_empty() && data.len() <= MAX_FRAME - self.bytes.len(),
+                "画面帧异常"
+            );
+            self.bytes.extend_from_slice(&data);
         }
-        ensure!(
-            (first || !self.bytes.is_empty()) && self.bytes.len() + data.len() <= MAX_FRAME,
-            "画面帧异常"
-        );
-        self.bytes.extend_from_slice(&data);
         if !last {
             return Ok(None);
         }

@@ -1,6 +1,6 @@
-# 连屿 Linkloom 0.6.0 · Windows 与安卓使用教程
+# 连屿 Linkloom 0.6.1 · Windows 与安卓使用教程
 
-**两端都使用 0.6.0。** 同一局域网直接连接，无需账号、虚拟网卡或中继。两台设备都要运行连屿，不能与 Deskflow、LocalSend 或 RustDesk 客户端配对，也不能使用 RustDesk 的服务器或密钥。升级前请先退出旧版，包括小组件。
+**两端都建议更新到 0.6.1。** 本次优化不改变 0.6.0 的线协议。同一局域网直接连接，无需账号、虚拟网卡或中继。两台设备都要运行连屿，不能与 Deskflow、LocalSend 或 RustDesk 客户端配对，也不能使用 RustDesk 的服务器或密钥。升级前请先退出旧版，包括小组件。
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
@@ -95,7 +95,9 @@ Windows 窗口右上角有「使用教程」。手机的配对、传输、遥控
 
 ## 7. 安卓手机：互传、双向远控与桌面小组件
 
-安装 `Linkloom-Android-0.6.0.apk`（测试签名，Android 8.0 / API 26 起）。手机与 Windows 电脑可直连或使用自建中继。**同一时间只能有一个控制方向**；换方向时请先结束已有远控，再由另一端发起。
+安装 `Linkloom-Android-0.6.1.apk`（测试签名，Android 8.0 / API 26 起）。也可选更小的单架构 APK：多数较新的手机用 `arm64-v8a`，旧 ARM 设备可能用 `armeabi-v7a`，部分设备和模拟器用 `x86_64`。不确定就下载通用包。它们功能、应用 ID 和签名相同，只是包含的原生库架构不同。
+
+手机与 Windows 电脑可直连或使用自建中继。**同一时间只能有一个控制方向**；换方向时请先结束已有远控，再由另一端发起。
 
 1. **连接。** 手机和电脑接入同一可信网络。在手机「设备」与电脑「设置 → 安全与权限」中把「直连文件加密」设为一致（首次默认关闭，手机会记住选择）。手机选电脑名称点「连接」，或在「手动连接」填电脑 IPv4。如果两端不能直接互访，点「设备 → 手动连接 → 使用自建中继」，按第 8 节操作。无论哪种方式，两端都要核对全部三组验证码再确认。
 2. **文件。** 手机「互传 → 选择文件」通过系统选择器选取文件，点「发送」；电脑确认接收。反过来，电脑在「文件互传」发送，手机点「接收」。手机发出前要暂存一份；接收先存到应用专属下载目录，Android 10 及以上再复制到「下载 / Linkloom」。请预留足够空间，确认文件已导出或备份后再卸载。
@@ -212,7 +214,7 @@ New-Item -ItemType Directory -Force dist | Out-Null
 makensis.exe /INPUTCHARSET UTF8 installer.nsi
 ```
 
-安装包输出为 `dist\Linkloom-Setup-0.6.0-x64.exe`。
+安装包输出为 `dist\Linkloom-Setup-0.6.1-x64.exe`。
 
 **安卓测试包**：在 Windows 上另备 JDK 21、Android SDK Platform 35、Build Tools 36.0.0、NDK 28.2.13676358。将 `JAVA_HOME` 指向 JDK，`ANDROID_HOME` 指向 SDK。在项目根目录用 PowerShell 执行：
 
@@ -221,6 +223,8 @@ rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-android
 .\android\build.ps1
 ```
 
-脚本会编译三个 ABI 的 Rust 库和 Java 客户端，签名并校验 `dist\Linkloom-Android-0.6.0.apk`。首次构建在 `.qa` 下生成本机测试签名材料，请勿提交或分发这些文件。自建 APK 的签名可能与现有安装不同，不能直接覆盖时请先备份应用专属文件。
+脚本默认编译三个 ABI 的 Rust 库和 Java 客户端，签名并校验 `dist\Linkloom-Android-0.6.1.apk`。可用 `-Abi arm64-v8a`、`-Abi armeabi-v7a` 或 `-Abi x86_64` 只构建一个架构的 APK。首次构建在 `.qa` 下生成本机测试签名材料，请勿提交或分发这些文件。自建 APK 的签名可能与现有安装不同，不能直接覆盖时请先备份应用专属文件。
 
 [与 RustDesk 的功能对照及后续路线](docs/ROADMAP.md)
+
+[0.6.1 性能验证方法](docs/PERFORMANCE.md)

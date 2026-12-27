@@ -24,7 +24,7 @@ use anyhow::{bail, ensure, Context, Result};
 use input::InputEvent;
 use jni::{
     objects::{JByteArray, JClass, JString},
-    sys::{jboolean, jbyteArray, jlong, jstring, JNI_FALSE},
+    sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE},
     JNIEnv,
 };
 use model::{Cmd, Config, Model, Shared};
@@ -323,11 +323,16 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeTakeFrame(
         let Some(f) = frame else {
             return Ok(std::ptr::null_mut());
         };
-        let mut data = Vec::with_capacity(4 + f.jpeg.len());
-        data.extend(f.x.to_be_bytes());
-        data.extend(f.y.to_be_bytes());
-        data.extend(f.jpeg);
-        Ok(env.byte_array_from_slice(&data)?.into_raw())
+        let [x_hi, x_lo] = f.x.to_be_bytes();
+        let [y_hi, y_lo] = f.y.to_be_bytes();
+        let cursor = [x_hi as i8, x_lo as i8, y_hi as i8, y_lo as i8];
+        let data = env.new_byte_array(jint::try_from(4 + f.jpeg.len())?)?;
+        env.set_byte_array_region(&data, 0, &cursor)?;
+        // JNI jbyte is i8. u8 and i8 have the same representation and
+        // alignment and every bit pattern is valid; JNI copies the bytes.
+        let jpeg = unsafe { std::slice::from_raw_parts(f.jpeg.as_ptr().cast(), f.jpeg.len()) };
+        env.set_byte_array_region(&data, 4, jpeg)?;
+        Ok(data.into_raw())
     })
 }
 
@@ -338,15 +343,20 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostFrame(
     sid: jlong,
     id: jlong,
     bytes: JByteArray,
+    length: jint,
 ) -> jboolean {
     guarded(env, JNI_FALSE, |env| {
         let Some(app) = current() else {
             return Ok(JNI_FALSE);
         };
-        if !(5..=409600).contains(&env.get_array_length(&bytes)?) {
+        if !(5..=409600).contains(&length) || length > env.get_array_length(&bytes)? {
             return Ok(JNI_FALSE);
         }
-        let jpeg = env.convert_byte_array(bytes)?;
+        let mut jpeg = vec![0u8; usize::try_from(length)?];
+        // Same layout and lifetime as above; copy only the initialized JPEG
+        // prefix, not the reusable Java output buffer's whole capacity.
+        let used = unsafe { std::slice::from_raw_parts_mut(jpeg.as_mut_ptr().cast(), jpeg.len()) };
+        env.get_byte_array_region(&bytes, 0, used)?;
         if !jpeg.starts_with(&[255, 216, 255]) || !jpeg.ends_with(&[255, 217]) {
             return Ok(JNI_FALSE);
         }

@@ -9,6 +9,8 @@ use tempfile::NamedTempFile;
 
 const MAX_FILES: usize = 64;
 const CHUNK: usize = 60 * 1024;
+const MAX_TARGETS: usize = 10_000;
+const SCAN_AFTER: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Item {
@@ -82,6 +84,34 @@ fn describe_one(path: &Path) -> Result<Item> {
         name: name.to_owned(),
         size: meta.len(),
     })
+}
+
+// A directory iterator discovers a dense run of occupied suffixes in one
+// pass. This is only a hint; it is never used to permit overwriting.
+fn occupied_suffixes(dir: &Path, stem: &str, ext: &str) -> Vec<bool> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem} (");
+    let ending = format!("){ext}");
+    let mut occupied = vec![false; MAX_TARGETS];
+    for entry in entries.take(100_000).flatten() {
+        let file = entry.file_name();
+        if let Some(n) = file
+            .to_str()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(&ending))
+            .filter(|s| {
+                (1..=4).contains(&s.len())
+                    && !s.starts_with('0')
+                    && s.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            occupied[n] = true;
+        }
+    }
+    occupied
 }
 
 pub fn describe(paths: &[PathBuf]) -> Result<Vec<Item>> {
@@ -167,7 +197,11 @@ impl Sink {
         Ok(())
     }
 
-    pub fn finish(mut self, digest: [u8; 32]) -> Result<PathBuf> {
+    pub fn finish(self, digest: [u8; 32]) -> Result<PathBuf> {
+        self.finish_after::<SCAN_AFTER>(digest)
+    }
+
+    fn finish_after<const SCAN: usize>(mut self, digest: [u8; 32]) -> Result<PathBuf> {
         ensure!(self.remaining == 0, "接收的文件不完整");
         ensure!(
             <[u8; 32]>::from(self.hash.finalize()) == digest,
@@ -189,18 +223,41 @@ impl Sink {
             .extension()
             .map(|s| format!(".{}", s.to_string_lossy()))
             .unwrap_or_default();
-        let mut target = self.dest.clone();
-        for n in 1..=10_000 {
-            match self.temp.persist_noclobber(&target) {
-                Ok(_) => return Ok(target),
-                Err(e)
-                    if e.error.kind() == ErrorKind::AlreadyExists
-                        || target.symlink_metadata().is_ok() =>
-                {
-                    self.temp = e.file;
-                    target = self.dest.with_file_name(format!("{stem} ({n}){ext}"));
+        let mut occupied = Vec::new();
+        for rescan in [false, true] {
+            for n in if rescan {
+                SCAN..MAX_TARGETS
+            } else {
+                0..MAX_TARGETS
+            } {
+                if !rescan && n == SCAN {
+                    if let Some(dir) = self.dest.parent() {
+                        occupied = occupied_suffixes(dir, &stem, &ext);
+                    }
                 }
-                Err(e) => return Err(e.error).context("无法保存接收到的文件"),
+                if occupied.get(n).copied().unwrap_or(false) != rescan {
+                    continue;
+                }
+                let target = if n == 0 {
+                    self.dest.clone()
+                } else {
+                    self.dest.with_file_name(format!("{stem} ({n}){ext}"))
+                };
+                match self.temp.persist_noclobber(&target) {
+                    Ok(_) => return Ok(target),
+                    Err(e)
+                        if e.error.kind() == ErrorKind::AlreadyExists
+                            || target.symlink_metadata().is_ok() =>
+                    {
+                        self.temp = e.file;
+                    }
+                    Err(e) => return Err(e.error).context("无法保存接收到的文件"),
+                }
+            }
+            // If no free hint worked, retry skipped candidates in case any
+            // were deleted while this upload was completing.
+            if occupied.is_empty() {
+                break;
             }
         }
         bail!("同名文件过多，请更换接收目录")
@@ -217,6 +274,69 @@ mod tests {
             name: name.into(),
             size,
         }
+    }
+
+    /// Local isolated microbenchmark, not a network or device throughput test.
+    #[test]
+    #[ignore = "synthetic filesystem benchmark; run explicitly with --ignored --nocapture"]
+    fn benchmark_receive_path() -> Result<()> {
+        use std::time::Instant;
+        let dir = tempdir()?;
+        for (name, chunk, count) in [("normal", CHUNK, 1024usize), ("short", 256, 16384)] {
+            let bytes = vec![0x9b; chunk];
+            let mut hash = Sha256::new();
+            for _ in 0..count {
+                hash.update(&bytes);
+            }
+            let digest = hash.finalize().into();
+            let mut samples = Vec::new();
+            for n in 0..5 {
+                let start = Instant::now();
+                let item = item(&format!("{name}-{n}"), (chunk * count) as u64);
+                let mut sink = Sink::new(dir.path(), &item)?;
+                for _ in 0..count {
+                    sink.push(&bytes)?;
+                }
+                let path = sink.finish(digest)?;
+                samples.push(start.elapsed());
+                fs::remove_file(path)?;
+            }
+            samples.sort();
+            eprintln!(
+                "rx/{name}: chunks={count}, bytes={}, median={:.3}ms",
+                chunk * count,
+                samples[2].as_secs_f64() * 1000.
+            );
+        }
+        let name = "duplicate.bin";
+        fs::write(dir.path().join(name), [])?;
+        for n in 1..=2048 {
+            fs::write(dir.path().join(format!("duplicate ({n}).bin")), [])?;
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            // Each pair gets the same synthetic directory. Alternate the
+            // order so caching and background I/O do not favor one path.
+            for i in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                let sink = Sink::new(dir.path(), &item(name, 0))?;
+                let digest = Sha256::digest([]).into();
+                let path = if i == 0 {
+                    sink.finish_after::<MAX_TARGETS>(digest)?
+                } else {
+                    sink.finish(digest)?
+                };
+                samples[i].push(start.elapsed());
+                assert_eq!(path.file_name().unwrap(), "duplicate (2049).bin");
+                fs::remove_file(path)?;
+            }
+        }
+        let [without, with] = samples.map(|mut s| {
+            s.sort();
+            s[2].as_secs_f64() * 1000.
+        });
+        eprintln!("rx/collision: existing=2049 no_scan={without:.3}ms with_scan={with:.3}ms speedup={:.2}x", without / with);
+        Ok(())
     }
 
     #[test]
@@ -325,6 +445,34 @@ mod tests {
         }
         assert_eq!(fs::read(original)?, b"original");
         assert_eq!(fs::read_dir(dir.path())?.count(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_collisions_preserve_holes_and_originals() -> Result<()> {
+        let dir = tempdir()?;
+        let original = dir.path().join("预 算.xlsx");
+        fs::write(&original, b"original")?;
+        for n in 1..=60 {
+            if n != 32 {
+                fs::write(dir.path().join(format!("预 算 ({n}).xlsx")), n.to_string())?;
+            }
+        }
+        // These are distinct basenames, not candidate 32.
+        fs::write(dir.path().join("预 算 (032).xlsx"), b"zero")?;
+        fs::write(dir.path().join("预 算 (32).xlsx.tmp"), b"temp")?;
+        let make = || -> Result<Sink> {
+            let mut sink = Sink::new(dir.path(), &item("预 算.xlsx", 1))?;
+            sink.push(b"a")?;
+            Ok(sink)
+        };
+        let result = make()?.finish(Sha256::digest(b"a").into())?;
+        assert_eq!(result.file_name().unwrap(), "预 算 (32).xlsx");
+        let next = make()?.finish(Sha256::digest(b"a").into())?;
+        assert_eq!(next.file_name().unwrap(), "预 算 (61).xlsx");
+        assert_eq!(fs::read(original)?, b"original");
+        assert_eq!(fs::read(dir.path().join("预 算 (31).xlsx"))?, b"31");
+        assert_eq!(fs::read(dir.path().join("预 算 (032).xlsx"))?, b"zero");
         Ok(())
     }
 }
