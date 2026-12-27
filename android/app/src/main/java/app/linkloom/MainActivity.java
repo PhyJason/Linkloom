@@ -806,7 +806,7 @@ public final class MainActivity extends Activity {
         lesson(p,IslandArt.PAIR,"06   跨网连接",
                 "有虚拟网卡可先手填对方内网 IPv4。使用自建中继时，在「设备 → 手动连接 → 使用自建中继」填服务器地址与密钥。一端发出邀请，另一端填对方的 9 位 ID 和 8 位一次性密码，点「连接 ID」，再核对验证码。ID 只用于寻址，不是登录账号。也可用传统中继，一端等待、一端发起。");
         action(p,"添加桌面小组件",true,()->BridgeService.pin(this));
-        line(p,"连屿 Linkloom  ·  0.6.1",14).setGravity(Gravity.CENTER);
+        line(p,"连屿 Linkloom  ·  0.6.2",14).setGravity(Gravity.CENTER);
     }
     private void refresh(){
         try{

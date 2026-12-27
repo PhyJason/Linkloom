@@ -39,7 +39,9 @@ public final class BridgeService extends Service {
     private static native String nativeSnapshot();
     private static native void nativeAction(String json);
     private static native void nativeStop();
-    private static native byte[] nativeTakeFrame(long sid,long id);
+    private static native long nativeBeginFrameWait();
+    private static native void nativeEndFrameWait(long ticket);
+    private static native byte[] nativeAwaitFrame(long sid,long id,long ticket);
     private static native boolean nativeHostFrame(long sid,long id,byte[] jpeg,int length);
     private static native String nativeHostInput(long sid,long id);
     private static native boolean nativeHostPhase(long sid,long id,boolean offer);
@@ -67,10 +69,17 @@ public final class BridgeService extends Service {
 
     static boolean stopped(){return stopped;}
 
-    static byte[] takeFrame(long sid,long id){
-        synchronized(NATIVE){
-            return active==null?null:nativeTakeFrame(sid,id);
-        }
+    static long beginFrameWait(){
+        BridgeService s=active;
+        return s==null||!s.alive?0:nativeBeginFrameWait();
+    }
+    static void endFrameWait(long ticket){
+        if(ticket!=0)nativeEndFrameWait(ticket);
+    }
+    static byte[] awaitFrame(long sid,long id,long ticket){
+        // The decoder may sleep in native code. Never hold NATIVE while
+        // waiting: input, shutdown and service snapshots must continue.
+        return active==null?null:nativeAwaitFrame(sid,id,ticket);
     }
     static boolean hostFrame(long sid,long id,byte[] jpeg,int length){
         synchronized(NATIVE){

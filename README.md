@@ -1,6 +1,6 @@
-# 连屿 Linkloom 0.6.1 · Windows 与安卓使用教程
+# 连屿 Linkloom · Windows 与安卓使用教程
 
-**两端都建议更新到 0.6.1。** 本次优化不改变 0.6.0 的线协议。同一局域网直接连接，无需账号、虚拟网卡或中继。两台设备都要运行连屿，不能与 Deskflow、LocalSend 或 RustDesk 客户端配对，也不能使用 RustDesk 的服务器或密钥。升级前请先退出旧版，包括小组件。
+**建议 Windows 更新到 0.6.1，安卓更新到 0.6.2。** 优化不改变 0.6.0 的线协议。同一局域网直接连接，无需账号、虚拟网卡或中继。两台设备都要运行连屿，不能与 Deskflow、LocalSend 或 RustDesk 客户端配对，也不能使用 RustDesk 的服务器或密钥。升级前请先退出旧版，包括小组件。
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
@@ -95,7 +95,7 @@ Windows 窗口右上角有「使用教程」。手机的配对、传输、遥控
 
 ## 7. 安卓手机：互传、双向远控与桌面小组件
 
-安装 `Linkloom-Android-0.6.1.apk`（测试签名，Android 8.0 / API 26 起）。也可选更小的单架构 APK：多数较新的手机用 `arm64-v8a`，旧 ARM 设备可能用 `armeabi-v7a`，部分设备和模拟器用 `x86_64`。不确定就下载通用包。它们功能、应用 ID 和签名相同，只是包含的原生库架构不同。
+Android 目前可用 0.6.2，Windows 仍用 0.6.1，两端可配对。安装 `Linkloom-Android-0.6.2.apk`（测试签名，Android 8.0 / API 26 起）。也可选更小的单架构 APK：多数较新的手机用 `arm64-v8a`，旧 ARM 设备可能用 `armeabi-v7a`，部分设备和模拟器用 `x86_64`。不确定就下载通用包。它们功能、应用 ID 和签名相同，只是包含的原生库架构不同。
 
 手机与 Windows 电脑可直连或使用自建中继。**同一时间只能有一个控制方向**；换方向时请先结束已有远控，再由另一端发起。
 
@@ -223,8 +223,10 @@ rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-android
 .\android\build.ps1
 ```
 
-脚本默认编译三个 ABI 的 Rust 库和 Java 客户端，签名并校验 `dist\Linkloom-Android-0.6.1.apk`。可用 `-Abi arm64-v8a`、`-Abi armeabi-v7a` 或 `-Abi x86_64` 只构建一个架构的 APK。首次构建在 `.qa` 下生成本机测试签名材料，请勿提交或分发这些文件。自建 APK 的签名可能与现有安装不同，不能直接覆盖时请先备份应用专属文件。
+脚本默认编译三个 ABI 的 Rust 库和 Java 客户端，签名并校验 `dist\Linkloom-Android-0.6.2.apk`。默认使用标准 APK Deflate 下载包，由安卓安装器解包原生库，不保证安装耗时和占用空间变小。可用 `-UncompressedNative` 构建原生库不压缩的版本；可用 `-Abi arm64-v8a`、`-Abi armeabi-v7a` 或 `-Abi x86_64` 只构建一个架构的 APK。首次构建在 `.qa` 下生成本机测试签名材料，请勿提交或分发这些文件。自建 APK 的签名可能与现有安装不同，不能直接覆盖时请先备份应用专属文件。
 
 [与 RustDesk 的功能对照及后续路线](docs/ROADMAP.md)
 
 [0.6.1 性能验证方法](docs/PERFORMANCE.md)
+
+[Android 0.6.2 压缩安装包与画面性能](docs/ANDROID-0.6.2.md)

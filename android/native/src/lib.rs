@@ -5,6 +5,7 @@ mod account;
 mod clip_sync;
 #[path = "../../../src/files.rs"]
 mod files;
+mod frame_signal;
 mod input;
 #[path = "../../../src/lan.rs"]
 mod lan;
@@ -35,16 +36,23 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Mutex},
+    time::{Duration, Instant},
 };
 
 // Only the service owns a session. Activity recreation does not replace it.
 static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
+static VIEW_FRAME: frame_signal::Pulse = frame_signal::Pulse::new();
+
+pub(crate) fn frame_changed() {
+    VIEW_FRAME.posted();
+}
 
 fn current() -> Option<Shared> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn stop() {
+    VIEW_FRAME.end(None);
     let previous = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(app) = previous {
         let mut m = app.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,7 +223,10 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 },
             );
         }
-        "quit" => m.link.cancel.store(true, Ordering::Release),
+        "quit" => {
+            m.link.cancel.store(true, Ordering::Release);
+            frame_changed();
+        }
         "encrypt" => {
             ensure!(m.link.phase.is_empty(), "断开后才能更改加密模式");
             m.config.encrypted = a.ok;
@@ -230,6 +241,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
             if m.link.phase == "ready" && m.command(Cmd::Stop(a.id)).is_err() {
                 // Never let a saturated motion queue defeat an emergency stop.
                 m.link.cancel.store(true, Ordering::Release);
+                frame_changed();
             }
         }
         _ => {
@@ -303,24 +315,62 @@ fn sharing(m: &Model, sid: jlong, id: jlong, side: &str, phase: &str) -> bool {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_linkloom_BridgeService_nativeTakeFrame(
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeBeginFrameWait(
+    env: JNIEnv,
+    _: JClass,
+) -> jlong {
+    // UI thread: this only touches the tiny signal lock, never Model/CURRENT.
+    guarded(env, 0, |_| Ok(VIEW_FRAME.begin()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeEndFrameWait(
+    env: JNIEnv,
+    _: JClass,
+    ticket: jlong,
+) {
+    guarded(env, (), |_| {
+        VIEW_FRAME.end(Some(ticket));
+        Ok(())
+    });
+}
+
+fn await_frame(app: &Shared, sid: jlong, id: jlong, ticket: jlong) -> Option<video::Frame> {
+    // Use one absolute deadline even for false/missed signals. The Java
+    // watchdog still expires a shown frame after five seconds without updates.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let revision = VIEW_FRAME.revision(ticket)?;
+        let frame = {
+            let mut m = app.lock().unwrap();
+            if !sharing(&m, sid, id, "view", "sending") {
+                return None;
+            }
+            VIEW_FRAME.pop(ticket, &mut m.frame)?
+        };
+        if frame.is_some() {
+            return frame;
+        }
+        if !VIEW_FRAME.wait_after(ticket, revision, deadline) {
+            return None;
+        }
+    }
+    None
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeAwaitFrame(
     env: JNIEnv,
     _: JClass,
     sid: jlong,
     id: jlong,
+    ticket: jlong,
 ) -> jbyteArray {
     guarded(env, std::ptr::null_mut(), |env| {
         let Some(app) = current() else {
             return Ok(std::ptr::null_mut());
         };
-        let frame = {
-            let mut m = app.lock().unwrap();
-            if !sharing(&m, sid, id, "view", "sending") {
-                return Ok(std::ptr::null_mut());
-            }
-            m.frame.take()
-        };
-        let Some(f) = frame else {
+        let Some(f) = await_frame(&app, sid, id, ticket) else {
             return Ok(std::ptr::null_mut());
         };
         let [x_hi, x_lo] = f.x.to_be_bytes();

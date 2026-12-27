@@ -12,7 +12,7 @@ import android.view.ViewConfiguration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Only the newest authorized frame is retained. Polling and decoding never block the UI. */
+/** Only the newest authorized frame is retained. Waiting and decoding never block the UI. */
 final class DesktopSurface extends View {
     interface Output {
         void point(int x,int y);
@@ -29,10 +29,10 @@ final class DesktopSurface extends View {
     private final int slop;
     private Bitmap frame;
     private byte[] displayedJpeg;
-    private long sid,id,generation,lastFrame;
+    private long sid,id,ticket,lastFrame,nextDecode;
     private int cursorX,cursorY;
     private boolean closed,reading;
-    private final Runnable poll=this::read;
+    private final Runnable receive=this::read;
     private final Runnable expire=()->expired();
 
     DesktopSurface(Context context,Output output){
@@ -48,15 +48,19 @@ final class DesktopSurface extends View {
         if(closed||session==sid&&request==id)return;
         stop();
         sid=session;id=request;
-        main.post(poll);main.postDelayed(expire,8000);
+        ticket=BridgeService.beginFrameWait();
+        schedule();
+        main.postDelayed(expire,8000);
     }
     boolean online(){
         return id!=0&&frame!=null&&SystemClock.elapsedRealtime()-lastFrame<5000;
     }
     void stop(){
         resetTouch();
-        generation++;sid=0;id=0;lastFrame=0;
-        main.removeCallbacks(poll);main.removeCallbacks(expire);
+        long previous=ticket;
+        ticket=0;sid=0;id=0;lastFrame=0;nextDecode=0;
+        main.removeCallbacks(receive);main.removeCallbacks(expire);
+        BridgeService.endFrameWait(previous);
         // Never recycle an already displayed bitmap: RenderThread may still reference it.
         frame=null;displayedJpeg=null;image.setEmpty();invalidate();
     }
@@ -84,32 +88,46 @@ final class DesktopSurface extends View {
             if(incoming[i]!=displayed[i])return false;
         return true;
     }
+    private void schedule(){
+        if(!closed&&ticket!=0&&!reading){
+            main.removeCallbacks(receive);
+            main.postDelayed(receive,Math.max(0,nextDecode-SystemClock.uptimeMillis()));
+        }
+    }
     private void read(){
-        if(id==0||closed)return;
-        main.postDelayed(poll,130);
-        if(reading)return;
-        final long token=generation,s=sid,k=id;
+        if(id==0||closed||reading||ticket==0)return;
+        final long token=ticket,s=sid,k=id;
         final byte[] previous=displayedJpeg;
         reading=true;
         decoder.execute(()->{
             byte[] bytes=null;
             Bitmap bitmap=null;
             boolean identical=false;
+            long gotAt=0;
             try {
-                bytes=BridgeService.takeFrame(s,k);
+                bytes=BridgeService.awaitFrame(s,k,token);
+                gotAt=SystemClock.uptimeMillis();
                 identical=sameJpeg(bytes,previous);
                 if(!identical)bitmap=decode(bytes);
             } catch(RuntimeException|OutOfMemoryError ignored){ /* lack of fresh frames ends control */ }
             final Bitmap decoded=bitmap;
             final byte[] payload=bytes;
+            final long next=gotAt+130; // retain the original rate cap under bursts
             final boolean reuse=identical;
             final boolean valid=reuse||decoded!=null;
             final int x=valid?((payload[0]&255)<<8)|(payload[1]&255):0;
             final int y=valid?((payload[2]&255)<<8)|(payload[3]&255):0;
             main.post(()->{
                 reading=false;
+                if(closed||id==0||token!=ticket){
+                    if(decoded!=null)decoded.recycle();
+                    schedule();
+                    return;
+                }
+                // A null frame means stop/timeout. Do not start a retry poll;
+                // the existing UI watchdog still expires the view.
+                if(payload!=null){nextDecode=next;schedule();}
                 if(!valid)return;
-                if(closed||id==0||token!=generation){if(decoded!=null)decoded.recycle();return;}
                 boolean changed=!reuse&&(frame==null||frame.getWidth()!=decoded.getWidth()||frame.getHeight()!=decoded.getHeight());
                 boolean draw=!reuse||cursorX!=x||cursorY!=y;
                 if(changed)resetTouch();

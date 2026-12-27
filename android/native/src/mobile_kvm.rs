@@ -175,6 +175,8 @@ impl Kvm {
         let mut m = app.lock().unwrap();
         m.sharing = None;
         m.frame = None;
+        #[cfg(target_os = "android")]
+        crate::frame_changed();
         m.gesture = None;
         if notify {
             w.send(Msg::Stop(id))?

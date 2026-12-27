@@ -1,10 +1,13 @@
 # Windows; PowerShell 5.1+, JDK 21, Android SDK 35 / Build Tools 36.0.0.
 # -SkipRust packages existing release .so files. This signs TEST builds only.
 # -Abi optionally builds a smaller device-specific APK; default includes all three ABIs.
+# Default is a smaller download (DEFLATE; Android extracts native libraries at install).
+# -UncompressedNative keeps the native libraries directly mappable from the APK.
 param(
     [switch]$SkipRust,
     [ValidateSet('universal','arm64-v8a','armeabi-v7a','x86_64')]
-    [string]$Abi = 'universal'
+    [string]$Abi = 'universal',
+    [switch]$UncompressedNative
 )
 $ErrorActionPreference = 'Stop'
 
@@ -24,7 +27,8 @@ $src = "$PSScriptRoot\app\src\main"
 $work = Join-Path $PSScriptRoot ("build\" + [guid]::NewGuid().ToString('N'))
 $dist = "$root\dist"
 $abiSuffix = if ($Abi -eq 'universal') { '' } else { '-' + $Abi.ToLowerInvariant() }
-$apk = "$dist\Linkloom-Android-0.6.1$abiSuffix.apk"
+$packSuffix = if ($UncompressedNative) { '-uncompressed' } else { '' }
+$apk = "$dist\Linkloom-Android-0.6.2$abiSuffix$packSuffix.apk"
 $key = "$root\.qa\android-test.keystore"
 $passwordFile = "$root\.qa\android-test.dpapi"
 $targets = [ordered]@{
@@ -65,7 +69,8 @@ try {
             [Environment]::SetEnvironmentVariable("AR_$suffix", "$ndk\llvm-ar.exe")
             [Environment]::SetEnvironmentVariable("CFLAGS_$suffix", "--target=$($androidClang[$target])")
         }
-        $env:RUSTFLAGS = '-Clink-arg=-Wl,-z,max-page-size=16384'
+        # Android packed relocations work from API 23; RELR would need API 28.
+        $env:RUSTFLAGS = '-Clink-arg=-Wl,-z,max-page-size=16384 -Clink-arg=-Wl,--pack-dyn-relocs=android -Clink-arg=-Wl,--icf=safe'
         $build = @('build','--locked','--release','--manifest-path','native/Cargo.toml','--target-dir','native/target')
         foreach ($target in $targets.Keys) { $build += @('--target',$target) }
         Run $cargo $build
@@ -78,16 +83,52 @@ try {
         if (!($symbols -match 'Java_app_linkloom_BridgeService_nativeInit|JNI_OnLoad')) {
             throw "Missing JNI bridge for $target; rebuild without -SkipRust."
         }
+        # Extracting during install does not remove the ELF alignment requirement.
+        $programHeaders = Run "$ndk\llvm-readelf.exe" @('--program-headers','--wide',$so)
+        $loads = @($programHeaders -match '^\s+LOAD\s')
+        if ($loads.Count -eq 0) { throw "No ELF LOAD segments for $target." }
+        foreach ($line in $loads) {
+            if ($line -notmatch '\s+0x([0-9a-fA-F]+)\s*$' -or [Convert]::ToUInt32($Matches[1],16) -lt 16384) {
+                throw "ELF LOAD segment is not aligned to 16 KiB for $target; rebuild without -SkipRust."
+            }
+        }
         Copy-Item -LiteralPath $so -Destination $folder
     }
 
+    $manifest = "$src\AndroidManifest.xml"
+    if ($UncompressedNative) {
+        $xml = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+        $extract = 'android:extractNativeLibs="true"'
+        if (!$xml.Contains($extract)) { throw 'Expected explicit native library extraction in the manifest.' }
+        $manifest = "$work\AndroidManifest.xml"
+        [IO.File]::WriteAllText($manifest,$xml.Replace($extract,'android:extractNativeLibs="false"'),[Text.UTF8Encoding]::new($false))
+    }
     Run "$bt\aapt2.exe" @('compile','--dir',"$src\res",'-o',"$work\res.zip")
-    Run "$bt\aapt2.exe" @('link','-I',$api,'--manifest',"$src\AndroidManifest.xml",'--java',"$work\gen",'-o',"$work\base.apk","$work\res.zip")
+    Run "$bt\aapt2.exe" @('link','-I',$api,'--manifest',$manifest,'--java',"$work\gen",'-o',"$work\base.apk","$work\res.zip")
     $sources = @(Get-ChildItem -LiteralPath "$src\java","$work\gen" -Recurse -File -Filter '*.java' | ForEach-Object FullName)
     Run "$jdk\javac.exe" (@('--release','17','-encoding','UTF-8','-classpath',$api,'-d',"$work\classes") + $sources)
     Run "$jdk\jar.exe" @('--create','--file',"$work\classes.jar",'-C',"$work\classes",'.')
     Run "$jdk\java.exe" @('-cp',"$bt\lib\d8.jar",'com.android.tools.r8.D8','--release','--min-api','26','--lib',$api,'--output',"$work\dex","$work\classes.jar")
-    Run "$jdk\jar.exe" @('--update','--no-compress','--file',"$work\base.apk",'-C',"$work\dex",'classes.dex','-C',$work,'lib')
+    $package = @('--update')
+    if ($UncompressedNative) { $package += '--no-compress' }
+    $package += @('--file',"$work\base.apk",'-C',"$work\dex",'classes.dex','-C',$work,'lib')
+    Run "$jdk\jar.exe" $package
+    # JAR writes only STORE or DEFLATE. Verify the selected ABI libraries use the
+    # intended mode before signing; the real application ELF is compressible.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead("$work\base.apk")
+    try {
+        foreach ($target in $targets.Keys) {
+            $entry = $archive.GetEntry("lib/$($targets[$target])/liblinkloom.so")
+            if (!$entry -or $entry.Length -le 0 -or
+                ($UncompressedNative -and $entry.CompressedLength -ne $entry.Length) -or
+                (!$UncompressedNative -and $entry.CompressedLength -ge $entry.Length)) {
+                throw "Wrong APK library compression mode or missing $target."
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
     Run "$bt\zipalign.exe" @('-P','16','4',"$work\base.apk","$work\aligned.apk")
 
     # Project-only test identity. DPAPI binds the passphrase to this Windows user.

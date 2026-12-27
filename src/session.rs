@@ -220,6 +220,8 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
         m.sharing = None;
         m.frame = None;
         #[cfg(target_os = "android")]
+        crate::frame_changed();
+        #[cfg(target_os = "android")]
         {
             m.gesture = None;
         }
@@ -425,6 +427,8 @@ pub(crate) fn run_session(
                         if kvm.id==Some(id) && kvm.viewing {
                             if let Some(frame)=kvm.decoder.push(msg)?{
                                 app.lock().unwrap().frame=Some(frame);
+                                #[cfg(target_os="android")]
+                                crate::frame_changed();
                             }
                         }
                     }

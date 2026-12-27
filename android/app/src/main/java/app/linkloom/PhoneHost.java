@@ -424,30 +424,91 @@ public final class PhoneHost extends Service {
         // copies its used bytes synchronously before any subsequent reset.
         boolean send(Request q){return BridgeService.hostFrame(q.sid,q.id,buf,count);}
     }
+
+    // One worker and one projection only. The packed buffer owns its bytes;
+    // never retain an Image plane after that Image has been released.
+    static final class Pixels {
+        private ByteBuffer packed;
+        private int width,height,misses,skip;
+        private boolean saved;
+
+        private static void window(ByteBuffer bytes,int from,int to){
+            ((Buffer)bytes).clear().limit(to).position(from);
+        }
+
+        // A null result means every visible RGBA byte is unchanged. Row
+        // padding is not displayed and is neither cached nor compared.
+        ByteBuffer prepare(ByteBuffer image,int w,int h,int stride){
+            if(w<1||h<1||w>1280||h>1280||stride<w*4)
+                throw new IllegalArgumentException("invalid RGBA dimensions");
+            int row=w*4, size=row*h, at=image.position();
+            // Android may map only through the last visible byte, not the last
+            // row's padding. Check the original limit before adjusting slices.
+            if((long)(h-1)*stride+row>image.remaining())
+                throw new IllegalArgumentException("truncated RGBA plane");
+            ByteBuffer input=image.duplicate();
+            boolean track=skip==0;
+            if(track&&saved&&w==width&&h==height){
+                boolean equal=true;
+                if(stride==row){
+                    window(packed,0,size);
+                    window(input,at,at+size);
+                    equal=packed.equals(input);
+                }else{
+                    for(int y=0;y<h&&equal;y++){
+                        window(packed,y*row,(y+1)*row);
+                        int p=at+y*stride;
+                        window(input,p,p+row);
+                        equal=packed.equals(input);
+                    }
+                }
+                if(equal){misses=0;return null;}
+                if(++misses==3){skip=12;track=false;misses=0;}
+            }else if(track){
+                misses=0;
+            }
+            if(!track)skip--;
+            saved=track;
+            width=w;height=h;
+            if(!track&&stride==row){
+                window(input,at,at+size);
+                return input;
+            }
+            // Padded rows already required a tight buffer in the normal
+            // encoder path. Reuse it for comparison on the next frame.
+            if(packed==null||packed.capacity()!=size)packed=ByteBuffer.allocateDirect(size);
+            ((Buffer)packed).clear();
+            if(stride==row){
+                window(input,at,at+size);
+                packed.put(input);
+            }else{
+                for(int y=0;y<h;y++){
+                    int p=at+y*stride;
+                    window(input,p,p+row);
+                    packed.put(input);
+                }
+            }
+            ((Buffer)packed).flip();
+            return packed;
+        }
+    }
+
     private final class Frames implements Runnable {
         private final Request request;
         private final ImageReader images;
         private final EncodedFrame bytes=new EncodedFrame();
         private final int[] qualities={72,46,28,14};
+        private final Pixels rgba=new Pixels();
         private Bitmap bitmap;
-        private ByteBuffer tight;
         Frames(ImageReader images,Request request){this.images=images;this.request=request;}
         private void jpeg(Image image){
             int w=image.getWidth(),h=image.getHeight();
             Image.Plane plane=image.getPlanes()[0];
-            if(plane.getPixelStride()!=4||plane.getRowStride()<w*4)throw new IllegalArgumentException();
+            if(plane.getPixelStride()!=4)throw new IllegalArgumentException();
+            ByteBuffer pixels=rgba.prepare(plane.getBuffer(),w,h,plane.getRowStride());
+            if(pixels==null)return; // keep sending the existing JPEG at the same cadence
             if(bitmap==null)bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
-            ByteBuffer pixels=plane.getBuffer();
-            if(plane.getRowStride()!=w*4){
-                if(tight==null)tight=ByteBuffer.allocateDirect(w*h*4);
-                ((Buffer)tight).clear();
-                for(int y=0;y<h;y++){
-                    int offset=plane.getRowStride()*y;
-                    ((Buffer)pixels).limit(offset+w*4).position(offset);
-                    tight.put(pixels);
-                }
-                ((Buffer)tight).flip();pixels=tight;
-            }
+            else if(bitmap.getWidth()!=w||bitmap.getHeight()!=h)throw new IllegalArgumentException();
             bitmap.copyPixelsFromBuffer(pixels);
             for(int quality:qualities){
                 bytes.reset();
