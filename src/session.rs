@@ -482,6 +482,7 @@ pub(crate) fn run_session(
                         }
                     }
                     Msg::Quality(..) if negotiated=>{},
+                    Msg::FrameRate(id,rate) if negotiated=> kvm.set_frame_rate(app,id,rate),
                     Msg::Clip(on)=>if !clip_sync::permissions(app,&wire,false,on)?{transfers.disable_clip(app,&wire)?;},
                     Msg::Text(s)=>clip_sync::received_text(app,s),
                     Msg::Return(id)=>kvm.rearm(app,&wire,id)?,
@@ -1170,6 +1171,16 @@ impl Kvm {
             s.touch = touch;
             self.viewing = true;
             self.deadline = None;
+        }
+    }
+    fn set_frame_rate(&self, app: &Shared, id: u32, rate: crate::video::FrameRate) {
+        let Some(sender) = self.sender.as_ref().filter(|_| self.id == Some(id)) else {
+            return;
+        };
+        let mut m = app.lock().unwrap();
+        if features::frame_rate_host(&m, id, "view") {
+            sender.set_frame_rate(rate);
+            m.link.extra.view.frame_rate = rate;
         }
     }
     fn begin(&mut self, app: &Shared, w: &Wire, id: u32) -> Result<()> {

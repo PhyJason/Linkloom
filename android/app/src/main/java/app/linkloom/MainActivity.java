@@ -46,6 +46,8 @@ public final class MainActivity extends Activity {
     private static final int PAD_HEIGHT=198;
     private static final String[] TABS={"设备","互传","遥控","教程"};
     private static final String[] QUALITIES={"saver","balanced","sharp"};
+    private static final String[] FRAME_RATES={"auto","5","10","15"};
+    private static final String[] FRAME_RATE_LABELS={"自动","5 fps","10 fps","15 fps"};
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final ScrollView[] panes=new ScrollView[4];
     private final TextView[] tabs=new TextView[4];
@@ -1304,6 +1306,24 @@ public final class MainActivity extends Activity {
                         }).setNegativeButton("关闭",null),()->videoSession(session)&&seenSid==connection);
         if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
     }
+    private int frameRateIndex(){
+        String rate=obj(extra(),"view").optString("frame_rate","auto");
+        for(int i=0;i<FRAME_RATES.length;i++)if(FRAME_RATES[i].equals(rate))return i;
+        return 0;
+    }
+    private void chooseFrameRate(){
+        final long session=controlId,connection=seenSid;
+        if(!videoSession(session)||!supports("frame_rate"))return;
+        BooleanSupplier same=()->seenSid==connection&&videoSession(session)&&supports("frame_rate");
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("帧率上限")
+                        .setSingleChoiceItems(FRAME_RATE_LABELS,frameRateIndex(),(d,i)->{
+                            d.dismiss();
+                            if(i>=0&&i<FRAME_RATES.length&&same.getAsBoolean()){
+                                emit("frameRate",session,FRAME_RATES[i],false);
+                            }
+                        }).setNegativeButton("关闭",null),same);
+        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+    }
     private void remoteTools(){
         final long session=controlId;
         final long connection=seenSid;
@@ -1312,6 +1332,9 @@ public final class MainActivity extends Activity {
         ArrayList<Runnable> actions=new ArrayList<>();
         labels.add("画面适应屏幕");actions.add(desktop::resetZoom);
         labels.add("快捷键");actions.add(this::shortcuts);
+        if(supports("frame_rate")){
+            labels.add("帧率上限 · "+FRAME_RATE_LABELS[frameRateIndex()]);actions.add(this::chooseFrameRate);
+        }
         if(supports("desktop")){
             labels.add("画质");actions.add(this::chooseQuality);
             if(arr(obj(extra(),"view"),"displays").length()>1){

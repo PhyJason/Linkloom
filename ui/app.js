@@ -46,6 +46,7 @@ const chatBad=/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/;
 const unicodeBad=/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const utf8Len=s=>new TextEncoder().encode(s).length;
 const qualities=[['saver','省流'],['balanced','均衡'],['sharp','清晰']];
+const frameRates=[['auto','自动'],['5','5 fps'],['10','10 fps'],['15','15 fps']];
 const remoteShortcuts=[
  ['copy','Ctrl+C',[[162,false],[67,false]]],
  ['paste','Ctrl+V',[[162,false],[86,false]]],
@@ -397,8 +398,16 @@ function screenOption(){
  </select></label><small>本次运行生效。共享期间锁定该选择；屏幕变化会停止共享，不会自动发送其他屏幕。</small>`
 }
 function syncViewerControls(k){
- if(!live(k)||k.side!=='view')return;
+ if(!live(k))return;
  const caps=m.link.extra?.caps||{},view=m.link.extra?.view||{};
+ put('viewerRate',caps.frame_rate?`<label class="ratePicker"><span>帧率</span><select id="remoteFps" aria-label="帧率上限" title="手动限制发送端采样频率，不保证实际帧率">${frameRates.map(([rate,label])=>`<option value="${rate}">${label}</option>`).join('')}</select></label>`:'');
+ const select=$('remoteFps');
+ const rate=frameRates.some(([value])=>value===view.frame_rate)?view.frame_rate:'auto';
+ if(select&&select.dataset.applied!==rate){
+   select.dataset.applied=rate;
+   select.value=rate;
+ }
+ if(k.side!=='view')return;
  const quality=view.quality||'balanced';
  const qualityHtml=caps.desktop?`<div class="qualityGroup" role="group" aria-label="画质模式">${qualities.map(([q,label])=>`<button data-op="quality" data-id="${q}" class="${quality===q?'on':''}" aria-pressed="${quality===q}" title="画质：${label}">${label}</button>`).join('')}</div>`:'';
  if($('viewerQuality'))put('viewerQuality',qualityHtml);
@@ -415,7 +424,7 @@ function syncViewerControls(k){
 function remotePage(){
  const k=m.sharing,l=m.link,phone=k?.side==='phone',caps=l.extra?.caps||{};
  if(live(k))return `<section class="remote" id="viewer" data-session="${m.sid}-${k.id}">
- <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}${!phone&&caps.frame_pulse?'<span class="badge smartVideo" title="画面不变时优先传光标和心跳，保持原画质量">智能省流</span>':''}<small id="frameState">等待首帧</small></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
+ <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}${!phone&&caps.frame_pulse?'<span class="badge smartVideo" title="画面不变时优先传光标和心跳，保持原画质量">智能省流</span>':''}<small id="frameState">等待首帧</small></div><div id="viewerRate"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
  <div class="viewport"><p>等待对方共享画面…</p><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div>
  <div class="row remoteHint">${i(phone?'phone':'keys')}<span>${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span></div></section>`;
@@ -497,7 +506,7 @@ function bindViewer(){
  if(!img||img.bound)return;
  img.bound=true;lastPoint=-Infinity;
  const phone=m.sharing.side==='phone';
- if(!phone)syncViewerControls(m.sharing);
+ syncViewerControls(m.sharing);
  const state=()=>$('frameState').textContent=phone?(m.sharing.touch?'手机触控':'仅查看'):focusLive()?'正在控制':'单击画面控制';
  const stale=()=>{
    if(!img.isConnected)return;
@@ -870,7 +879,7 @@ function render(){
  const prevShelfTop=prevShelf?prevShelf.scrollTop:null;
  const keepViewer=tab==='remote'&&live(k)&&$('viewer')?.dataset.session===`${m.sid}-${k.id}`;
  if(keepViewer){
-   if(k.side==='view')syncViewerControls(k);
+   syncViewerControls(k);
  }else{
    put('page',({files:filePage,keys:keyPage,remote:remotePage,book:bookPage,history:historyPage,settings,guide})[tab]());
    if(tab==='remote'&&live(k))bindViewer();
@@ -1298,6 +1307,13 @@ document.addEventListener('change',e=>{
  if(e.target.id==='screenChoice'&&!m.sharing&&!m.unattended_seconds){
    const value=e.target.value;
    if(!value||m.screens?.some(s=>s.id===value))send('screenSelect',{value})
+ }
+ if(e.target.id==='remoteFps'){
+   const k=m?.sharing,value=e.target.value;
+   if(tab==='remote'&&!m.mini&&!leaving&&!dialogKey&&live(k)&&m.link.extra?.caps?.frame_rate
+      &&frameRates.some(([rate])=>rate===value)){
+     send('frameRate',{id:k.id,value});
+   }
  }
  if(e.target.id==='remoteDisplay'){
    const k=m?.sharing,ex=m?.link?.extra;

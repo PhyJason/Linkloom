@@ -334,7 +334,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             let m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "switchDisplay" =>
                     crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "quit" => m.link.cancel.store(true, Ordering::Release),
                 "confirm" => m.command(Cmd::Confirm)?,
@@ -693,6 +693,7 @@ fn native_ui_smoke() -> Result<()> {
             viewer: true,
             frame_pulse: true,
             quick_video: true,
+            frame_rate: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;
@@ -716,6 +717,7 @@ fn native_ui_smoke() -> Result<()> {
         });
         m.link.extra.view = crate::features::View {
             quality: crate::video::Quality::Balanced,
+            frame_rate: crate::video::FrameRate::Auto,
             displays: vec!["Display 1".into(), "Display 2".into()],
             current: 0,
             requested: String::new(),
@@ -754,10 +756,12 @@ fn native_ui_smoke() -> Result<()> {
                                 try {{
                                     const viewer = document.querySelector('#viewer');
                                     const quality = document.querySelector('#viewerQuality .qualityGroup');
+                                    const fps = document.querySelector('#remoteFps');
                                     const display = document.querySelector('#remoteDisplay');
                                     const direct = document.querySelector('#directText');
                                     const directRow = document.querySelector('#viewerDirect');
-                                    if (!viewer || !quality || !display || !direct || !directRow || directRow.hidden) {{
+                                    if (!viewer || !quality || !fps || fps.value!=='auto' || fps.options.length!==4
+                                        || !display || !direct || !directRow || directRow.hidden) {{
                                         throw new Error('missing live remote viewer controls');
                                     }}
                                     await window.frame(1,1);

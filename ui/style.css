@@ -299,6 +299,12 @@ aside button:hover,.icon:hover{color:var(--accent)}
 .inviteInfo .space b{font-size:23px;letter-spacing:1.3px}
 #invitePin{letter-spacing:3px}
 .phoneNav{display:flex;gap:6px;border-right:1px solid var(--line);padding-right:10px}
+.viewerTop{flex-wrap:wrap}
+.viewerTop>.grow{min-width:min(9.5rem,100%)}
+#viewerRate:empty{display:none}
+.ratePicker{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}
+#remoteFps{height:31px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:inherit;cursor:pointer}
+#remoteFps:focus-visible{outline:3px solid var(--focus);outline-offset:1px}
 #frameState,.remote>.space button{flex:none}
 .failure{border:1px solid var(--line);border-left:4px solid var(--danger);background:var(--panel);
  padding:10px 18px 14px;margin-bottom:15px;border-radius:13px;box-shadow:0 3px 8px var(--shade)}

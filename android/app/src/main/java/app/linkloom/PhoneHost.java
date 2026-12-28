@@ -526,12 +526,10 @@ public final class PhoneHost extends Service {
         private final ImageReader images;
         private final EncodedFrame bytes=new EncodedFrame();
         private final int[] qualities={72,46,28,14};
-        private final int interval;
         private final Pixels rgba=new Pixels();
         private Bitmap bitmap;
         Frames(ImageReader images,Request request){
             this.images=images;this.request=request;
-            interval=BridgeService.hostInterval(request.sid,request.id);
         }
         private boolean jpeg(Image image){
             int w=image.getWidth(),h=image.getHeight();
@@ -568,7 +566,10 @@ public final class PhoneHost extends Service {
                     }
                     lastFrame=now();
                 }
-                if(valid())worker.postDelayed(this,Math.max(1,interval-(now()-start)));
+                if(valid()){
+                    int interval=BridgeService.hostInterval(request.sid,request.id);
+                    worker.postDelayed(this,Math.max(1,interval-(now()-start)));
+                }
             }catch(RuntimeException|LinkageError|OutOfMemoryError e){
                 MAIN.post(()->{if(current==request)end("画面编码失败，已停止共享。");});
             }

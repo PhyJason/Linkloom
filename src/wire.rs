@@ -51,6 +51,7 @@ pub enum Msg {
     Displays(u32, Vec<String>, u8),
     SwitchDisplay(u32, u32, u8),
     Quality(u32, crate::video::Quality),
+    FrameRate(u32, crate::video::FrameRate),
     ConfirmUdp,
     UdpOffer(Option<linkloom_nat::Offer>, Option<[u8; 32]>),
     UdpReady(bool),

@@ -4,7 +4,7 @@
 use crate::{
     files::{self, Item},
     model::{Cmd, Model, Shared},
-    video::Quality,
+    video::{FrameRate, Quality},
     wire::{Msg, Wire},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -20,6 +20,7 @@ pub struct Capabilities {
     pub viewer: bool,
     pub frame_pulse: bool,
     pub quick_video: bool,
+    pub frame_rate: bool,
 }
 
 impl Capabilities {
@@ -31,6 +32,7 @@ impl Capabilities {
             viewer: true,
             frame_pulse: true,
             quick_video: true,
+            frame_rate: true,
         }
     }
 }
@@ -50,6 +52,7 @@ pub struct Pick {
 #[derive(Serialize, Default)]
 pub struct View {
     pub quality: Quality,
+    pub frame_rate: FrameRate,
     pub displays: Vec<String>,
     pub current: u8,
     pub requested: String,
@@ -74,6 +77,7 @@ pub enum Action {
     Fetch(u32, u16),
     AnswerFetch(u32, bool),
     Quality(u32, Quality),
+    FrameRate(u32, FrameRate),
     Switch(u32, u8),
 }
 
@@ -98,6 +102,10 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
             "sharp" => Quality::Sharp,
             _ => bail!("不支持的画质"),
         }),
+        "frameRate" => Action::FrameRate(
+            id,
+            serde_json::from_value(serde_json::Value::String(value)).context("不支持的帧率")?,
+        ),
         "switchDisplay" => Action::Switch(id, value.parse()?),
         _ => bail!("不支持的会话操作"),
     };
@@ -107,6 +115,19 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
 pub fn viewer(m: &Model, id: u32) -> bool {
     !m.mini && m.link.extra.caps.desktop && m.sharing.as_ref()
         .is_some_and(|k| k.id == id && k.phase == "sending" && k.side == "view")
+}
+
+fn frame_rate_viewer(m: &Model, id: u32) -> bool {
+    !m.mini && m.link.extra.caps.frame_rate && m.sharing.as_ref().is_some_and(|s| {
+        s.id == id && s.phase == "sending" && matches!(s.side.as_str(), "view" | "phone")
+    })
+}
+
+pub fn frame_rate_host(m: &Model, id: u32, side: &str) -> bool {
+    !m.stopped && m.link.phase == "ready" && m.link.extra.caps.frame_rate
+        && m.sharing.as_ref().is_some_and(|s| {
+            s.id == id && s.phase == "receiving" && s.side == side
+        })
 }
 
 impl State {
@@ -204,6 +225,10 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
             w.send(Msg::Quality(i, quality))?;
             m.link.extra.view.quality = quality;
         }
+        Action::FrameRate(i, rate) if frame_rate_viewer(&m, i) => {
+            w.send(Msg::FrameRate(i, rate))?;
+            m.link.extra.view.frame_rate = rate;
+        }
         _ => m.note("会话已更换、功能未启用或已有任务进行中"),
     }
     Ok(None)
@@ -212,6 +237,15 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_capability_messages_do_not_enable_frame_rate() {
+        let old: Capabilities =
+            serde_json::from_str(r#"{"viewer":true,"desktop":true,"quick_video":true}"#).unwrap();
+        assert!(old.quick_video && old.viewer);
+        assert!(!old.frame_rate);
+        assert!(Capabilities::local(false).frame_rate);
+    }
+
     #[test]
     fn chat_is_bounded_and_shared_only_after_negotiation() {
         let mut s = State::default();

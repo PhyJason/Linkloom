@@ -2,7 +2,7 @@
 use crate::{
     input::InputEvent,
     model::{Shared, Sharing},
-    video::{Decoder, Stream},
+    video::{Decoder, FrameRate, Stream},
     wire::{Gesture, Msg, Wire},
 };
 use anyhow::Result;
@@ -89,6 +89,7 @@ impl Kvm {
         }
         self.id = Some(id);
         self.deadline = Some(Instant::now() + Duration::from_secs(120));
+        m.link.extra.view = Default::default();
         m.sharing = Some(Sharing {
             id,
             phase: "offer",
@@ -132,6 +133,15 @@ impl Kvm {
     }
     pub(crate) fn navigate(&self, app: &Shared, id: u32, nav: crate::wire::Navigation) {
         self.input(app, id, crate::wire::PhoneInput::Navigate { nav });
+    }
+    pub(crate) fn set_frame_rate(&self, app: &Shared, id: u32, rate: FrameRate) {
+        if self.id != Some(id) || self.projection.is_none() {
+            return;
+        }
+        let mut m = app.lock().unwrap();
+        if crate::features::frame_rate_host(&m, id, "phone") {
+            m.link.extra.view.frame_rate = rate;
+        }
     }
     fn input(&self, app: &Shared, id: u32, g: crate::wire::PhoneInput) {
         if self.id != Some(id)

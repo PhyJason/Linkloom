@@ -31,6 +31,32 @@ pub enum Quality {
     Sharp,
 }
 
+/// Opt-in capture ceiling, independent of the dimensions and JPEG quality.
+#[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FrameRate {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "5")]
+    Fps5,
+    #[serde(rename = "10")]
+    Fps10,
+    #[serde(rename = "15")]
+    Fps15,
+}
+
+impl FrameRate {
+    fn interval_ms(self) -> Option<u16> {
+        let fps = match self {
+            Self::Auto => return None,
+            Self::Fps5 => 5,
+            Self::Fps10 => 10,
+            Self::Fps15 => 15,
+        };
+        Some(1000u16.div_ceil(fps))
+    }
+}
+
 #[cfg(windows)]
 pub(crate) struct Profile {
     pub max_size: (i32, i32),
@@ -64,8 +90,8 @@ impl Quality {
 }
 
 #[cfg(any(test, target_os = "android"))]
-pub(crate) fn phone_interval_ms(quick: bool) -> i32 {
-    if quick { 83 } else { 200 }
+pub(crate) fn phone_interval_ms(quick: bool, rate: FrameRate) -> i32 {
+    rate.interval_ms().map_or(if quick { 83 } else { 200 }, i32::from)
 }
 
 pub struct Frame {
@@ -141,10 +167,27 @@ impl FrameWake {
 
 pub(crate) const MAX_FRAME: usize = 400 * 1024;
 #[cfg(windows)]
+#[derive(Default, Clone, Copy)]
+struct CaptureSettings {
+    quality: Quality,
+    frame_rate: FrameRate,
+}
+
+#[cfg(windows)]
+impl CaptureSettings {
+    fn interval(self, quick: bool) -> Duration {
+        self.frame_rate.interval_ms().map_or_else(
+            || self.quality.interval(quick),
+            |ms| Duration::from_millis(u64::from(ms)),
+        )
+    }
+}
+
+#[cfg(windows)]
 pub struct Sender {
     stream: Arc<Stream>,
     error: Receiver<String>,
-    quality: Arc<Mutex<Quality>>,
+    settings: Arc<Mutex<CaptureSettings>>,
 }
 #[cfg(windows)]
 impl Sender {
@@ -153,8 +196,8 @@ impl Sender {
         let stream = Arc::new(Stream::default());
         let signal = stream.clone();
         let (fail, error) = bounded(1);
-        let quality = Arc::new(Mutex::new(Quality::default()));
-        let selected = quality.clone();
+        let settings = Arc::new(Mutex::new(CaptureSettings::default()));
+        let selected = settings.clone();
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             let mut adaptive = Adaptive::default();
@@ -162,8 +205,8 @@ impl Sender {
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
-                let quality = *selected.lock().unwrap();
-                let result = capture.capture(&target, quality).and_then(|frame| {
+                let config = *selected.lock().unwrap();
+                let result = capture.capture(&target, config.quality).and_then(|frame| {
                     if signal.stopped() {
                         return Ok(());
                     }
@@ -182,17 +225,20 @@ impl Sender {
                     let _ = fail.try_send(e.to_string());
                     break;
                 }
-                thread::sleep(quality.interval(quick).saturating_sub(tick.elapsed()));
+                thread::sleep(config.interval(quick).saturating_sub(tick.elapsed()));
             }
         });
         Self {
             stream,
             error,
-            quality,
+            settings,
         }
     }
     pub fn set_quality(&self, quality: Quality) {
-        *self.quality.lock().unwrap() = quality;
+        self.settings.lock().unwrap().quality = quality;
+    }
+    pub fn set_frame_rate(&self, rate: FrameRate) {
+        self.settings.lock().unwrap().frame_rate = rate;
     }
     pub fn failure(&self) -> Option<String> {
         match self.error.try_recv() {
@@ -292,8 +338,8 @@ mod tests {
 
     #[test]
     fn phone_cadence_requires_negotiation_and_a_nonrelay_path() {
-        assert_eq!(phone_interval_ms(false), 200);
-        assert_eq!(phone_interval_ms(true), 83);
+        assert_eq!(phone_interval_ms(false, FrameRate::Auto), 200);
+        assert_eq!(phone_interval_ms(true, FrameRate::Auto), 83);
         let mut link = crate::model::Link::default();
         assert!(!link.quick_video());
         link.extra.caps.quick_video = true;
@@ -303,6 +349,27 @@ mod tests {
             link.route = path.into();
             assert!(link.quick_video());
         }
+    }
+
+    #[test]
+    fn manual_frame_rates_are_bounded_and_ignore_the_automatic_cadence() {
+        for (rate, label, interval) in [
+            (FrameRate::Fps5, "5", 200),
+            (FrameRate::Fps10, "10", 100),
+            (FrameRate::Fps15, "15", 67),
+        ] {
+            assert_eq!(serde_json::to_value(rate).unwrap(), label);
+            for quick in [false, true] {
+                assert_eq!(phone_interval_ms(quick, rate), interval);
+                #[cfg(windows)]
+                for quality in [Quality::Saver, Quality::Balanced, Quality::Sharp] {
+                    let settings = CaptureSettings { quality, frame_rate: rate };
+                    assert_eq!(settings.interval(quick).as_millis(), interval as u128);
+                }
+            }
+        }
+        assert!(serde_json::from_str::<FrameRate>(r#""60""#).is_err());
+        assert!(serde_json::from_str::<FrameRate>("15").is_err());
     }
 
     #[cfg(windows)]
@@ -416,6 +483,33 @@ mod tests {
                 }
             }
             previous = expected;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "synthetic loopback timing; run explicitly"]
+    fn local_jpeg_frame_rate_probe() -> Result<()> {
+        let (a, b) = pair(true)?;
+        let sender = Sender::start(1, a.video.clone(), screen::Target::resolve("")?, false, true);
+        let next_frame = || -> Result<()> {
+            loop {
+                if matches!(b.rx.recv_timeout(Duration::from_secs(3))?, Msg::Picture { last: true, .. }) {
+                    return Ok(());
+                }
+            }
+        };
+        for (rate, requested) in [(FrameRate::Fps5, 5), (FrameRate::Fps10, 10), (FrameRate::Fps15, 15)] {
+            sender.set_frame_rate(rate);
+            // Exclude the frame that may already be on the wire when switching.
+            next_frame()?;
+            next_frame()?;
+            let start = Instant::now();
+            for _ in 0..10 {
+                next_frame()?;
+            }
+            println!("requested={requested} fps, synthetic loopback={:.2} fps", 10.0 / start.elapsed().as_secs_f64());
         }
         Ok(())
     }

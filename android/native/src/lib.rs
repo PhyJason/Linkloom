@@ -320,7 +320,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 "请先完成配对"
             );
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "switchDisplay" =>
                     features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "send" => m.command(Cmd::Send)?,
                 "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
@@ -521,12 +521,17 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostInterval(
     sid: jlong,
     id: jlong,
 ) -> jint {
-    guarded(env, video::phone_interval_ms(false), |_| {
-        let quick = current().is_some_and(|app| {
+    let fallback = video::phone_interval_ms(false, video::FrameRate::Auto);
+    guarded(env, fallback, |_| {
+        let interval = current().map_or(fallback, |app| {
             let m = app.lock().unwrap();
-            sharing(&m, sid, id, "phone", "receiving") && m.link.quick_video()
+            if sharing(&m, sid, id, "phone", "receiving") {
+                video::phone_interval_ms(m.link.quick_video(), m.link.extra.view.frame_rate)
+            } else {
+                fallback
+            }
         });
-        Ok(video::phone_interval_ms(quick))
+        Ok(interval)
     })
 }
 

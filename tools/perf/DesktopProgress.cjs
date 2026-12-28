@@ -24,7 +24,7 @@ const fixture = {
   device_id:'547291638',mini:false,peers:[],sid:7,nics:[],screens:[],history:[],
   note:[0,''],clip:{},queue:[],sharing:null,outgoing:job(11),incoming:job(14),
   link:{phase:'ready',peer:'工作室',addr:'192.0.2.2',route:'直连',encrypted:true,
-    extra:{caps:{chat:true,shelf:true,desktop:true},remote:files,
+    extra:{caps:{chat:true,shelf:true,desktop:true,frame_rate:true},remote:files,
       messages:Array.from({length:32},(_,i)=>({mine:i%2===0,text:'合成会话样本 '+(i+1)}))}}
 };
 const shot = (page,name) => shots && page.screenshot({
@@ -142,6 +142,22 @@ async function main(){
     await frame.waitFor({state:'visible'});
     assert.equal(await frame.evaluate(img=>img.naturalWidth),160);
     assert.equal(frameRequests,1);
+    const frameRateOps=()=>current.evaluate(()=>window.testIpc.filter(s=>s.startsWith('{'))
+      .map(s=>JSON.parse(s)).filter(x=>x.op==='frameRate'));
+    const rate=current.locator('#remoteFps');
+    assert.equal(await rate.inputValue(),'auto');
+    assert.deepEqual(await rate.locator('option').evaluateAll(options=>options.map(x=>x.value)),['auto','5','10','15']);
+    await rate.selectOption('10');
+    assert.deepEqual(await frameRateOps(),[{op:'frameRate',sid:7,id:88,value:'10'}]);
+    assert.equal(await current.evaluate(fixture=>{
+      const img=document.querySelector('#displayFrame'),src=img.src,select=document.querySelector('#remoteFps');
+      const snapshot=structuredClone(fixture);
+      snapshot.sharing={id:88,phase:'sending',side:'view',touch:false};
+      snapshot.link.extra.view={frame_rate:'10',quality:'balanced'};
+      window.sync(snapshot);
+      return img===document.querySelector('#displayFrame')&&img.src===src&&
+        select===document.querySelector('#remoteFps')&&select.value==='10';
+    },fixture),true);
     await shot(current,'viewer-dark-narrow');
     cursorX=18000;
     const repeated=await current.evaluate(async()=>{
@@ -165,6 +181,25 @@ async function main(){
     await current.evaluate(fixture=>{window.sync(fixture);window.frame(7,88)},fixture);
     assert.equal(await current.locator('#viewer').count(),0);
     assert.equal(frameRequests,3);
+    for(const supportsRate of [true,false]){
+      await current.evaluate(({fixture,supportsRate})=>{
+        const snapshot=structuredClone(fixture);
+        snapshot.sid=17;
+        snapshot.sharing={id:89,phase:'sending',side:'phone',touch:true};
+        snapshot.link.mobile=true;
+        snapshot.link.extra.caps={frame_rate:supportsRate};
+        window.sync(snapshot);
+      },{fixture,supportsRate});
+      if(supportsRate){
+        assert.equal(await rate.inputValue(),'auto');
+        await rate.selectOption('15');
+        assert.deepEqual((await frameRateOps()).at(-1),{op:'frameRate',sid:17,id:89,value:'15'});
+        assert.equal(await current.locator('.viewerTop').evaluate(el=>el.scrollWidth<=el.clientWidth+2),true);
+      }else{
+        assert.equal(await rate.count(),0);
+        assert.equal((await frameRateOps()).length,2);
+      }
+    }
     await current.evaluate(fixture=>{
       const snapshot=structuredClone(fixture);
       snapshot.link={phase:''};
@@ -233,7 +268,7 @@ async function main(){
     console.log(JSON.stringify({ref,batch:'120 ticks, median of 7 batches (JS/DOM only)',
       baseMs,updatedMs,speedup:baseMs/updatedMs,bytesA,bytesB,
       frameRequests,jpegBodies,
-      checks:'meter/focus/scroll, motion, bounded JPEG, stop, groups, WoL, selected private-network confirmation, USB action, optional one-session approval'},null,2));
+      checks:'meter/focus/scroll, motion, bounded JPEG, FPS selection on desktop and phone, legacy fallback, stop, groups, WoL, selected private-network confirmation, USB action, optional one-session approval'},null,2));
   }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

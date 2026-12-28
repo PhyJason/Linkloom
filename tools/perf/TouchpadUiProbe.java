@@ -1,6 +1,7 @@
 package app.linkloom.qa;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -12,6 +13,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ListView;
 import android.widget.TextView;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
@@ -83,12 +85,53 @@ public final class TouchpadUiProbe extends Instrumentation {
             await(Configuration.ORIENTATION_PORTRAIT);
             main(()->check(dock.getParent()==get("padHome")&&(long)get("controlId")==FIXTURE,
                     "back restores portrait without disconnecting"));
+            frameRatePicker();
             code=Activity.RESULT_OK;
-            result.putString("stream","TouchpadUiProbe: portrait, split rail + drag, landscape, right-click, and back/release passed\n");
+            result.putString("stream","TouchpadUiProbe: portrait, split rail + drag, landscape, back/release, FPS options and legacy fallback passed\n");
         }catch(Throwable error){
             result.putString("stream",android.util.Log.getStackTraceString(error));
         }
         finish(code,result);
+    }
+
+    private void frameRatePicker()throws Throwable{
+        main(()->{
+            JSONObject link=(JSONObject)get("link");
+            link.put("extra",new JSONObject().put("caps",new JSONObject().put("frame_rate",true))
+                    .put("view",new JSONObject().put("frame_rate","10")));
+            ((JSONObject)get("model")).getJSONObject("sharing").put("side","view");
+            set("showVideo",true);
+            var expand=activity.getClass().getDeclaredMethod("expand",boolean.class);
+            expand.setAccessible(true);
+            expand.invoke(activity,true);
+            check(find((View)get("theater"),"更多").performClick(),"open viewer tools");
+        });
+        waitForIdleSync();
+        main(()->{
+            ListView menu=((AlertDialog)get("optionsDialog")).getListView();
+            int position=findItem(menu,"帧率上限 · 10 fps");
+            check(position>=0,"viewer tools show the current negotiated rate");
+            menu.performItemClick(menu.getChildAt(position),position,menu.getAdapter().getItemId(position));
+        });
+        waitForIdleSync();
+        main(()->{
+            AlertDialog picker=(AlertDialog)get("optionsDialog");
+            ListView list=picker.getListView();
+            check(list.getCheckedItemPosition()==2&&list.getCount()==4
+                    &&findItem(list,"自动")==0&&findItem(list,"5 fps")==1&&findItem(list,"15 fps")==3,
+                    "four presets and selected rate");
+            picker.dismiss();
+            ((JSONObject)get("link")).getJSONObject("extra").getJSONObject("caps").put("frame_rate",false);
+            check(find((View)get("theater"),"更多").performClick(),"open tools on a legacy link");
+            AlertDialog legacy=(AlertDialog)get("optionsDialog");
+            check(findItem(legacy.getListView(),"帧率上限 · 10 fps")==-1,"legacy peer hides the FPS picker");
+            legacy.dismiss();
+        });
+    }
+
+    private static int findItem(ListView list,String text){
+        for(int i=0;i<list.getCount();i++)if(text.equals(list.getAdapter().getItem(i)))return i;
+        return -1;
     }
 
     private void holdAndSlide(){
