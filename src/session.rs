@@ -219,7 +219,7 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
             m.finalize(sent, "连接中断");
         }
         m.sharing = None;
-        m.frame = None;
+        m.clear_frame();
         #[cfg(target_os = "android")]
         crate::frame_changed();
         #[cfg(target_os = "android")]
@@ -439,6 +439,7 @@ pub(crate) fn run_session(
                         let mut m=app.lock().unwrap();
                         caps.shelf &= encrypted;
                         caps.desktop &= !m.link.mobile;
+                        caps.frame_pulse &= !m.link.mobile && cfg!(windows);
                         m.link.extra.caps=caps;
                         negotiated=true;
                     }
@@ -505,9 +506,40 @@ pub(crate) fn run_session(
                     Msg::Picture{id,..}=>{
                         if kvm.id==Some(id) && kvm.viewing {
                             if let Some(frame)=kvm.decoder.push(msg)?{
-                                app.lock().unwrap().frame=Some(frame);
+                                let mut m = app.lock().unwrap();
+                                m.frame = Some(frame);
+                                #[cfg(windows)]
+                                {
+                                    m.frame_cursor = None;
+                                    let wake = m.frame_wake.clone();
+                                    drop(m);
+                                    if let Some(wake) = wake { wake.post(); }
+                                }
                                 #[cfg(target_os="android")]
-                                crate::frame_changed();
+                                {
+                                    drop(m);
+                                    crate::frame_changed();
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    Msg::FramePulse { id, x, y, .. } if negotiated => {
+                        if kvm.id == Some(id) && kvm.viewing {
+                            let mut m = app.lock().unwrap();
+                            if m.link.extra.caps.frame_pulse && !m.mini && m.sharing.as_ref()
+                                .is_some_and(|s| s.id == id && s.phase == "sending" && s.side == "view")
+                            {
+                                if let Some(frame) = m.frame.as_mut() {
+                                    (frame.x, frame.y) = (x, y);
+                                } else if m.frame_tag.is_some() {
+                                    m.frame_cursor = Some((x, y));
+                                } else {
+                                    continue;
+                                }
+                                let wake = m.frame_wake.clone();
+                                drop(m);
+                                if let Some(wake) = wake { wake.post(); }
                             }
                         }
                     }
@@ -934,7 +966,7 @@ impl Kvm {
         );
         let phone = side == "phone";
         let mut m = app.lock().unwrap();
-        m.frame = None;
+        m.clear_frame();
         m.link.extra.view = Default::default();
         if let Some(s) = &self.requested {
             m.link.extra.view.requested = s.label.clone();
@@ -1100,7 +1132,8 @@ impl Kvm {
                     self.displays = choices;
                 }
             }
-            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen));
+            let smart = app.lock().unwrap().link.extra.caps.frame_pulse;
+            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen, smart));
         }
         Ok(())
     }
@@ -1270,7 +1303,7 @@ impl Kvm {
                 .sharing
                 .take()
                 .is_some_and(|k| matches!(k.side.as_str(), "view" | "phone"));
-            m.frame = None;
+            m.clear_frame();
             if !notify {
                 m.note(if screen {
                     "对方已拒绝或结束远程桌面"

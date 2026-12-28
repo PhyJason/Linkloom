@@ -251,6 +251,15 @@ pub struct Sharing {
 pub struct Model {
     #[serde(skip)]
     pub frame: Option<crate::video::Frame>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub frame_tag: Option<blake3::Hash>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub frame_cursor: Option<(u16, u16)>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub frame_wake: Option<Arc<crate::video::FrameWake>>,
     #[cfg(any(test, target_os = "android"))]
     #[serde(skip)]
     pub gesture: Option<(Instant, crate::wire::PhoneInput)>,
@@ -272,6 +281,9 @@ pub struct Model {
     pub book: crate::address_book::Book,
     #[cfg(windows)]
     pub book_busy: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub last_wake: Option<Instant>,
     pub udp_stun: Option<std::net::SocketAddrV4>,
     #[cfg(windows)]
     pub unattended_seconds: u16,
@@ -312,6 +324,12 @@ impl Model {
     pub fn new(config: Config) -> Shared {
         Arc::new(Mutex::new(Self {
             frame: None,
+            #[cfg(windows)]
+            frame_tag: None,
+            #[cfg(windows)]
+            frame_cursor: None,
+            #[cfg(windows)]
+            frame_wake: None,
             #[cfg(any(test, target_os = "android"))]
             gesture: None,
             #[cfg(target_os = "android")]
@@ -328,6 +346,8 @@ impl Model {
             book: Default::default(),
             #[cfg(windows)]
             book_busy: false,
+            #[cfg(windows)]
+            last_wake: None,
             udp_stun: None,
             #[cfg(windows)]
             unattended_seconds: 0,
@@ -360,6 +380,14 @@ impl Model {
             packs: vec![],
             pack_stop: Arc::default(),
         }))
+    }
+    pub(crate) fn clear_frame(&mut self) {
+        self.frame = None;
+        #[cfg(windows)]
+        {
+            self.frame_tag = None;
+            self.frame_cursor = None;
+        }
     }
     pub fn note(&mut self, s: impl Into<String>) {
         self.note = (self.note.0 + 1, s.into());

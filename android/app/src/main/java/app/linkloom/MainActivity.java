@@ -24,7 +24,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 
 /** Outbound Windows input comes only from deliberate gestures on the foreground remote page. */
@@ -584,10 +587,14 @@ public final class MainActivity extends Activity {
                 :target.optString("ip");
     }
     private void showBook(JSONObject book){
+        showBook(book,null);
+    }
+    private void showBook(JSONObject book,String group){
         if(!canOpenBook()||bookPending)return;
         String fault=book.optString("error");
         JSONArray entries=arr(book,"entries");
-        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("本机设备簿")
+        String title=group==null?"本机设备簿":group.isEmpty()?"未分组":group;
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(title)
                 .setNegativeButton("关闭",null);
         if(!fault.isEmpty()){
             b.setMessage(fault+"\n\n无法载入时不会覆盖原数据。")
@@ -595,20 +602,47 @@ public final class MainActivity extends Activity {
         }else if(entries.length()==0){
             b.setMessage("还没有收藏。收藏只保存名称和连接地址；使用时仍须双端核验。");
         }else{
-            CharSequence[] labels=new CharSequence[entries.length()];
-            for(int i=0;i<labels.length;i++){
+            ArrayList<JSONObject> visible=new ArrayList<>();
+            ArrayList<CharSequence> labels=new ArrayList<>();
+            boolean tagged=false;
+            for(int i=0;i<entries.length();i++){
                 JSONObject entry=entries.optJSONObject(i);
-                if(entry==null){labels[i]="不可用的条目";continue;}
+                if(entry==null)continue;
                 String tag=entry.optString("tag");
-                labels[i]=entry.optString("alias")+(tag.isEmpty()?"":"  ·  "+tag)+"\n"+bookAddress(entry);
+                tagged|=!tag.isEmpty();
+                if(group!=null&&!group.equals(tag))continue;
+                visible.add(entry);
+                labels.add(entry.optString("alias")+
+                        (group==null&&!tag.isEmpty()?"  ·  "+tag:"")+"\n"+bookAddress(entry));
             }
-            b.setItems(labels,(d,i)->{
-                JSONObject entry=entries.optJSONObject(i);
-                if(entry!=null)showBookEntry(entry);
-            });
+            if(labels.isEmpty())b.setMessage("这一组暂时没有设备。");
+            else b.setItems(labels.toArray(new CharSequence[0]),(d,i)->showBookEntry(visible.get(i)));
+            if(group!=null)b.setNeutralButton("全部设备",(d,w)->showBook(obj(model,"book")));
+            else if(tagged)b.setNeutralButton("按标签分组",(d,w)->chooseBookGroup(obj(model,"book")));
         }
         if(fault.isEmpty())b.setPositiveButton("添加设备",(d,i)->editBook(0,"","","","",""));
         presentBook(b.create());
+    }
+    private void chooseBookGroup(JSONObject book){
+        if(!canOpenBook()||bookPending)return;
+        if(!book.optString("error").isEmpty()){showBook(book);return;}
+        TreeMap<String,Integer> groups=new TreeMap<>();
+        JSONArray entries=arr(book,"entries");
+        for(int i=0;i<entries.length();i++){
+            JSONObject entry=entries.optJSONObject(i);
+            if(entry!=null)groups.merge(entry.optString("tag"),1,Integer::sum);
+        }
+        if(groups.isEmpty()){showBook(book);return;}
+        ArrayList<String> tags=new ArrayList<>();
+        ArrayList<CharSequence> labels=new ArrayList<>();
+        for(Map.Entry<String,Integer> group:groups.entrySet()){
+            String tag=group.getKey();
+            tags.add(tag);
+            labels.add((tag.isEmpty()?"未分组":tag)+" · "+group.getValue()+" 台");
+        }
+        presentBook(new AlertDialog.Builder(this).setTitle("设备分组")
+                .setItems(labels.toArray(new CharSequence[0]),(d,i)->showBook(obj(model,"book"),tags.get(i)))
+                .setNegativeButton("返回",(d,w)->showBook(obj(model,"book"))).create());
     }
     private void showBookEntry(JSONObject entry){
         if(!canOpenBook()||bookPending)return;

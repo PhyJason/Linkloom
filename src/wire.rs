@@ -85,6 +85,14 @@ pub enum Msg {
         y: u16,
         data: Vec<u8>,
     },
+    // Ordered behind the most recent JPEG in the bulk queue. No image bytes.
+    #[serde(skip)]
+    FramePulse {
+        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+        id: u32,
+        x: u16,
+        y: u16,
+    },
     Stop(u32),
     #[serde(skip)]
     Chunk(u32, Vec<u8>),
@@ -116,6 +124,11 @@ fn encode(msg: &Msg, mut dst: &mut [u8]) -> Result<usize> {
         dst.write_all(&x.to_be_bytes())?;
         dst.write_all(&y.to_be_bytes())?;
         dst.write_all(data)?;
+    } else if let Msg::FramePulse { id, x, y, .. } = msg {
+        dst.write_all(&[3])?;
+        dst.write_all(&id.to_be_bytes())?;
+        dst.write_all(&x.to_be_bytes())?;
+        dst.write_all(&y.to_be_bytes())?;
     } else {
         serde_json::to_writer(&mut dst, msg)?;
     }
@@ -138,6 +151,14 @@ fn decode(b: &[u8]) -> Result<Msg> {
             x: u16::from_be_bytes(b[6..8].try_into()?),
             y: u16::from_be_bytes(b[8..10].try_into()?),
             data: b[10..].to_vec(),
+        })
+    } else if b.first() == Some(&3) {
+        ensure!(b.len() == 9, "画面心跳长度无效");
+        Ok(Msg::FramePulse {
+            stop: None,
+            id: u32::from_be_bytes(b[1..5].try_into()?),
+            x: u16::from_be_bytes(b[5..7].try_into()?),
+            y: u16::from_be_bytes(b[7..9].try_into()?),
         })
     } else {
         Ok(serde_json::from_slice(b)?)
@@ -296,7 +317,7 @@ impl Wire {
                         let _ = done.try_send(());
                         continue;
                     }
-                    if matches!(&msg, Msg::Picture{stop: Some(s), ..}
+                    if matches!(&msg, Msg::Picture{stop: Some(s), ..} | Msg::FramePulse{stop: Some(s), ..}
                         if s.load(std::sync::atomic::Ordering::Acquire))
                     {
                         continue;
@@ -410,6 +431,11 @@ mod tests {
             &mut bytes,
         )?;
         assert_eq!(&bytes[..n], &[2, 3, 0, 0, 0, 3, 0, 100, 1, 1, 9]);
+        let n = encode(&Msg::FramePulse { stop: None, id: 3, x: 100, y: 257 }, &mut bytes)?;
+        assert_eq!(&bytes[..n], &[3, 0, 0, 0, 3, 0, 100, 1, 1]);
+        assert!(matches!(decode(&bytes[..n])?, Msg::FramePulse { stop: None, id: 3, x: 100, y: 257 }));
+        assert!(decode(&bytes[..n-1]).is_err());
+        assert!(decode(&bytes[..n+1]).is_err());
         let msg = Msg::Text("hello 连屿".into());
         let n = encode(&msg, &mut bytes)?;
         assert_eq!(&bytes[..n], &serde_json::to_vec(&msg)?);

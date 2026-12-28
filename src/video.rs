@@ -55,6 +55,71 @@ pub struct Frame {
     pub y: u16,
 }
 
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Update {
+    Image,
+    Cursor,
+    None,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct Adaptive {
+    jpeg: Option<(blake3::Hash, Instant)>,
+    pulse: Option<((u16, u16), Instant)>,
+}
+
+#[cfg(windows)]
+impl Adaptive {
+    fn update(&mut self, frame: &Frame, now: Instant) -> Update {
+        let digest = blake3::hash(&frame.jpeg);
+        let cursor = (frame.x, frame.y);
+        // A bounded refresh recovers from a skipped/failed WebView decode or
+        // a minimized viewer even when the screen has not changed at all.
+        if self.jpeg.is_none_or(|(last, at)| {
+            last != digest || now.duration_since(at) >= Duration::from_secs(2)
+        }) {
+            self.jpeg = Some((digest, now));
+            self.pulse = Some((cursor, now));
+            Update::Image
+        } else if self.pulse.is_none_or(|(last, at)| {
+            cursor != last || now.duration_since(at) >= Duration::from_millis(750)
+        }) {
+            self.pulse = Some((cursor, now));
+            Update::Cursor
+        } else {
+            Update::None
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct FrameWake {
+    pending: AtomicBool,
+    notify: Box<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(windows)]
+impl FrameWake {
+    pub(crate) fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            notify: Box::new(notify),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn post(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            (self.notify)();
+        }
+    }
+
+    pub(crate) fn ready(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) const MAX_FRAME: usize = 400 * 1024;
 const CHUNK: usize = 60_000;
 pub(crate) fn publish(
@@ -96,7 +161,7 @@ pub struct Sender {
 #[cfg(windows)]
 impl Sender {
     // Called only after an explicit "view" permission, never for edge/keyboard sharing.
-    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target) -> Self {
+    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target, smart: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let (fail, error) = bounded(1);
@@ -104,15 +169,38 @@ impl Sender {
         let selected = quality.clone();
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
+            let mut adaptive = Adaptive::default();
             while !signal.load(Ordering::Acquire) {
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let quality = *selected.lock().unwrap();
-                if let Err(e) = capture
-                    .capture(&target, quality)
-                    .and_then(|frame| publish(&tx, &signal, id, &frame))
-                {
+                let result = capture.capture(&target, quality).and_then(|frame| {
+                    if signal.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let update = if smart {
+                        adaptive.update(&frame, tick)
+                    } else {
+                        Update::Image
+                    };
+                    match update {
+                        Update::Image => publish(&tx, &signal, id, &frame),
+                        Update::Cursor => tx
+                            .send_timeout(
+                                Msg::FramePulse {
+                                    stop: Some(signal.clone()),
+                                    id,
+                                    x: frame.x,
+                                    y: frame.y,
+                                },
+                                Duration::from_millis(1800),
+                            )
+                            .map_err(|_| anyhow::anyhow!("画面传输拥堵，请稍后重连")),
+                        Update::None => Ok(()),
+                    }
+                });
+                if let Err(e) = result {
                     let _ = fail.try_send(e.to_string());
                     break;
                 }
@@ -202,10 +290,82 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_never_skips_changed_jpeg_and_recovers_with_a_full_refresh() -> Result<()> {
+        let target = screen::Target::resolve("")?;
+        let mut capture = screen::EncodeCache::default();
+        let mut frame = capture.capture(&target, Quality::Balanced)?;
+        let at = Instant::now();
+        let mut adaptive = Adaptive::default();
+        let mut decide = |frame: &Frame, ms| adaptive.update(frame, at + Duration::from_millis(ms));
+        assert_eq!(decide(&frame, 0), Update::Image);
+        assert_eq!(decide(&frame, 124), Update::None);
+        frame.x += 1;
+        assert_eq!(decide(&frame, 125), Update::Cursor);
+        assert_eq!(decide(&frame, 874), Update::None);
+        assert_eq!(decide(&frame, 875), Update::Cursor);
+        assert_eq!(decide(&frame, 1999), Update::Cursor);
+        assert_eq!(decide(&frame, 2000), Update::Image);
+        let sharp = capture.capture(&target, Quality::Sharp)?;
+        assert_ne!(frame.jpeg, sharp.jpeg);
+        assert_eq!(decide(&sharp, 2125), Update::Image);
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_frame_wake_rearms_after_each_ui_turn() {
+        use std::sync::atomic::AtomicUsize;
+        let signals = Arc::new(AtomicUsize::new(0));
+        let observed = signals.clone();
+        let wake = FrameWake::new(move || { observed.fetch_add(1, Ordering::Relaxed); });
+        for _ in 0..100 { wake.post(); }
+        assert_eq!(signals.load(Ordering::Relaxed), 1);
+        wake.ready();
+        wake.post();
+        assert_eq!(signals.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn static_720p_payload_over_ten_seconds() -> Result<()> {
+        let (w, h) = (1280, 720);
+        let mut pixels = vec![0; w * h * 3];
+        for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            pixel.copy_from_slice(&[
+                (x / 4 + y / 8) as u8,
+                (x / 5 + y / 3) as u8,
+                if (x / 43 + y / 29).is_multiple_of(2) { 168 } else { 58 },
+            ]);
+        }
+        let mut frame = Frame { jpeg: Vec::new(), x: 120, y: 2500 };
+        jpeg_encoder::Encoder::new(&mut frame.jpeg, Quality::Sharp.profile().jpeg)
+            .encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
+        assert!(frame.jpeg.len() <= MAX_FRAME);
+        let image_bytes = frame.jpeg.len() + 10 * frame.jpeg.len().div_ceil(CHUNK);
+        let at = Instant::now();
+        for (moving, expected_pulses) in [(false, 10), (true, 75)] {
+            let mut adaptive = Adaptive::default();
+            let mut images = 0;
+            let mut pulses = 0;
+            for sample in 0..80 {
+                if moving { frame.x += 1; }
+                match adaptive.update(&frame, at + Duration::from_millis(sample * 125)) {
+                    Update::Image => images += 1,
+                    Update::Cursor => pulses += 1,
+                    Update::None => {}
+                }
+            }
+            assert_eq!((images, pulses), (5, expected_pulses));
+            let after = images * image_bytes + pulses * 9;
+            println!("moving_cursor={moving}: {} -> {after} picture/pulse bytes (80 -> {images} JPEGs, {pulses} pulses)", 80 * image_bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_quality_change_reencodes_static_synthetic_frame() -> Result<()> {
         let target = screen::Target::resolve("")?;
         let (tx, rx) = bounded(2);
-        let sender = Sender::start(1, tx, target.clone());
+        let sender = Sender::start(1, tx, target.clone(), true);
         let mut decoder = Decoder::default();
         let mut previous = Vec::new();
         for quality in [
@@ -223,7 +383,11 @@ mod tests {
             }
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                if let Some(frame) = decoder.push(rx.recv_deadline(deadline)?)? {
+                let msg = rx.recv_deadline(deadline)?;
+                if matches!(msg, Msg::FramePulse { .. }) {
+                    continue;
+                }
+                if let Some(frame) = decoder.push(msg)? {
                     if frame.jpeg == expected {
                         break;
                     }

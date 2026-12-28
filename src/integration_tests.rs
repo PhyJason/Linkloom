@@ -441,6 +441,11 @@ fn remote_desktop_requires_its_own_consent_and_clears_on_stop() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let pair = Pair::start(tmp.path(), relay)?;
         pair.confirm()?;
+        let (posted, frames) = crossbeam_channel::bounded(1);
+        let wake = Arc::new(crate::video::FrameWake::new(move || {
+            let _ = posted.try_send(());
+        }));
+        pair.a.lock().unwrap().frame_wake = Some(wake.clone());
         let ask = || -> Result<u32> {
             cmd(&pair.a, Cmd::Request("view".into()))?;
             wait(&pair.b, "explicit screen offer", |m| {
@@ -469,8 +474,10 @@ fn remote_desktop_requires_its_own_consent_and_clears_on_stop() -> Result<()> {
             assert_eq!(m.sharing.as_ref().unwrap().phase, "asking");
             assert!(m.frame.is_none());
         }
+        assert!(frames.is_empty());
         cmd(&pair.b, Cmd::Permit(id, true))?;
-        wait(&pair.a, "synthetic frame", |m| m.frame.is_some())?;
+        frames.recv_timeout(Duration::from_secs(5))?;
+        wake.ready();
         {
             let mut m = pair.a.lock().unwrap();
             let f = m.frame.take().unwrap();
@@ -483,7 +490,8 @@ fn remote_desktop_requires_its_own_consent_and_clears_on_stop() -> Result<()> {
             Cmd::ViewInput(id, InputEvent::Point { x: 11, y: 22 }),
         )?;
         cmd(&pair.a, Cmd::ViewInput(id, InputEvent::Release))?;
-        wait(&pair.a, "next synthetic frame", |m| m.frame.is_some())?;
+        frames.recv_timeout(Duration::from_secs(5))?;
+        assert!(pair.a.lock().unwrap().frame.is_some());
         let stopper = if relay { &pair.a } else { &pair.b };
         cmd(stopper, Cmd::Stop(id))?;
         for app in [&pair.a, &pair.b] {
@@ -735,7 +743,19 @@ fn wait_disconnected(app: &Shared, stage: &str) -> Result<()> {
 }
 
 fn open_raw_host(root: &Path, encrypted: bool, negotiate: bool) -> Result<(Shared, Wire)> {
-    use crate::{features::Capabilities, wire::Msg};
+    open_raw_host_with(
+        root,
+        encrypted,
+        negotiate.then(|| crate::features::Capabilities::local(encrypted)),
+    )
+}
+
+fn open_raw_host_with(
+    root: &Path,
+    encrypted: bool,
+    peer_caps: Option<crate::features::Capabilities>,
+) -> Result<(Shared, Wire)> {
+    use crate::wire::Msg;
     let host = Model::new(Config {
         name: "Host".to_owned(),
         dir: root.join("Host"),
@@ -765,13 +785,57 @@ fn open_raw_host(root: &Path, encrypted: bool, negotiate: bool) -> Result<(Share
     wire.send(Msg::Confirm)?;
     wait(&host, "raw peer ready", |m| m.link.phase == "ready")?;
     assert!(matches!(next()?, Msg::Saved(0)));
-    if negotiate {
+    if let Some(caps) = peer_caps {
         wire.send(Msg::Saved(0))?;
         assert!(matches!(next()?, Msg::Capabilities(c) if c.desktop && c.viewer));
-        wire.send(Msg::Capabilities(Capabilities::local(encrypted)))?;
+        wire.send(Msg::Capabilities(caps))?;
         wait(&host, "raw peer negotiated", |m| m.link.extra.caps.viewer)?;
     }
     Ok((host, wire))
+}
+
+#[test]
+fn smart_frames_require_negotiation_and_screen_consent() -> Result<()> {
+    use crate::{features::Capabilities, wire::Msg};
+    let temp = tempfile::tempdir()?;
+    let old_peer: Capabilities = serde_json::from_str(
+        r#"{"chat":true,"shelf":true,"desktop":true,"viewer":true}"#,
+    )?;
+    assert!(!old_peer.frame_pulse);
+    for caps in [old_peer, Capabilities::local(false)] {
+        // Clear files still use the encrypted control/remote-picture path.
+        let (host, wire) = open_raw_host_with(temp.path(), false, Some(caps))?;
+        wire.send(Msg::Control(1, "view".into()))?;
+        wait(&host, "screen consent prompt", |m| m.sharing.as_ref().is_some_and(|s| s.phase == "offer"))?;
+        while let Ok(msg) = wire.rx.recv_timeout(Duration::from_millis(175)) {
+            assert!(matches!(msg, Msg::Ping));
+        }
+        cmd(&host, Cmd::Permit(1, true))?;
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut allowed = false;
+        let mut pictures = 0;
+        loop {
+            match wire.rx.recv_deadline(end)? {
+                Msg::Allow(1) => allowed = true,
+                Msg::Picture { id: 1, last: true, .. } => {
+                    assert!(allowed);
+                    pictures += 1;
+                    if !caps.frame_pulse && pictures == 2 { break; }
+                }
+                Msg::FramePulse { id: 1, x, y, .. } => {
+                    assert!(caps.frame_pulse && allowed && pictures == 1);
+                    assert_eq!((x, y), (123, 456));
+                    break;
+                }
+                Msg::Ping | Msg::Displays(..) | Msg::Picture { id: 1, .. } => {}
+                msg => anyhow::bail!("unexpected share message: {msg:?}"),
+            }
+        }
+        wire.send(Msg::Stop(1))?;
+        wait(&host, "stopped share", |m| m.sharing.is_none() && m.frame.is_none()
+            && m.frame_tag.is_none() && m.frame_cursor.is_none())?;
+    }
+    Ok(())
 }
 
 #[test]

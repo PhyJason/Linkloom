@@ -18,11 +18,18 @@ pub struct Capabilities {
     pub shelf: bool,
     pub desktop: bool,
     pub viewer: bool,
+    pub frame_pulse: bool,
 }
 
 impl Capabilities {
     pub fn local(encrypted: bool) -> Self {
-        Self { chat: true, shelf: encrypted, desktop: cfg!(windows), viewer: true }
+        Self {
+            chat: true,
+            shelf: encrypted,
+            desktop: cfg!(windows),
+            viewer: true,
+            frame_pulse: cfg!(windows),
+        }
     }
 }
 

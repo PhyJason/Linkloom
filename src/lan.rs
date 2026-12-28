@@ -92,6 +92,67 @@ fn adapters() -> Vec<Adapter> {
     });
     list
 }
+
+#[cfg(windows)]
+pub(crate) fn wake_packet(mac: &str) -> Result<[u8; 102]> {
+    const ERROR: &str = "请输入目标设备网卡的 48 位单播 MAC，例如 02:11:22:33:44:55";
+    let mac = mac.trim().as_bytes();
+    let mut bytes = [0; 6];
+    let separator = if mac.len() == 17 { Some(mac[2]) } else { None };
+    ensure!(mac.len() == 12 || matches!(separator, Some(b':' | b'-')), ERROR);
+    let stride = if separator.is_some() { 3 } else { 2 };
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let at = i * stride;
+        let pair = &mac[at..at + 2];
+        ensure!(
+            pair.iter().all(u8::is_ascii_hexdigit)
+                && (i == 5 || separator.is_none() || Some(mac[at + 2]) == separator),
+            ERROR
+        );
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    ensure!(bytes != [0; 6] && bytes[0] & 1 == 0, ERROR);
+    let mut packet = [255; 102];
+    for block in packet[6..].as_chunks_mut::<6>().0 {
+        *block = bytes;
+    }
+    Ok(packet)
+}
+
+#[cfg(windows)]
+fn wake_route(ifaces: &[Adapter], target: Ipv4Addr) -> Result<(Ipv4Addr, Ipv4Addr)> {
+    ensure!(
+        internal(target) && !target.is_loopback() && !ifaces.iter().any(|a| a.ip == target),
+        "只可唤醒同一局域网内的另一台设备"
+    );
+    let host = u32::from(target);
+    let mut routes = ifaces.iter().filter_map(|adapter| {
+        let broadcast = adapter.beacon?;
+        let network = u32::from(adapter.ip) & adapter.mask;
+        (host & adapter.mask == network).then_some((adapter, broadcast, network))
+    });
+    let route = routes.clone().max_by_key(|(adapter, _, _)| adapter.mask.count_ones());
+    let (adapter, broadcast, network) = route.ok_or_else(|| {
+        anyhow::anyhow!("目标不在可广播的本机网段；请连接到同一局域网，不走中继或虚拟网卡")
+    })?;
+    ensure!(host != network && target != broadcast, "不能使用网段或广播地址作为设备地址");
+    ensure!(
+        !routes.any(|(other, _, _)| other.mask == adapter.mask && other.ip != adapter.ip),
+        "此地址匹配多个本机网卡，请只保留目标所在的同网段连接后再试"
+    );
+    Ok((adapter.ip, broadcast))
+}
+
+#[cfg(windows)]
+pub(crate) fn wake(target: Ipv4Addr, packet: &[u8; 102]) -> Result<()> {
+    let (local, broadcast) = wake_route(&adapters(), target)?;
+    let udp = UdpSocket::bind((local, 0))?;
+    udp.set_broadcast(true)?;
+    udp.set_ttl(1)?;
+    ensure!(udp.send_to(packet, (broadcast, 9))? == packet.len(), "唤醒包未完整发送");
+    Ok(())
+}
+
 fn announce(ifaces: &[Adapter], name: &str) -> Result<()> {
     let bytes = format!("{BEACON}{name}");
     let mut failed = false;
@@ -244,5 +305,45 @@ mod tests {
             assert!(!internal(addr.parse().unwrap()));
         }
         assert_eq!(route("ZeroTier One [abc]", Ipv4Addr::LOCALHOST), "ZeroTier");
+    }
+
+    #[test]
+    fn wake_packet_is_exact_and_only_accepts_unicast_mac() {
+        let expected = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        for value in ["02:11:22:33:44:55", "02-11-22-33-44-55", "021122334455"] {
+            let actual = wake_packet(value).unwrap();
+            assert_eq!(&actual[..6], [0xff; 6]);
+            let (copies, tail) = actual[6..].as_chunks::<6>();
+            assert_eq!(copies.len(), 16);
+            assert!(tail.is_empty() && copies.iter().all(|mac| *mac == expected));
+        }
+        for invalid in ["", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:11:22:33:44:55",
+            "02-11:22-33-44-55", "0:11:22:33:44:55", "02:１1:22:33:44:55", "02:11:22:33:44:gp"] {
+            assert!(wake_packet(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn wake_route_is_single_local_broadcast_never_an_overlay() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let make = |local: &str, broadcast: Option<&str>, mask| Adapter {
+            nic: Nic { name: String::new(), ip: local.into(), route: String::new() },
+            ip: ip(local), mask, beacon: broadcast.map(ip),
+        };
+        let ifaces = [
+            make("10.1.2.3", Some("10.255.255.255"), 0xff00_0000),
+            make("10.4.5.6", Some("10.4.5.255"), 0xffff_ff00),
+            make("192.168.1.2", Some("192.168.1.255"), 0xffff_ff00),
+            make("100.100.30.1", None, 0xffff_ff00),
+        ];
+        assert_eq!(wake_route(&ifaces, ip("10.4.5.7")).unwrap(), (ip("10.4.5.6"), ip("10.4.5.255")));
+        for denied in ["10.4.5.6", "10.4.5.0", "10.4.5.255", "192.168.1.0", "192.168.1.255", "192.168.2.6", "100.100.30.2", "1.1.1.1", "127.0.0.2"] {
+            assert!(wake_route(&ifaces, ip(denied)).is_err(), "{denied}");
+        }
+        let ambiguous = [
+            make("192.168.1.2", Some("192.168.1.255"), 0xffff_ff00),
+            make("192.168.1.3", Some("192.168.1.255"), 0xffff_ff00),
+        ];
+        assert!(wake_route(&ambiguous, ip("192.168.1.5")).is_err());
     }
 }

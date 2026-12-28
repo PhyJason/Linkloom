@@ -15,7 +15,7 @@ const read = (name, base) => base
 const html = base => read('index.html', base)
   .replace('/*STYLE*/', () => read('style.css', base))
   .replace('<!--ILLUSTRATION-->', () => read('art.svg', base))
-  .replace('/*APP*/', () => 'window.ipc={postMessage(){}};'+read('app.js', base));
+  .replace('/*APP*/', () => 'window.testIpc=[];window.ipc={postMessage(s){window.testIpc.push(s)}};'+read('app.js', base));
 const files = Array.from({length:64}, (_,i) => ({name:`样本文件 ${i+1}.zip`, size:1024*1024}));
 const total = files.length*files[0].size;
 const job = id => ({id,items:files,total,done:0,start:Date.now()-2000,phase:'active'});
@@ -165,13 +165,45 @@ async function main(){
     await current.evaluate(fixture=>{window.sync(fixture);window.frame(7,88)},fixture);
     assert.equal(await current.locator('#viewer').count(),0);
     assert.equal(frameRequests,3);
+    await current.evaluate(fixture=>{
+      const snapshot=structuredClone(fixture);
+      snapshot.link={phase:''};
+      snapshot.incoming=snapshot.outgoing=null;
+      snapshot.book={entries:[
+        {id:1,alias:'书房主机',tag:'家里',target:{kind:'lan',ip:'192.168.1.19'}},
+        {id:2,alias:'工作站',tag:'工作室',target:{kind:'relay',device_id:'876543219',server:'example.com:47831'}},
+        {id:3,alias:'笔记本',tag:'家里',target:{kind:'lan',ip:'192.168.1.20'}},
+        {id:4,alias:'备用',tag:'',target:{kind:'lan',ip:'192.168.1.21'}}
+      ]};
+      window.sync(snapshot);go('book')
+    },fixture);
+    assert.equal(await current.locator('.bookGroup:visible').count(),3);
+    await current.locator('#bookGroup').selectOption('g:家里');
+    assert.equal(await current.locator('.bookRow:visible').count(),2);
+    await current.locator('#bookSearch').fill('笔记本');
+    assert.equal(await current.locator('.bookRow:visible').count(),1);
+    await current.locator('#bookSearch').fill('876543219');
+    assert.equal(await current.locator('#bookNoMatch').isVisible(),true);
+    await current.locator('#bookSearch').fill('');
+    await shot(current,'groups-dark-narrow');
+    await current.locator('[data-op=bookWakeOpen][data-id="1"]').click();
+    await current.locator('#wakeMac').fill('bad');
+    await current.locator('[data-op=bookWake]').click();
+    assert.equal(await current.evaluate(()=>window.testIpc.some(raw=>raw.includes('"bookWake"'))),false);
+    await current.locator('#wakeMac').fill('02:11:22:33:44:55');
+    await shot(current,'wake-dialog');
+    await current.locator('[data-op=bookWake]').click();
+    const wake=await current.evaluate(()=>JSON.parse(window.testIpc.at(-1)));
+    assert.deepEqual(wake,{op:'bookWake',sid:7,id:1,value:'02:11:22:33:44:55'});
+    await current.locator('#bookGroup').selectOption('g:工作室');
+    assert.equal(await current.locator('.bookRow:visible [data-op=bookWakeOpen]').count(),0);
     assert.deepEqual(errors,[]);
     const bytesA=Buffer.byteLength(`window.sync(${JSON.stringify(fixture)})`);
     const bytesB=Buffer.byteLength('window.syncProgress(7,[[11,33554432],[14,16777216]])');
     console.log(JSON.stringify({ref,batch:'120 ticks, median of 7 batches (JS/DOM only)',
       baseMs,updatedMs,speedup:baseMs/updatedMs,bytesA,bytesB,
       frameRequests,jpegBodies,
-      checks:'meter updates, focus/caret/scroll, motion, reduced motion, bounded JPEG, identical reuse, changed JPEG, stop'},null,2));
+      checks:'meter updates, focus/caret/scroll, motion, reduced motion, bounded JPEG, identical reuse, changed JPEG, stop, groups, local wake dialog IPC'},null,2));
   }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

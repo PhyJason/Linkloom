@@ -3,11 +3,13 @@
 # -Abi optionally builds a smaller device-specific APK; default includes all three ABIs.
 # Default is a smaller download (DEFLATE; Android extracts native libraries at install).
 # -UncompressedNative keeps the native libraries directly mappable from the APK.
+# -Preview writes to a separate filename; never replaces a versioned release APK.
 param(
     [switch]$SkipRust,
     [ValidateSet('universal','arm64-v8a','armeabi-v7a','x86_64')]
     [string]$Abi = 'universal',
-    [switch]$UncompressedNative
+    [switch]$UncompressedNative,
+    [switch]$Preview
 )
 $ErrorActionPreference = 'Stop'
 
@@ -28,7 +30,8 @@ $work = Join-Path $PSScriptRoot ("build\" + [guid]::NewGuid().ToString('N'))
 $dist = "$root\dist"
 $abiSuffix = if ($Abi -eq 'universal') { '' } else { '-' + $Abi.ToLowerInvariant() }
 $packSuffix = if ($UncompressedNative) { '-uncompressed' } else { '' }
-$apk = "$dist\Linkloom-Android-0.7.0$abiSuffix$packSuffix.apk"
+$channelSuffix = if ($Preview) { '-preview' } else { '' }
+$apk = "$dist\Linkloom-Android-0.7.0$abiSuffix$packSuffix$channelSuffix.apk"
 $key = "$root\.qa\android-test.keystore"
 $passwordFile = "$root\.qa\android-test.dpapi"
 $targets = [ordered]@{

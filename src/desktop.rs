@@ -32,6 +32,7 @@ enum Ui {
     Action(String),
     Drop(Vec<PathBuf>),
     Drag(bool),
+    Frame,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -89,6 +90,29 @@ fn add(app: &Shared, paths: Vec<PathBuf>) -> Result<()> {
 }
 fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
     match a.op.as_str() {
+        "bookWake" => {
+            let packet = lan::wake_packet(&a.value)?;
+            let target = {
+                let mut m = app.lock().unwrap();
+                ensure!(
+                    !m.stopped && !m.mini && m.sid == a.sid && m.link.phase.is_empty()
+                        && m.sharing.is_none() && m.unattended_seconds == 0 && !m.book_busy,
+                    "请先断开连接并展开主窗口，再唤醒设备"
+                );
+                let entry = m.book.get(a.id).context("设备已移除，请刷新设备簿")?;
+                let crate::address_book::Target::Lan { ip } = entry.target else {
+                    bail!("中继设备不支持局域网唤醒");
+                };
+                ensure!(
+                    m.last_wake.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)),
+                    "唤醒操作过快，请稍后再试"
+                );
+                m.last_wake = Some(Instant::now());
+                ip
+            };
+            lan::wake(target, &packet)?;
+            app.lock().unwrap().note("已发送局域网唤醒包；设备是否上线需另行确认");
+        }
         "bookSave" | "bookRemove" | "bookReload" => {
             let draft = if a.op == "bookSave" {
                 Some(serde_json::from_str::<crate::address_book::Draft>(&a.value)
@@ -418,42 +442,53 @@ fn ui_response(app: &Shared, req: &Request<Vec<u8>>, html: &str) -> Response<Cow
     };
     // This is a WebView2 resource handler, not a local HTTP server. Consume
     // the latest slot only for the still-authorized viewer, under the same lock.
-    let frame = {
+    let (frame, pulse) = {
         let mut m = app.lock().unwrap();
         if viewing(&m) != Some((sid, id)) {
             return missing();
         }
-        m.frame.take()
+        let frame = m.frame.take();
+        let pulse = if let Some(frame) = &frame {
+            let tag = blake3::hash(&frame.jpeg);
+            m.frame_tag = Some(tag);
+            m.frame_cursor = None;
+            Some((tag, frame.x, frame.y))
+        } else {
+            m.frame_tag.zip(m.frame_cursor.take()).map(|(tag, (x, y))| (tag, x, y))
+        };
+        (frame, pulse)
     };
-    if let Some(frame) = frame {
-        let tag = blake3::hash(&frame.jpeg).to_hex();
-        let response = response
-            .header("X-Linkloom-Jpeg", tag.as_str())
-            .header("X-Linkloom-X", frame.x.to_string())
-            .header("X-Linkloom-Y", frame.y.to_string());
-        // Only the viewer can say what it successfully decoded. Re-send bytes
-        // if the viewer has no image or if any content changed; cursor metadata
-        // and the frame heartbeat are independent of the JPEG.
-        if req
+    if let Some((tag, x, y)) = pulse {
+        let tag = tag.to_hex();
+        let matches = req
             .headers()
             .get("X-Linkloom-Jpeg")
-            .is_some_and(|shown| shown == tag.as_str())
-        {
+            .is_some_and(|shown| shown == tag.as_str());
+        if let Some(frame) = frame.filter(|_| !matches) {
             return response
+                .header("X-Linkloom-Jpeg", tag.as_str())
+                .header("X-Linkloom-X", x.to_string())
+                .header("X-Linkloom-Y", y.to_string())
+                .header("Content-Type", "image/jpeg")
+                .body(Cow::Owned(frame.jpeg))
+                .unwrap();
+        }
+        // A cursor-only update must not keep an older or failed decode alive.
+        // The sender will also refresh the full frame periodically.
+        if matches {
+            return response
+                .header("X-Linkloom-Jpeg", tag.as_str())
+                .header("X-Linkloom-X", x.to_string())
+                .header("X-Linkloom-Y", y.to_string())
                 .status(StatusCode::NO_CONTENT)
                 .body(Cow::Borrowed(&[][..]))
                 .unwrap();
         }
-        response
-            .header("Content-Type", "image/jpeg")
-            .body(Cow::Owned(frame.jpeg))
-            .unwrap()
-    } else {
-        response
-            .status(StatusCode::NO_CONTENT)
-            .body(Cow::Borrowed(&[][..]))
-            .unwrap()
     }
+    response
+        .status(StatusCode::NO_CONTENT)
+        .body(Cow::Borrowed(&[][..]))
+        .unwrap()
 }
 
 fn ui_builder(context: &mut WebContext, app: Shared) -> WebViewBuilder<'_> {
@@ -548,11 +583,18 @@ fn frame_resource_is_private_current_and_consumed_once() -> Result<()> {
     assert_eq!(same.headers()["X-Linkloom-Jpeg"], tag);
     assert_eq!(same.headers()["X-Linkloom-X"], (x + 1).to_string());
     assert!(same.body().is_empty());
-    app.lock().unwrap().frame = Some(crate::screen::capture()?);
     let different_tag = Request::builder()
         .uri(path)
         .header("X-Linkloom-Jpeg", "unrecognized")
         .body(Vec::new())?;
+    app.lock().unwrap().frame_cursor = Some((x + 2, y));
+    assert!(!ui_response(&app, &different_tag, "").headers().contains_key("X-Linkloom-Jpeg"));
+    app.lock().unwrap().frame_cursor = Some((x + 3, y));
+    let cursor = ui_response(&app, &same_frame, "");
+    assert_eq!(cursor.status(), StatusCode::NO_CONTENT);
+    assert_eq!(cursor.headers()["X-Linkloom-X"], (x + 3).to_string());
+    assert!(cursor.body().is_empty());
+    app.lock().unwrap().frame = Some(crate::screen::capture()?);
     assert_eq!(
         ui_response(&app, &different_tag, "").status(),
         StatusCode::OK
@@ -605,6 +647,7 @@ fn native_ui_smoke() -> Result<()> {
             shelf: true,
             desktop: true,
             viewer: true,
+            frame_pulse: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;
@@ -618,8 +661,6 @@ fn native_ui_smoke() -> Result<()> {
         });
         serde_json::to_string(&*m)?
     };
-    let mut identical_frame = Some(crate::screen::capture()?);
-    identical_frame.as_mut().unwrap().x = 42000;
     let viewer_state = {
         let mut m = state.lock().unwrap();
         m.sharing = Some(Sharing {
@@ -711,7 +752,7 @@ fn native_ui_smoke() -> Result<()> {
                 );
                 let _=view.evaluate_script(&script);
             }else if s=="repeat-frame"{
-                state.lock().unwrap().frame=identical_frame.take();
+                state.lock().unwrap().frame_cursor=Some((42000,456));
                 let _=view.evaluate_script("window.__repeatFrame()");
             }else if s=="rendered"{ok=true;}
             else if let Some(msg) = s.strip_prefix("error:") {
@@ -788,6 +829,10 @@ pub fn run() -> Result<()> {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let drag = proxy.clone();
+    let frame_proxy = proxy.clone();
+    let wake = Arc::new(crate::video::FrameWake::new(move || {
+        let _ = frame_proxy.send_event(Ui::Frame);
+    }));
     let window = WindowBuilder::new()
         .with_title("连屿  ·  Linkloom")
         .with_inner_size(LogicalSize::new(1120., 746.))
@@ -802,6 +847,7 @@ pub fn run() -> Result<()> {
         let storage = data_dir();
         m.device_id = load_device_id(&storage)?;
         m.book = crate::address_book::Book::open(storage.join("address-book.json"));
+        m.frame_wake = Some(wake.clone());
     }
     let mut context = WebContext::new(Some(data_dir().join("WebView")));
     let view = ui_builder(&mut context, app.clone())
@@ -885,6 +931,10 @@ pub fn run() -> Result<()> {
                         let _ = view.evaluate_script(&format!("drag({b})"));
                         Ok(())
                     }
+                    Ui::Frame => {
+                        wake.ready();
+                        Ok(())
+                    }
                 };
                 if let Err(e) = result {
                     app.lock().unwrap().note(e.to_string());
@@ -923,9 +973,10 @@ pub fn run() -> Result<()> {
                 serde_json::to_writer(&mut current, &*m).unwrap();
                 let meters = [&m.outgoing, &m.incoming].map(|job| job.as_ref().map(|j| (j.id, j.done)));
                 let sid = m.sid;
-                let frame = viewing(&m).filter(|_| m.frame.is_some());
-                if frame.is_none() {
-                    m.frame = None;
+                let viewer = viewing(&m);
+                let frame = viewer.filter(|_| m.frame.is_some() || m.frame_cursor.is_some());
+                if viewer.is_none() {
+                    m.clear_frame();
                 }
                 drop(m);
                 if notice && !last_notice {

@@ -39,7 +39,7 @@ const sum=items=>sizes(items.reduce((n,f)=>n+f.size,0));
 const titles={files:'文件互传',keys:'键鼠共享',remote:'远程桌面',book:'设备簿',history:'传输记录',settings:'设置',guide:'使用教程'};
 let m,tab='files',panel='',side='right',lastNote=0,timer,dialogKey='',beforeGuide='files';
 const navigation=['files','keys','remote','book','history'];
-let bookDraft,bookPreset,bookSearch='';
+let bookDraft,bookPreset,bookSearch='',bookGroup='';
 let chatDraft='',directDraft='',lastSid=-1,lastChatSig='';
 const chatBad=/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/;
 const unicodeBad=/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -412,7 +412,7 @@ function syncViewerControls(k){
 function remotePage(){
  const k=m.sharing,l=m.link,phone=k?.side==='phone',caps=l.extra?.caps||{};
  if(live(k))return `<section class="remote" id="viewer" data-session="${m.sid}-${k.id}">
- <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
+ <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}${!phone&&caps.frame_pulse?'<span class="badge smartVideo" title="画面不变时优先传光标和心跳，保持原画质量">智能省流</span>':''}<small id="frameState">等待首帧</small></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
  <div class="viewport"><p>等待对方共享画面…</p><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div>
  <div class="row remoteHint">${i(phone?'phone':'keys')}<span>${phone?(k.touch?'左键点按或拖动滑动，可返回桌面打开普通应用。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span></div></section>`;
@@ -688,32 +688,61 @@ function settings(){
 }
 const getBook=id=>m.book?.entries?.find(d=>d.id===Number(id));
 const addressFor=d=>d.target.kind==='lan'?d.target.ip:d.target.server+' · ID '+spaced(d.target.device_id);
+const canWake=d=>d?.target.kind==='lan'&&!m.link.phase&&!m.sharing&&!m.unattended_seconds&&!m.book?.error&&!m.book_busy;
 function bookPage(){
  const error=m.book?.error;
  const entries=m.book?.entries||[];
  const edit=!!m.sharing||!!error;
+ const groups=new Map();
+ for(const d of entries){
+   const tag=d.tag||'';
+   if(!groups.has(tag))groups.set(tag,[]);
+   groups.get(tag).push(d)
+ }
+ const tags=[...groups.keys()].sort((a,b)=>a&&b?a.localeCompare(b,'zh-CN'):Number(!a)-Number(!b));
+ const groupName=tag=>tag||'未分组';
  return `<section class="sheet book">
    ${rowTitle('本机设备簿','book',btn('bookAdd','新建收藏','plus','primary',0,edit))}
-   <p>保存常用设备的地址或设备 ID。使用收藏只预填连接。不保存密码，也不会自动授权远控。</p>
+   <p>用标签给设备分组。使用收藏只预填连接，不保存密码或自动授权远控。</p>
    ${error?`<div class="alert" role="status">${esc(error)} ${btn('bookReload','重新读取','restore','white tiny',0,!!m.sharing)}</div>`:''}
-   <label class="bookSearch">搜索<input id="bookSearch" maxlength="64" autocomplete="off" placeholder="别名、标签、IP 或设备 ID"></label>
-   <div class="bookList">${entries.map(d=>{
+   <div class="bookTools">
+     <label class="bookSearch">搜索<input id="bookSearch" maxlength="64" autocomplete="off" placeholder="别名、标签、IP 或设备 ID"></label>
+     <label class="bookFilter">分组<select id="bookGroup"><option value="">全部设备</option>${tags.map(tag=>`<option value="g:${esc(tag)}">${esc(groupName(tag))} (${groups.get(tag).length})</option>`).join('')}</select></label>
+   </div>
+   <div class="bookList">${tags.map(tag=>`<section class="bookGroup" data-book-group="g:${esc(tag)}">
+     <h3 class="bookHeading"><span>${esc(groupName(tag))}</span><small data-group-count>${groups.get(tag).length} 台</small></h3>
+     ${groups.get(tag).map(d=>{
       const key=[d.alias,d.tag,addressFor(d),d.target.device_id||''].join(' ').toLowerCase();
       return `<article class="bookRow row" data-book-filter="${esc(key)}">
         <span class="square">${i(d.target.kind==='lan'?'pc':'relay')}</span>
         <div class="grow"><b>${esc(d.alias)}</b><small>${esc(addressFor(d))}</small></div>
-        ${d.tag?`<span class="bookTag">${esc(d.tag)}</span>`:''}
-        <div class="buttons">${btn('bookUse','使用','link','primary tiny',d.id,!!m.link.phase)}${btn('bookEdit','编辑','edit','white tiny',d.id,edit)}${btn('bookDelete','移除','','white tiny',d.id,edit)}</div>
+        <div class="buttons">${d.target.kind==='lan'?btn('bookWakeOpen','唤醒','','white tiny',d.id,!canWake(d)):''}${btn('bookUse','使用','link','primary tiny',d.id,!!m.link.phase)}${btn('bookEdit','编辑','edit','white tiny',d.id,edit)}${btn('bookDelete','移除','','white tiny',d.id,edit)}</div>
       </article>`
-    }).join('')||'<div class="bookEmpty">还没有收藏。也可从「附近的设备」直接收藏。</div>'}</div>
+    }).join('')}</section>`).join('')||'<div class="bookEmpty">还没有收藏。也可从「附近的设备」直接收藏。</div>'}</div>
+   <div id="bookNoMatch" class="bookEmpty" role="status" hidden>当前分组没有符合搜索的设备。</div>
  </section>`
 }
 function filterBook(){
  const query=$('bookSearch');
  if(!query)return;
  if(query.value!==bookSearch)query.value=bookSearch;
+ const picker=$('bookGroup');
+ if(!Array.from(picker.options).some(o=>o.value===bookGroup))bookGroup='';
+ if(picker.value!==bookGroup)picker.value=bookGroup;
  const q=bookSearch.trim().toLowerCase();
- for(const row of document.querySelectorAll('[data-book-filter]'))row.hidden=!row.dataset.bookFilter.includes(q)
+ let total=0;
+ for(const group of document.querySelectorAll('[data-book-group]')){
+   const included=!bookGroup||group.dataset.bookGroup===bookGroup;
+   let count=0;
+   for(const row of group.querySelectorAll('[data-book-filter]')){
+     row.hidden=!included||!row.dataset.bookFilter.includes(q);
+     if(!row.hidden)count++
+   }
+   group.hidden=count===0;
+   group.querySelector('[data-group-count]').textContent=count+' 台';
+   total+=count
+ }
+ $('bookNoMatch').hidden=total!==0||!m.book?.entries?.length
 }
 function guide(){
  const lesson=(n,ic,title,steps,action='')=>`<section class="sheet lesson"><div class="row"><span class="square">${i(ic)}</span><h3>${title}</h3><small>0${n}</small></div><ol>${steps.map(step=>`<li>${step}</li>`).join('')}</ol>${action}</section>`;
@@ -805,7 +834,7 @@ function render(){
  put('control',bar+lease);
  put('hero',(warn?`<div class="alert">${esc(warn)}</div>`:'')+connectionFailure()+(tab==='files'?hero():''));
  const activeEl=document.activeElement;
- const keepFocus=activeEl&&['chatInput','directText','bookSearch'].includes(activeEl.id)?{id:activeEl.id,start:activeEl.selectionStart,end:activeEl.selectionEnd,dir:activeEl.selectionDirection}:null;
+ const keepFocus=activeEl&&['chatInput','directText','bookSearch','bookGroup'].includes(activeEl.id)?{id:activeEl.id,start:activeEl.selectionStart,end:activeEl.selectionEnd,dir:activeEl.selectionDirection}:null;
  const prevChat=$('page').querySelector('.chatList');
  const prevChatTop=prevChat?prevChat.scrollTop:null;
  const prevShelf=$('page').querySelector('.shelfList');
@@ -891,6 +920,12 @@ function modal(){
       <label>对方设备 ID<input id="bookRoom" inputmode="numeric" value="${esc(t.device_id||'')}" maxlength="11" placeholder="9 位数字" autocomplete="off"></label></div>
     <small>仅本机保存。不保存实例密钥、临时密码或账号凭据。</small>`;
    actions=btn('close','取消')+btn('bookSave','保存收藏','check','primary')
+ }else if(panel==='bookWake'&&bookDraft&&canWake(getBook(bookDraft.id))){
+   title='局域网唤醒';key='bookWake'+bookDraft.id;
+   body=`<p>向与本机同网段的「${esc(bookDraft.alias)}」（${esc(bookDraft.target.ip)}）发送单次唤醒包。</p>
+   <p>需事先在目标网卡和固件开启 Wake-on-LAN。请填写你获准管理的设备的网卡 MAC；不会保存 MAC，不会自动连接或登录。</p>
+   <label>目标网卡 MAC<input id="wakeMac" maxlength="17" autocomplete="off" spellcheck="false" placeholder="02:11:22:33:44:55"></label>`;
+   actions=btn('close','取消')+btn('bookWake','发送唤醒包','','primary',bookDraft.id)
  }else if(panel==='bookDelete'&&bookDraft&&!m.sharing&&!m.book?.error){
    title='移除设备收藏？';key='bookDelete'+bookDraft.id;
    body=`<p>从本机设备簿移除「${esc(bookDraft.alias)}」。不会删除设备上的任何文件。</p>`;
@@ -1034,6 +1069,21 @@ function act(op,id){
     bookPreset=d.target;
     panel=d.target.kind==='lan'?'manual':'relay';break
   }
+  case 'bookWakeOpen':{
+    const d=getBook(id);
+    if(!canWake(d))return;
+    bookDraft=d;panel='bookWake';break
+  }
+  case 'bookWake':{
+    const d=getBook(id);
+    if(panel!=='bookWake'||bookDraft?.id!==d?.id||bookDraft?.target.ip!==d?.target.ip||!canWake(d))return;
+    const input=$('wakeMac');
+    const value=input.value.trim();
+    if(!/^(?:[0-9a-f]{12}|[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2})$/i.test(value)){
+      toast('请输入目标网卡的 MAC 地址');input.focus();return
+    }
+    send('bookWake',{id:d.id,value});input.value='';bookDraft=null;panel='';break
+  }
   case 'accountOpen':if(!m.link.phase&&!m.account?.user&&!m.account?.busy)panel='accountOpen';break;
   case 'accountLogin':{
     if(panel!=='accountOpen'||m.link.phase)return;
@@ -1176,6 +1226,7 @@ document.addEventListener('click',e=>{
  act(b.dataset.op,b.dataset.id)
 });
 document.addEventListener('change',e=>{
+ if(e.target.id==='bookGroup'){bookGroup=e.target.value;filterBook()}
  if(e.target.id==='bookKind'){
    $('bookLan').hidden=e.target.value!=='lan';
    $('bookRelay').hidden=e.target.value!=='relay';
@@ -1207,6 +1258,7 @@ document.addEventListener('keydown',e=>{
     if(e.target.id==='ip')act('dial');if(e.target.id==='name')act('saveName');if(e.target.id==='accountPassword')act('accountLogin');if(e.target.id==='udpStun')act('udpSet');
     if(e.target.id==='chatInput'){e.preventDefault();act('sendChat')}
     if(e.target.id==='directText'){e.preventDefault();act('sendDirect')}
+    if(e.target.id==='wakeMac'){e.preventDefault();act('bookWake',bookDraft?.id)}
  }
 });
 window.ipc.postMessage("ready");
