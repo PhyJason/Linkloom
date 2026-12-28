@@ -1,17 +1,23 @@
 //! One explicitly approved display, in memory only. No audio or history.
 //! Bounded queues apply backpressure; the WebView consumes only the newest frame.
+#[path = "video_queue.rs"]
+mod queue;
+pub(crate) use queue::{mailbox, MediaRx, MediaTx, Part, Stream};
+#[cfg(all(test, windows))]
+use queue::FRAGMENT;
 #[cfg(windows)]
 use crate::screen;
 use crate::wire::Msg;
 use anyhow::{ensure, Result};
-use crossbeam_channel::Sender as Queue;
 #[cfg(windows)]
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+#[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use std::{sync::Mutex, thread, time::Instant};
@@ -134,70 +140,31 @@ impl FrameWake {
 }
 
 pub(crate) const MAX_FRAME: usize = 400 * 1024;
-const CHUNK: usize = 60_000;
-pub(crate) fn publish(
-    tx: &Queue<Msg>,
-    stop: &Arc<AtomicBool>,
-    id: u32,
-    frame: &Frame,
-) -> Result<()> {
-    ensure!(
-        !frame.jpeg.is_empty() && frame.jpeg.len() <= MAX_FRAME,
-        "画面尺寸过大"
-    );
-    let chunks = frame.jpeg.chunks(CHUNK);
-    let count = chunks.len();
-    for (i, chunk) in chunks.enumerate() {
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        let part = Msg::Picture {
-            stop: Some(stop.clone()),
-            id,
-            first: i == 0,
-            last: i + 1 == count,
-            x: frame.x,
-            y: frame.y,
-            data: chunk.to_vec(),
-        };
-        tx.send_timeout(part, Duration::from_millis(1800))
-            .map_err(|_| anyhow::anyhow!("画面传输拥堵，请稍后重连"))?;
-    }
-    Ok(())
-}
 #[cfg(windows)]
 pub struct Sender {
-    stop: Arc<AtomicBool>,
+    stream: Arc<Stream>,
     error: Receiver<String>,
     quality: Arc<Mutex<Quality>>,
 }
 #[cfg(windows)]
 impl Sender {
     // Called only after an explicit "view" permission, never for edge/keyboard sharing.
-    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target, smart: bool, quick: bool) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let signal = stop.clone();
+    pub fn start(id: u32, tx: MediaTx, target: screen::Target, smart: bool, quick: bool) -> Self {
+        let stream = Arc::new(Stream::default());
+        let signal = stream.clone();
         let (fail, error) = bounded(1);
         let quality = Arc::new(Mutex::new(Quality::default()));
         let selected = quality.clone();
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             let mut adaptive = Adaptive::default();
-            let mut last_post: Option<Instant> = None;
-            while !signal.load(Ordering::Acquire) {
+            while !signal.stopped() {
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let quality = *selected.lock().unwrap();
-                let congested = quick && tx.len() > 1 && last_post.is_some_and(|at| {
-                    tick.duration_since(at) < Duration::from_millis(750)
-                });
-                let result = if congested {
-                    // Do not capture another full image while old bulk data is
-                    // still queued. Continue enforcing the authorized desktop.
-                    target.validate()
-                } else { capture.capture(&target, quality).and_then(|frame| {
-                    if signal.load(Ordering::Acquire) {
+                let result = capture.capture(&target, quality).and_then(|frame| {
+                    if signal.stopped() {
                         return Ok(());
                     }
                     let update = if smart {
@@ -205,23 +172,12 @@ impl Sender {
                     } else {
                         Update::Image
                     };
-                    if update != Update::None { last_post = Some(tick); }
                     match update {
-                        Update::Image => publish(&tx, &signal, id, &frame),
-                        Update::Cursor => tx
-                            .send_timeout(
-                                Msg::FramePulse {
-                                    stop: Some(signal.clone()),
-                                    id,
-                                    x: frame.x,
-                                    y: frame.y,
-                                },
-                                Duration::from_millis(1800),
-                            )
-                            .map_err(|_| anyhow::anyhow!("画面传输拥堵，请稍后重连")),
+                        Update::Image => tx.frame(&signal, id, frame),
+                        Update::Cursor => tx.pulse(&signal, id, frame.x, frame.y),
                         Update::None => Ok(()),
                     }
-                }) };
+                });
                 if let Err(e) = result {
                     let _ = fail.try_send(e.to_string());
                     break;
@@ -230,7 +186,7 @@ impl Sender {
             }
         });
         Self {
-            stop,
+            stream,
             error,
             quality,
         }
@@ -249,7 +205,7 @@ impl Sender {
 #[cfg(windows)]
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stream.stop();
     }
 }
 #[derive(Default)]
@@ -270,7 +226,6 @@ impl Decoder {
             anyhow::bail!("非画面帧")
         };
         if first {
-            self.bytes.clear();
             ensure!(data.len() <= MAX_FRAME, "画面帧异常");
             self.bytes = data;
         } else {
@@ -278,6 +233,14 @@ impl Decoder {
                 !self.bytes.is_empty() && data.len() <= MAX_FRAME - self.bytes.len(),
                 "画面帧异常"
             );
+            let needed = self.bytes.len() + data.len();
+            let capacity = self.bytes.capacity();
+            if needed > capacity {
+                // Keep amortized growth without jumping from 384 to 768 KiB
+                // when assembling the last short fragment of a 400 KiB image.
+                let wanted = (capacity * 2).max(needed).min(MAX_FRAME);
+                self.bytes.reserve_exact(wanted - self.bytes.len());
+            }
             self.bytes.extend_from_slice(&data);
         }
         if !last {
@@ -299,6 +262,16 @@ mod tests {
     use crate::wire::Wire;
     #[cfg(windows)]
     use std::net::{TcpListener, TcpStream};
+
+    #[cfg(windows)]
+    fn pair(encrypted: bool) -> Result<(Wire, Wire)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let peer =
+            thread::spawn(move || Wire::connect(listener.accept().unwrap().0, false, encrypted));
+        let a = Wire::connect(TcpStream::connect(addr)?, true, encrypted)?;
+        Ok((a, peer.join().unwrap()?))
+    }
 
     #[cfg(windows)]
     #[test]
@@ -386,7 +359,7 @@ mod tests {
         jpeg_encoder::Encoder::new(&mut frame.jpeg, Quality::Sharp.profile().jpeg)
             .encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
         assert!(frame.jpeg.len() <= MAX_FRAME);
-        let image_bytes = frame.jpeg.len() + 10 * frame.jpeg.len().div_ceil(CHUNK);
+        let image_bytes = frame.jpeg.len() + 10 * frame.jpeg.len().div_ceil(FRAGMENT);
         let at = Instant::now();
         for (moving, expected_pulses) in [(false, 10), (true, 75)] {
             let mut adaptive = Adaptive::default();
@@ -411,8 +384,8 @@ mod tests {
     #[test]
     fn live_quality_change_reencodes_static_synthetic_frame() -> Result<()> {
         let target = screen::Target::resolve("")?;
-        let (tx, rx) = bounded(2);
-        let sender = Sender::start(1, tx, target.clone(), true, false);
+        let (a, b) = pair(true)?;
+        let sender = Sender::start(1, a.video.clone(), target.clone(), true, false);
         let mut decoder = Decoder::default();
         let mut previous = Vec::new();
         for quality in [
@@ -430,7 +403,7 @@ mod tests {
             }
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let msg = rx.recv_deadline(deadline)?;
+                let msg = b.rx.recv_deadline(deadline)?;
                 if matches!(msg, Msg::FramePulse { .. }) {
                     continue;
                 }
@@ -450,12 +423,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn synthetic_video_over_clear_file_profile() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let second =
-            thread::spawn(move || Wire::connect(listener.accept().unwrap().0, false, false));
-        let a = Wire::connect(TcpStream::connect(addr)?, true, false)?;
-        let b = second.join().unwrap()?;
+        let (a, b) = pair(false)?;
         let mut jpeg = vec![];
         let pixels = (0..800 * 480 * 3usize)
             .map(|n| ((n * n.wrapping_add(521)) % 251) as u8)
@@ -466,18 +434,19 @@ mod tests {
             480,
             jpeg_encoder::ColorType::Rgb,
         )?;
-        assert!(jpeg.len() > CHUNK);
+        assert!(jpeg.len() > FRAGMENT);
+        let expected = jpeg.clone();
         let sample = Frame {
             jpeg,
             x: 1000,
             y: 2000,
         };
-        publish(&a.tx, &Arc::default(), 42, &sample)?;
+        a.video.frame(&Arc::default(), 42, sample)?;
         let mut decoder = Decoder::default();
         loop {
             let msg = b.rx.recv_timeout(Duration::from_secs(4))?;
             if let Some(f) = decoder.push(msg)? {
-                assert_eq!(f.jpeg, sample.jpeg);
+                assert_eq!(f.jpeg, expected);
                 assert_eq!((f.x, f.y), (1000, 2000));
                 return Ok(());
             }
@@ -486,7 +455,6 @@ mod tests {
     #[test]
     fn rejects_orphan_and_oversized_messages() {
         let part = |first: bool, n: usize| Msg::Picture {
-            stop: None,
             id: 1,
             first,
             last: false,
@@ -497,5 +465,35 @@ mod tests {
         let mut dec = Decoder::default();
         assert!(dec.push(part(false, 10)).is_err());
         assert!(dec.push(part(true, MAX_FRAME + 1)).is_err());
+    }
+
+    #[test]
+    fn reassembly_does_not_double_past_the_frame_budget() -> Result<()> {
+        let mut jpeg = vec![99; MAX_FRAME];
+        jpeg[..3].copy_from_slice(&[255, 216, 255]);
+        jpeg[MAX_FRAME - 2..].copy_from_slice(&[255, 217]);
+        let chunks = jpeg.chunks(queue::FRAGMENT);
+        let count = chunks.len();
+        let mut decoder = Decoder::default();
+        for (i, data) in chunks.enumerate() {
+            let frame = decoder.push(Msg::Picture {
+                id: 1,
+                first: i == 0,
+                last: i == count - 1,
+                x: 11,
+                y: 22,
+                data: data.to_vec(),
+            })?;
+            if i == count - 1 {
+                let frame = frame.unwrap();
+                assert_eq!(frame.jpeg, jpeg);
+                assert_eq!((frame.x, frame.y), (11, 22));
+                assert!(frame.jpeg.capacity() <= MAX_FRAME);
+            } else {
+                assert!(frame.is_none());
+                assert!(decoder.bytes.capacity() <= MAX_FRAME);
+            }
+        }
+        Ok(())
     }
 }

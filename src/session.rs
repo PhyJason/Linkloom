@@ -523,7 +523,7 @@ pub(crate) fn run_session(
                         }
                     }
                     #[cfg(windows)]
-                    Msg::FramePulse { id, x, y, .. } if negotiated => {
+                    Msg::FramePulse { id, x, y } if negotiated => {
                         if kvm.id == Some(id) && kvm.viewing {
                             let mut m = app.lock().unwrap();
                             if m.link.extra.caps.frame_pulse && !m.mini && m.sharing.as_ref()
@@ -543,7 +543,7 @@ pub(crate) fn run_session(
                         }
                     }
                     #[cfg(target_os="android")]
-                    Msg::FramePulse { id, x, y, .. } if negotiated => {
+                    Msg::FramePulse { id, x, y } if negotiated => {
                         if kvm.id == Some(id) && kvm.viewing {
                             let mut m = app.lock().unwrap();
                             if m.link.extra.caps.frame_pulse && m.sharing.as_ref()
@@ -1152,7 +1152,7 @@ impl Kvm {
                 let m = app.lock().unwrap();
                 (m.link.extra.caps.frame_pulse, m.link.quick_video())
             };
-            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen, smart, quick));
+            self.sender = Some(crate::video::Sender::start(id, w.video.clone(), screen, smart, quick));
         }
         Ok(())
     }

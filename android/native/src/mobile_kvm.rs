@@ -2,15 +2,12 @@
 use crate::{
     input::InputEvent,
     model::{Shared, Sharing},
-    video::{self, Decoder},
+    video::{Decoder, Stream},
     wire::{Gesture, Msg, Wire},
 };
 use anyhow::Result;
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,14 +17,13 @@ pub(crate) struct Kvm {
     pub(crate) viewing: bool,
     pub(crate) decoder: Decoder,
     deadline: Option<Instant>,
-    projection: Option<Arc<AtomicBool>>,
-    last_frame: Option<Instant>,
+    projection: Option<Arc<Stream>>,
 }
 
 impl Drop for Kvm {
     fn drop(&mut self) {
-        if let Some(stop) = self.projection.take() {
-            stop.store(true, Ordering::Release);
+        if let Some(stream) = self.projection.take() {
+            stream.stop();
         }
     }
 }
@@ -139,9 +135,10 @@ impl Kvm {
     }
     fn input(&self, app: &Shared, id: u32, g: crate::wire::PhoneInput) {
         if self.id != Some(id)
-            || self.projection.is_none()
             || !self
-                .last_frame
+                .projection
+                .as_ref()
+                .and_then(|stream| stream.last_written())
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
         {
             return;
@@ -160,18 +157,18 @@ impl Kvm {
     }
     pub(crate) fn poll(&mut self, app: &Shared, w: &Wire) -> Result<()> {
         let Some(id) = self.id else { return Ok(()) };
+        if let Some(written) = self.projection.as_ref().and_then(|s| s.last_written()) {
+            self.deadline = Some(written + Duration::from_secs(12));
+        }
         if self.expired() {
             self.stop(app, w, id, true)?;
             app.lock().unwrap().note("遥控请求超时或投屏已中断");
-        } else if let Some(stop) = &self.projection {
-            if !w.tx.is_empty() {
-                return Ok(());
-            }
+        } else if let Some(stream) = &self.projection {
             let frame = app.lock().unwrap().frame.take();
             if let Some(f) = frame {
-                video::publish(&w.tx, stop, id, &f)?;
-                self.last_frame = Some(Instant::now());
-                self.deadline = Some(Instant::now() + Duration::from_secs(12));
+                // Only hand ownership to the writer. A congested upload can
+                // never block polling, receiving Stop, or expiring a gesture.
+                w.video.frame(stream, id, f)?;
             }
         }
         Ok(())

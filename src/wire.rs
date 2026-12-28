@@ -1,8 +1,8 @@
 //! Noise protects control, input, text, names and final file digests in BOTH modes.
 //! Only bulk file chunks can use the explicitly negotiated direct clear channel.
-use crate::{files::Item, input::InputEvent};
+use crate::{files::Item, input::InputEvent, video};
 use anyhow::{ensure, Context, Result};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -76,8 +76,6 @@ pub enum Msg {
     // Screen fragments always go through Noise, including on clear file links.
     #[serde(skip)]
     Picture {
-        // A local cancellation flag only; never part of the on-wire format.
-        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
         id: u32,
         first: bool,
         last: bool,
@@ -85,10 +83,9 @@ pub enum Msg {
         y: u16,
         data: Vec<u8>,
     },
-    // Ordered behind the most recent JPEG in the bulk queue. No image bytes.
+    // Ordered behind the most recent JPEG. No image bytes.
     #[serde(skip)]
     FramePulse {
-        stop: Option<Arc<std::sync::atomic::AtomicBool>>,
         id: u32,
         x: u16,
         y: u16,
@@ -108,29 +105,24 @@ fn encode(msg: &Msg, mut dst: &mut [u8]) -> Result<usize> {
         dst.write_all(&[0])?;
         dst.write_all(&id.to_be_bytes())?;
         dst.write_all(bytes)?;
-    } else if let Msg::Picture {
-        id,
-        first,
-        last,
-        x,
-        y,
-        data,
-        ..
-    } = msg
-    {
-        ensure!((1..=60000).contains(&data.len()), "画面分块过大");
-        dst.write_all(&[2, u8::from(*first) | (u8::from(*last) << 1)])?;
-        dst.write_all(&id.to_be_bytes())?;
-        dst.write_all(&x.to_be_bytes())?;
-        dst.write_all(&y.to_be_bytes())?;
-        dst.write_all(data)?;
-    } else if let Msg::FramePulse { id, x, y, .. } = msg {
-        dst.write_all(&[3])?;
-        dst.write_all(&id.to_be_bytes())?;
-        dst.write_all(&x.to_be_bytes())?;
-        dst.write_all(&y.to_be_bytes())?;
     } else {
         serde_json::to_writer(&mut dst, msg)?;
+    }
+    Ok(size - dst.len())
+}
+fn encode_video(part: video::Part<'_>, mut dst: &mut [u8]) -> Result<usize> {
+    let size = dst.len();
+    if let Some(image) = &part.image {
+        ensure!((1..=60000).contains(&image.bytes.len()), "画面分块过大");
+        dst.write_all(&[2, u8::from(image.first) | (u8::from(image.last) << 1)])?;
+    } else {
+        dst.write_all(&[3])?;
+    }
+    dst.write_all(&part.id.to_be_bytes())?;
+    dst.write_all(&part.x.to_be_bytes())?;
+    dst.write_all(&part.y.to_be_bytes())?;
+    if let Some(image) = part.image {
+        dst.write_all(image.bytes)?;
     }
     Ok(size - dst.len())
 }
@@ -144,7 +136,6 @@ fn decode(b: &[u8]) -> Result<Msg> {
     } else if b.first() == Some(&2) {
         ensure!((11..=60010).contains(&b.len()) && b[1] <= 3, "画面片段错误");
         Ok(Msg::Picture {
-            stop: None,
             id: u32::from_be_bytes(b[2..6].try_into()?),
             first: b[1] & 1 != 0,
             last: b[1] & 2 != 0,
@@ -155,7 +146,6 @@ fn decode(b: &[u8]) -> Result<Msg> {
     } else if b.first() == Some(&3) {
         ensure!(b.len() == 9, "画面心跳长度无效");
         Ok(Msg::FramePulse {
-            stop: None,
             id: u32::from_be_bytes(b[1..5].try_into()?),
             x: u16::from_be_bytes(b[5..7].try_into()?),
             y: u16::from_be_bytes(b[7..9].try_into()?),
@@ -201,9 +191,55 @@ pub struct Wire {
     pub code: String,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
+    pub(crate) video: video::MediaTx,
     control: Sender<Msg>,
     close: Arc<dyn Fn() + Send + Sync>,
 }
+
+enum Work {
+    Message(Msg),
+    Video,
+}
+
+struct WriteQueues {
+    control: Receiver<Msg>,
+    bulk: Receiver<Msg>,
+    video: video::MediaRx,
+    file_turn: bool,
+}
+
+impl WriteQueues {
+    fn next(&mut self) -> Result<Work> {
+        loop {
+            match self.control.try_recv() {
+                Ok(msg) => return Ok(Work::Message(msg)),
+                Err(TryRecvError::Disconnected) => anyhow::bail!("控制通道已关闭"),
+                Err(TryRecvError::Empty) => {}
+            }
+            // Files retain FIFO order. When both lanes are busy, send one
+            // fragment from each before taking another turn; never delay Stop.
+            if self.file_turn {
+                if let Ok(msg) = self.bulk.try_recv() {
+                    self.file_turn = false;
+                    return Ok(Work::Message(msg));
+                }
+            }
+            if self.video.ready() {
+                self.file_turn = true;
+                return Ok(Work::Video);
+            }
+            crossbeam_channel::select_biased! {
+                recv(self.control) -> m => return Ok(Work::Message(m?)),
+                recv(self.bulk) -> m => {
+                    self.file_turn = false;
+                    return Ok(Work::Message(m?));
+                }
+                recv(self.video.wake) -> wake => { wake?; }
+            }
+        }
+    }
+}
+
 impl Drop for Wire {
     fn drop(&mut self) {
         (self.close)();
@@ -300,44 +336,51 @@ impl Wire {
         let (tx, outgoing) = bounded(8);
         let (control, priority) = bounded(64);
         let (incoming, rx) = bounded(12);
+        let (video, media) = video::mailbox();
         let close_writer = close.clone();
         let close_reader = close.clone();
         thread::spawn(move || {
-            let mut run = || -> Result<()> {
+            let run = || -> Result<()> {
                 let mut b = Zeroizing::new(vec![0; 65537]);
                 let mut plain = Zeroizing::new(vec![0; 65535]);
+                let mut queues = WriteQueues {
+                    control: priority,
+                    bulk: outgoing,
+                    video: media,
+                    file_turn: false,
+                };
                 loop {
-                    // Keep control traffic responsive even with a saturated upload.
-                    // Chunk and End always share the same ordered bulk queue.
-                    let msg = crossbeam_channel::select_biased! {
-                        recv(priority) -> m => m?,
-                        recv(outgoing) -> m => m?,
-                    };
-                    if let Msg::Flush(done) = msg {
-                        let _ = done.try_send(());
-                        continue;
-                    }
-                    if matches!(&msg, Msg::Picture{stop: Some(s), ..} | Msg::FramePulse{stop: Some(s), ..}
-                        if s.load(std::sync::atomic::Ordering::Acquire))
-                    {
-                        continue;
-                    }
-                    let direct = !encrypted && matches!(msg, Msg::Chunk(..));
-                    if direct {
-                        let n = encode(&msg, &mut b[2..])?;
-                        write_frame(&mut wr, &mut b, n)?;
-                    } else {
-                        let size = encode(&msg, &mut plain)?;
-                        b[2] = 1;
-                        let result = enc
-                            .lock()
-                            .unwrap()
-                            .write_message(&plain[..size], &mut b[3..]);
-                        if has_pairing_secret(&msg) {
-                            plain[..size].zeroize();
+                    let (size, secret, media) = match queues.next()? {
+                        Work::Message(Msg::Flush(done)) => {
+                            let _ = done.try_send(());
+                            continue;
                         }
-                        let n = result?;
-                        write_frame(&mut wr, &mut b, n + 1)?;
+                        Work::Message(msg @ Msg::Chunk(..)) if !encrypted => {
+                            let n = encode(&msg, &mut b[2..])?;
+                            write_frame(&mut wr, &mut b, n)?;
+                            continue;
+                        }
+                        Work::Message(msg) => (
+                            encode(&msg, &mut plain)?,
+                            has_pairing_secret(&msg),
+                            false,
+                        ),
+                        Work::Video => {
+                            let Some(part) = queues.video.part() else { continue };
+                            (encode_video(part, &mut plain)?, false, true)
+                        }
+                    };
+                    b[2] = 1;
+                    let result = enc
+                        .lock()
+                        .unwrap()
+                        .write_message(&plain[..size], &mut b[3..]);
+                    if secret {
+                        plain[..size].zeroize();
+                    }
+                    write_frame(&mut wr, &mut b, result? + 1)?;
+                    if media {
+                        queues.video.written();
                     }
                 }
             };
@@ -372,6 +415,7 @@ impl Wire {
             code,
             tx,
             rx,
+            video,
             close,
             control,
         })
@@ -418,28 +462,59 @@ mod tests {
         let mut bytes = [0xff; 64];
         let n = encode(&Msg::Chunk(0x01020304, vec![7, 8]), &mut bytes)?;
         assert_eq!(&bytes[..n], &[0, 1, 2, 3, 4, 7, 8]);
-        let n = encode(
-            &Msg::Picture {
-                stop: None,
-                id: 3,
-                first: true,
-                last: true,
+        let (tx, mut media) = video::mailbox();
+        let stream = Arc::default();
+        tx.frame(
+            &stream,
+            3,
+            video::Frame {
                 x: 100,
                 y: 257,
-                data: vec![9],
+                jpeg: vec![9],
             },
-            &mut bytes,
         )?;
+        assert!(media.ready());
+        let n = encode_video(media.part().unwrap(), &mut bytes)?;
         assert_eq!(&bytes[..n], &[2, 3, 0, 0, 0, 3, 0, 100, 1, 1, 9]);
-        let n = encode(&Msg::FramePulse { stop: None, id: 3, x: 100, y: 257 }, &mut bytes)?;
+        media.written();
+        tx.pulse(&stream, 3, 100, 257)?;
+        assert!(media.ready());
+        let n = encode_video(media.part().unwrap(), &mut bytes)?;
         assert_eq!(&bytes[..n], &[3, 0, 0, 0, 3, 0, 100, 1, 1]);
-        assert!(matches!(decode(&bytes[..n])?, Msg::FramePulse { stop: None, id: 3, x: 100, y: 257 }));
+        assert!(matches!(decode(&bytes[..n])?, Msg::FramePulse { id: 3, x: 100, y: 257 }));
         assert!(decode(&bytes[..n-1]).is_err());
         assert!(decode(&bytes[..n+1]).is_err());
         let msg = Msg::Text("hello 连屿".into());
         let n = encode(&msg, &mut bytes)?;
         assert_eq!(&bytes[..n], &serde_json::to_vec(&msg)?);
         assert!(encode(&msg, &mut bytes[..2]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn stop_preempts_media_and_file_tail_stays_fifo() -> Result<()> {
+        let (urgent, control) = bounded(8);
+        let (file, bulk) = bounded(8);
+        let (screen, video) = video::mailbox();
+        let stream = Arc::default();
+        let mut queues = WriteQueues { control, bulk, video, file_turn: false };
+        screen.frame(&stream, 1, video::Frame { jpeg: vec![5; 80_000], x: 0, y: 0 })?;
+        file.send(Msg::Chunk(2, vec![10]))?;
+        file.send(Msg::Chunk(2, vec![20]))?;
+        file.send(Msg::End(2, [30; 32]))?;
+
+        assert!(matches!(queues.next()?, Work::Video));
+        queues.video.written();
+        urgent.send(Msg::Stop(9))?;
+        assert!(matches!(queues.next()?, Work::Message(Msg::Stop(9))));
+        for byte in [10, 20] {
+            assert!(matches!(queues.next()?, Work::Message(Msg::Chunk(2, data)) if data == [byte]));
+            assert!(matches!(queues.next()?, Work::Video));
+            queues.video.written();
+        }
+        assert!(matches!(queues.next()?, Work::Message(Msg::End(2, hash)) if hash == [30; 32]));
+        assert!(matches!(queues.next()?, Work::Video));
+        queues.video.written();
+        assert!(stream.last_written().is_some());
         Ok(())
     }
     #[test]

@@ -2,7 +2,7 @@
 
 **先把 Windows x64 与安卓做稳，再做 iOS。** 0.7.0 已完成本机回环与 Android API 36 模拟器验证；回环和模拟器通过，不等于多机真实局域网/公网及安卓真机硬件已通过验收，这些场景仍需用户实机验证。连屿参考 RustDesk 的产品能力，不兼容它的客户端、服务器、账号或密钥。
 
-远控预览新增 Windows 静止画面省流和接收端主动刷新、Windows/Android 设备分组及 Windows 局域网唤醒；尚未换硬件视频路径。见 [BilldDesk 对照和替换顺序](BILLDDESK-PARITY.md)。
+远控预览新增 Windows 静止画面省流和接收端主动刷新、Windows/Android 设备分组、Windows 局域网唤醒，以及双向串流的最新帧队列与片段优先级；尚未换硬件视频路径。见 [BilldDesk 对照和替换顺序](BILLDDESK-PARITY.md)。
 
 | 功能 | 连屿的状态与边界 | 后续验收 |
 | --- | --- | --- |
