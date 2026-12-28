@@ -447,23 +447,25 @@ fn encode(bgra: &[u8], (w, h): Size, quality: u8) -> Result<Vec<u8>> {
 pub struct EncodeCache {
     quality: Quality,
     size: Size,
-    pixels: Zeroizing<Vec<u8>>,
+    fingerprint: Option<blake3::Hash>,
     jpeg: Zeroizing<Vec<u8>>,
     misses: u8,
     retry: u8,
 }
 
 impl EncodeCache {
-    // Cursor location is separate from JPEG on the wire. Reuse only for
-    // byte-identical pixels from this share, never across permissions.
+    // Cursor location is separate from JPEG on the wire. A full-pixel
+    // fingerprint avoids retaining a second raw screen buffer. Never reuse
+    // the cache across shares, dimensions or quality changes.
     fn encode(&mut self, pixels: &[u8], size: Size) -> Result<Vec<u8>> {
         if self.retry != 0 {
             // Continuous motion: avoid retaining and comparing every frame.
             self.retry -= 1;
             return compress(pixels, size, self.quality);
         }
+        let fingerprint = blake3::hash(pixels);
         if self.size == size && !self.jpeg.is_empty() {
-            if self.pixels.as_slice() == pixels {
+            if self.fingerprint == Some(fingerprint) {
                 self.misses = 0;
                 return Ok(self.jpeg.to_vec());
             }
@@ -480,12 +482,7 @@ impl EncodeCache {
             self.misses = 0;
         }
         let jpeg = compress(pixels, size, self.quality)?;
-        if self.pixels.len() != pixels.len() {
-            // Drop/wipe the previous frame before resizing its allocation.
-            self.pixels = Zeroizing::new(pixels.to_vec());
-        } else {
-            self.pixels.copy_from_slice(pixels);
-        }
+        self.fingerprint = Some(fingerprint);
         self.jpeg = Zeroizing::new(jpeg.clone());
         self.size = size;
         Ok(jpeg)
@@ -767,13 +764,13 @@ mod tests {
         }
         assert_eq!(encoder.retry, 12);
         assert_eq!(encoder.quality, Quality::Sharp);
-        assert!(encoder.pixels.is_empty());
+        assert!(encoder.fingerprint.is_none());
         for left in (0..12).rev() {
             encoder.encode(&[55; 64], (4, 4)).unwrap();
             assert_eq!(encoder.retry, left);
         }
         let expected = encoder.encode(&[55; 64], (4, 4)).unwrap();
-        assert!(!encoder.pixels.is_empty());
+        assert!(encoder.fingerprint.is_some());
         assert_eq!(encoder.encode(&[55; 64], (4, 4)).unwrap(), expected);
     }
     #[test]
@@ -802,6 +799,14 @@ mod tests {
         }
         let other_copy = a.clone();
         const FRAMES: usize = 120;
+        let mut sample = EncodeCache::default();
+        sample.encode(&a, size).unwrap();
+        let retained = sample.jpeg.capacity() + size_of::<Option<blake3::Hash>>();
+        let previous = sample.jpeg.len() + a.len();
+        println!(
+            "retained encoder cache payload (JPEG + raw frame or fingerprint): {previous} -> {retained} bytes ({:.2}x less)",
+            previous as f64 / retained as f64
+        );
         for (label, second) in [("identical", &other_copy), ("changing", &b)] {
             let mut baseline = vec![];
             let mut updated = vec![];

@@ -66,23 +66,43 @@ let theme=preference('theme','auto'),motion=preference('motion','yes')!=='no',se
 if(!Object.hasOwn(themes,theme))theme='auto';
 const systemSkin=()=>darkQuery?.matches?'night':'mint';
 const animated=()=>motion&&!reduceQuery?.matches;
+const finiteMotion=new Map();
+function cancelMotion(){
+ for(const animation of finiteMotion.values())animation.cancel();
+ finiteMotion.clear()
+}
+function animateOnce(el,frames,options){
+ if(!el?.animate||!animated()||document.hidden)return;
+ finiteMotion.get(el)?.cancel();
+ const animation=el.animate(frames,options);
+ finiteMotion.set(el,animation);
+ animation.onfinish=animation.oncancel=()=>{if(finiteMotion.get(el)===animation)finiteMotion.delete(el)}
+}
 function applyLook(){
  const root=document.documentElement;
  root.dataset.skin=theme==='auto'?systemSkin():theme;
  root.dataset.motion=animated()?'yes':'no';
+ if(!animated())cancelMotion()
 }
 applyLook();
 for(const q of [darkQuery,reduceQuery])q?.addEventListener('change',()=>{
  applyLook();if(m&&tab==='settings'&&section==='look')render()
 });
-// Animate only explicit page transitions. Never animate a streaming image,
-// rebuild an input panel for an animation or capture the screen in a transition.
-function enterPage(){
+// Stagger a small number of composited layers. Never animate a live surface
+// or capture the old page (it may contain pairing codes or screen content).
+function enterPage(direction=0){
  if(!animated()||m.mini||live(m.sharing))return;
+ const easing='cubic-bezier(.16,.84,.26,1)';
+ animateOnce($('header').querySelector('h1'),[
+  {opacity:.28,translate:direction*13+'px 2px'},{opacity:1,translate:'0 0'}
+ ],{duration:245,easing});
  const elements=document.querySelectorAll('#hero .hero,#hero .quick>.row,#page .grid>.card,#page>.rows>.sheet,#page>.rows>.hero,#page>.sheet,#page .lesson,#page>.preferences>.sheet');
- elements.forEach((el,n)=>el.animate?.([
-  {opacity:0,translate:'0 10px'},{opacity:1,translate:'0 0'}
- ],{duration:365,delay:Math.min(n,5)*45,easing:'cubic-bezier(.16,.8,.3,1)',fill:'backwards'}));
+ for(const [n,el] of Array.from(elements).slice(0,8).entries()){
+  animateOnce(el,[
+   {opacity:.38,translate:direction*9+'px 15px',scale:.987},
+   {opacity:1,translate:'0 0',scale:1}
+  ],{duration:330,delay:Math.min(n,4)*32,easing,fill:'backwards'})
+ }
 }
 function slideDevices(positions){
  if(!positions||!animated()||tab!=='keys')return;
@@ -90,7 +110,7 @@ function slideDevices(positions){
     const a=positions[n],b=d.getBoundingClientRect();
     if(!a||!b.width||!b.height)return;
     const dx=a.x+a.width/2-b.x-b.width/2,dy=a.y+a.height/2-b.y-b.height/2;
-    d.animate?.([
+    animateOnce(d,[
       {translate:dx+'px '+dy+'px',scale:String(a.width/b.width)},
       {translate:'0 0',scale:'1'}
     ],{duration:320,easing:'cubic-bezier(.24,.86,.32,1.12)'})
@@ -111,16 +131,37 @@ function copyText(id){
 }
 const ready=()=>m.link.phase==='ready';
 const lastReceived=()=>m.history.find(x=>!x.sent&&x.result==='完成');
-function toast(s){$('toast').textContent=s;clearTimeout(timer);timer=setTimeout(()=>$('toast').textContent='',3600)}
+function toast(s){
+ const el=$('toast');
+ el.textContent=s;
+ animateOnce(el,[{opacity:0,translate:'0 9px',scale:.97},{opacity:1,translate:'0 0',scale:1}],{duration:245,easing:'cubic-bezier(.18,.84,.24,1)'});
+ clearTimeout(timer);timer=setTimeout(()=>el.textContent='',3600)
+}
 function send(op,data={}){window.ipc.postMessage(JSON.stringify({op,sid:m.sid,...data}))}
 function go(next){
  if(next!=='remote'&&remotePending(m?.sharing))leaveView();
  if(next==='guide'&&tab!=='guide')beforeGuide=tab;
  const changed=tab!==next;
- tab=next;panel='';window.scrollTo(0,0);render();if(changed)enterPage()
+ const from=navigation.indexOf(tab),to=navigation.indexOf(next);
+ if(changed)cancelMotion();
+ tab=next;panel='';window.scrollTo(0,0);render();if(changed)enterPage(from<0||to<0?0:Math.sign(to-from))
 }
 function drag(on){$('drop').classList.toggle('show',on)}
-window.sync=data=>{
+function applyMeter(job,meter){
+ if(!job||!meter||meter[0]!==job.id||meter[1]===job.done)return false;
+ job.done=meter[1];return true
+}
+window.syncProgress=(sid,meters)=>{
+ if(m?.sid!==sid)return;
+ const outgoing=applyMeter(m.outgoing,meters[0]),incoming=applyMeter(m.incoming,meters[1]);
+ if(!outgoing&&!incoming)return;
+ if(m.mini){put('widget',widget());return}
+ if(tab!=='files')return;
+ if(outgoing)paintProgress('sendMeter',m.outgoing);
+ if(incoming)paintProgress('receiveMeter',m.incoming)
+};
+window.sync=(data,meters)=>{
+  if(meters){applyMeter(data.outgoing,meters[0]);applyMeter(data.incoming,meters[1])}
   if(!m && Object.hasOwn(opposite,data.config.side))side=data.config.side;
   if(m && !m.link.phase && data.link.phase)panel='';
   if(m && panel==='clipboard' && (m.sid!==data.sid||data.link.phase!=='ready'||data.clip?.local))panel='';
@@ -131,9 +172,11 @@ window.sync=data=>{
   if(data.link.phase!=='ready'){chatDraft='';directDraft=''}
   if(live(data.sharing)&&!live(m?.sharing)&&!data.mini&&!leaving){tab='remote';panel='';window.scrollTo(0,0)}
   if(live(m?.sharing)&&(!live(data.sharing)||data.mini||data.sid!==m.sid||data.sharing?.id!==m.sharing?.id)){resetView();put('page','')}
-  const first=!m,found=!!m&&!m.link.phase&&!data.link.phase&&data.peers.some(p=>!m.peers.some(prev=>prev.ip===p.ip));
+  const first=!m,connected=m?.link.phase!=='ready'&&data.link.phase==='ready';
+  const found=!!m&&!m.link.phase&&!data.link.phase&&data.peers.some(p=>!m.peers.some(prev=>prev.ip===p.ip));
   m=data;
   if(resized){
+    cancelMotion();
     document.body.classList.toggle('compact',!!m.mini);
     panel='';dialogKey='';put('modal','');drag(false);
     document.querySelector('main').inert=false;document.querySelector('aside').inert=false;
@@ -143,8 +186,9 @@ window.sync=data=>{
   if(m.note[0]!==lastNote){lastNote=m.note[0];if(!m.mini)toast(m.note[1])}
   render();
   if(first||resized)enterPage();
-  else if(found&&animated()&&tab==='files'&&!dialogKey&&!m.mini){
-   document.querySelector('.hub .intro')?.animate?.([{opacity:.45,translate:'-8px 0'},{opacity:1,translate:'0 0'}],{duration:380,easing:'ease-out'})
+  else if((found||connected)&&tab==='files'&&!m.mini){
+   animateOnce(document.querySelector('.hub .intro'),[{opacity:.45,translate:'-8px 0'},{opacity:1,translate:'0 0'}],{duration:320,easing:'ease-out'})
+   animateOnce(document.querySelector('.hub .tag .dot'),[{scale:.7},{scale:1.9,offset:.42},{scale:1}],{duration:400,easing:'ease-out'})
   }
 };
 const art=$('picture').innerHTML;
@@ -178,10 +222,22 @@ function hero(){
  return `<div class="hub"><div class="hero"><div class="intro"><div class="tag ${mode}"><span class="dot"></span>${esc(tag)}</div><h2>${text(title)}</h2><p class="ell selectable">${desc}</p><div class="buttons">${act}</div></div><div class="art">${art}</div></div>${quickActions()}</div>${protection()}`
 }
 const items=(arr,editable=false,disabled=false)=>`<div class="list">${arr.map((f,k)=>`<div class="row item"><span class="square">${i('file')}</span><div class="grow"><b>${text(f.name)}</b><small>${sizes(f.size)}</small></div>${editable?btn('remove','','close','icon',k,disabled):''}</div>`).join('')}</div>`;
-function progress(j){
- const pc=j.total?Math.min(100,j.done/j.total*100):0;
- const speed=sizes(j.done/Math.max(.25,(Date.now()-j.start)/1000));
- return `<div class="task"><div class="space"><b>${Math.floor(pc)}%</b><small>${speed}/s</small></div><div class="progress"><div style="width:${pc}%"></div></div><div class="space"><small>${sizes(j.done)} / ${sizes(j.total)}</small>${btn('cancel','取消','','text',j.id)}</div></div>`
+function progress(j,id,label){
+ return `<div class="task" id="${id}"><div class="space"><b data-pct></b><small data-rate></small></div><div class="progress" role="progressbar" aria-label="${label}" aria-valuenow="0"><div></div></div><div class="space"><small data-bytes></small>${btn('cancel','取消','','text',j.id)}</div></div>`
+}
+function paintProgress(id,j){
+ const task=$(id);
+ if(!task||!j)return;
+ const done=j.done||0,ratio=j.total?Math.min(1,done/j.total):0,percent=Math.floor(ratio*100);
+ const [pct,rate,bar,bytes]=task.parts??=Array.from(task.querySelectorAll('[data-pct],[data-rate],.progress,[data-bytes]'));
+ if(task.ratio!==ratio){
+   task.ratio=ratio;bar.style.setProperty('--fill',ratio);
+   bar.setAttribute('aria-valuenow',percent);pct.textContent=percent+'%'
+ }
+ const speed=sizes(done/Math.max(.25,(Date.now()-j.start)/1000))+'/s';
+ const amount=sizes(done)+' / '+sizes(j.total);
+ if(rate.textContent!==speed)rate.textContent=speed;
+ if(bytes.textContent!==amount)bytes.textContent=amount
 }
 function rowTitle(label,ic,action=''){return `<div class="head"><h3>${i(ic)}${label}</h3>${action}</div>`}
 function clipLabel(){
@@ -230,9 +286,9 @@ function filePage(){
  const out=m.outgoing,q=out?.items||m.queue,r=m.incoming,has=!!q.length,last=lastReceived();
  const ex=m.link.extra||{},caps=ex.caps||{},published=ex.published||0;
  const left=m.packing?`<div class="empty">${fileArt}<b>正在打包文件夹…</b>${btn('unpack','取消打包','','text')}</div>`:has?items(q,!out,!!published):`<div class="dropzone" data-op="pick">${fileArt}<b>拖放文件到这里</b><div class="buttons">${btn('pick','选择文件','','text',0,!!published)}<small>或</small>${btn('folder','添加文件夹','','text',0,!!published)}</div></div>`;
- const shelfBar=ready()&&caps.shelf?(published?`<div class="shelfBar published"><span class="badge">${i('check')} 清单已共享 · 取件需本机逐项确认</span>${btn('publishToggle','撤回共享清单','close','white tiny')}</div>`:`<div class="shelfBar"><span class="fine muted">可共享待发清单，对方只能逐项申请取件</span>${btn('publishToggle','共享待发清单','link','white tiny',0,!has||!!out||m.packing||!!m.sharing||!!m.unattended_seconds)}</div>`):'';
- const actions=out?out.phase==='wait'?btn('cancel','等待接收 · 取消','','white foot',out.id):progress(out):btn(has&&!ready()?'connect':'send',has?(ready()?'发送 '+q.length+' 项 · '+sum(q):'连接设备后发送'):'发送文件','send','primary foot',0,!has||m.packing||!!published||(!ready()&&!!m.link.phase));
- const receive=r?items(r.items)+(r.phase==='active'?progress(r):''):last?`<div class="row received"><span class="badge">${i('check')} 已接收</span>${text(last.peer,'fine muted')}</div>`+items(last.items)+btn('copyLast','复制文件到剪贴板','copy','white foot'):`<div class="empty">${boxArt}<b>暂无接收任务</b><small>接收后，可复制文件并在其他位置粘贴</small></div>`;
+ const shelfBar=ready()&&caps.shelf&&(published||!out&&!m.packing)?(published?`<div class="shelfBar published"><span class="badge">${i('check')} 清单已共享 · 取件需本机逐项确认</span>${btn('publishToggle','撤回共享清单','close','white tiny')}</div>`:`<div class="shelfBar"><span class="fine muted">可共享待发清单，对方只能逐项申请取件</span>${btn('publishToggle','共享待发清单','link','white tiny',0,!has||!!m.sharing||!!m.unattended_seconds)}</div>`):'';
+ const actions=out?out.phase==='wait'?btn('cancel','等待接收 · 取消','','white foot',out.id):progress(out,'sendMeter','发送进度'):btn(has&&!ready()?'connect':'send',has?(ready()?'发送 '+q.length+' 项 · '+sum(q):'连接设备后发送'):'发送文件','send','primary foot',0,!has||m.packing||!!published||(!ready()&&!!m.link.phase));
+ const receive=r?items(r.items)+(r.phase==='active'?progress(r,'receiveMeter','接收进度'):''):last?`<div class="row received"><span class="badge">${i('check')} 已接收</span>${text(last.peer,'fine muted')}</div>`+items(last.items)+btn('copyLast','复制文件到剪贴板','copy','white foot'):`<div class="empty">${boxArt}<b>暂无接收任务</b><small>接收后，可复制文件并在其他位置粘贴</small></div>`;
  const showShelf=ready()&&!!caps.shelf,showChat=ready()&&!!caps.chat;
  const remote=Array.isArray(ex.remote)?ex.remote:[];
  const shelfCard=showShelf?`<article class="card shelfCard">${rowTitle('对方共享文件','folder',ex.waiting?'<span class="badge">等待对方同意发送…</span>':remote.length?`<small class="muted">${remote.length} 项</small>`:'')}${remote.length?`<div class="list shelfList">${remote.map((f,idx)=>`<div class="row item"><span class="square">${i('file')}</span><div class="grow"><b>${text(f.name)}</b><small>${sizes(f.size)}</small></div>${btn('fetchSlot','申请取件','recv','white tiny',idx,!!ex.waiting||!!r)}</div>`).join('')}</div>`:`<div class="empty compactEmpty"><b>对方暂未共享待发清单</b><small>对方共享清单后，可在此逐项申请取件</small></div>`}</article>`:'';
@@ -374,18 +430,24 @@ function remotePage(){
  <p><b>关屏</b>　关闭显示器后，只有 Windows 仍识别选定的屏幕、保持唤醒且已解锁时才能继续。关机或睡眠时无法连接。</p>
  ${screenOption()}`}</section></div>`
 }
-let lastPoint=-Infinity,scheduled=0,frameTimer=0,leaving=false;
+let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,leaving=false;
 const pointQueue=[];
 const focusLive=()=>live(m?.sharing)&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
 const viewerReady=()=>!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
 function inputMsg(event){
  if(!leaving&&live(m?.sharing)&&m.sharing.side==='view')send('viewInput',{id:m.sharing.id,value:JSON.stringify(event)})
 }
+function finishFrame(load){
+ if(!load||frameLoad!==load)return;
+ frameLoad=null;clearTimeout(load.timeout);
+ if(load.url)URL.revokeObjectURL(load.url)
+}
 function resetView(){
  clearTimeout(scheduled);scheduled=0;pointQueue.length=0;
  clearTimeout(frameTimer);
  const img=$('displayFrame');
- if(img)img.onblur=img.onerror=img.onload=null
+ if(frameLoad){frameLoad.abort.abort();finishFrame(frameLoad)}
+ if(img){img.onblur=img.onerror=img.onload=null;img.removeAttribute('src')}
 }
 function releaseView(){
  clearTimeout(scheduled);scheduled=0;pointQueue.length=0;
@@ -431,19 +493,28 @@ function bindViewer(){
  const state=()=>$('frameState').textContent=phone?(m.sharing.touch?'手机触控':'仅查看'):focusLive()?'正在控制':'单击画面控制';
  const stale=()=>{
    if(!img.isConnected)return;
+   img.jpegTag=null;
    img.blur();viewer.classList.remove('loaded');
    viewer.querySelectorAll('[data-op=phoneNav],[data-op=remoteKey],[data-op=sendDirect]').forEach(b=>b.disabled=true);
    $('frameState').textContent='输入已暂停';
    viewer.querySelector('.viewport p').textContent='画面中断，正在等待恢复…'
  };
- img.onerror=stale;
- img.onload=()=>{
-   if(!img.isConnected||!img.naturalHeight)return;
+ img.onerror=()=>{finishFrame(frameLoad);stale()};
+ img.frameSeen=(x,y)=>{
    clearTimeout(frameTimer);frameTimer=setTimeout(stale,5000);
-   img.parentElement.style.setProperty('--ratio',img.naturalWidth/img.naturalHeight);
+   const ratio=img.naturalWidth/img.naturalHeight;
+   if(img.ratio!==ratio){img.ratio=ratio;img.parentElement.style.setProperty('--ratio',ratio)}
+   if(!phone){const pointer=$('cursor');pointer.style.left=(x*100/65535)+'%';pointer.style.top=(y*100/65535)+'%'}
+   if(viewer.classList.contains('loaded'))return;
    viewer.classList.add('loaded');state();
    if(phone&&m.sharing?.touch)viewer.querySelectorAll('[data-op=phoneNav]').forEach(b=>b.disabled=false);
    if(!phone)viewer.querySelectorAll('[data-op=remoteKey],[data-op=sendDirect]').forEach(b=>b.disabled=false)
+ };
+ img.onload=()=>{
+   const load=frameLoad;
+   if(load?.img!==img||load.url!==img.src||!img.isConnected||!img.naturalHeight)return;
+   finishFrame(load);
+   img.jpegTag=load.tag;img.frameSeen(load.x,load.y)
  };
  img.onfocus=state;img.onblur=()=>{releaseView();if(img.isConnected)state()};
  img.oncontextmenu=e=>e.preventDefault();
@@ -509,15 +580,40 @@ function bindViewer(){
  };
  img.onkeydown=key;img.onkeyup=key
 }
-window.frame=(base64,x,y)=>{
+const wantsFrame=(sid,id)=>m?.sid===sid&&m.sharing?.id===id&&live(m.sharing)&&!m.mini&&tab==='remote'&&!leaving;
+// The native slot contains only the most recent frame. One request/decode at
+// a time; a slower renderer skips intervening frames instead of queuing them.
+window.frame=async(sid,id)=>{
  const img=$('displayFrame');
- if(!img||m.mini||tab!=='remote'||!live(m.sharing)||leaving)return;
- img.src='data:image/jpeg;base64,'+base64;
- const pointer=$('cursor');
- pointer.style.left=(x*100/65535)+'%';pointer.style.top=(y*100/65535)+'%'
+ if(frameLoad||!img||document.hidden||!wantsFrame(sid,id))return;
+ const load={img,abort:new AbortController(),url:''};
+ frameLoad=load;
+ load.timeout=setTimeout(()=>{
+  if(frameLoad===load){load.abort.abort();img.onerror?.()}
+ },2000);
+ try{
+   const headers=img.jpegTag?{'X-Linkloom-Jpeg':img.jpegTag}:{};
+   const response=await fetch(`/frame/${sid}/${id}`,{cache:'no-store',mode:'same-origin',signal:load.abort.signal,headers});
+   if(frameLoad!==load||!img.isConnected||!wantsFrame(sid,id)){finishFrame(load);return}
+   load.tag=response.headers.get('X-Linkloom-Jpeg');
+   load.x=Number(response.headers.get('X-Linkloom-X'));
+   load.y=Number(response.headers.get('X-Linkloom-Y'));
+   if(response.status===204){
+     finishFrame(load);
+     if(load.tag&&load.tag===img.jpegTag)img.frameSeen(load.x,load.y);
+     return
+   }
+   if(!response.ok)throw new Error('Frame unavailable');
+   const blob=await response.blob();
+   if(frameLoad!==load||!img.isConnected||!wantsFrame(sid,id)){finishFrame(load);return}
+   load.url=URL.createObjectURL(blob);img.src=load.url;
+ }catch{if(frameLoad===load)img.onerror?.()}
 };
 window.addEventListener('blur',()=>{if(live(m?.sharing))$('displayFrame')?.blur()});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&live(m?.sharing))$('displayFrame')?.blur()});
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden)return;
+ cancelMotion();if(live(m?.sharing))$('displayFrame')?.blur()
+});
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&remotePending(m?.sharing)){e.preventDefault();leaveView()}
 },true);
@@ -547,7 +643,7 @@ function appearance(){
       <span class="sampleMenu"></span><span class="sampleScene"><svg viewBox="0 0 120 64" preserveAspectRatio="none"><circle cx="90" cy="21" r="11" fill="var(--sun)"/><path d="M0 35Q20 17 42 29T84 36Q105 22 120 28V64H0Z" fill="var(--accent)" opacity=".4"/><path d="M0 35Q27 43 48 39T90 44Q103 52 120 49V64H0Z" fill="var(--accent)"/><path d="M0 52Q23 65 65 51T120 49V64H0Z" fill="var(--accent2)" opacity=".84"/></svg></span>
     </span><span class="swatchName">${name}${i('check')}</span>
   </button>`).join('')}</div></section>
-  <section class="sheet"><div class="row"><div class="grow"><b>界面动效</b><p>${noMotion?'Windows 已开启减少动态效果，连屿将尊重此设置。':'在页面切换、设备发现和屏幕吸附时使用柔和过渡。'}</p></div>
+  <section class="sheet"><div class="row"><div class="grow"><b>界面动效</b><p>${noMotion?'Windows 已开启减少动态效果，连屿将尊重此设置。':'页面切换、连接成功、拖放、弹窗和传输进度都有独立反馈。'}</p></div>
    <button data-op="motion" role="switch" class="toggle" aria-checked="${animated()}" aria-label="界面动效" ${noMotion?'disabled':''}><span></span></button></div></section>`
 }
 function settings(){
@@ -722,6 +818,7 @@ function render(){
    if(tab==='remote'&&live(k))bindViewer();
  }
  if(tab==='book')filterBook();
+ if(tab==='files'){paintProgress('sendMeter',m.outgoing);paintProgress('receiveMeter',m.incoming)}
  const chatInput=$('chatInput');
  if(chatInput&&chatInput.value!==chatDraft)chatInput.value=chatDraft;
  const directInput=$('directText');
@@ -882,7 +979,12 @@ function act(op,id){
   case 'theme':
    if(!Object.hasOwn(themes,id)||theme===id)return;
    theme=id;applyLook();savePreference('theme',theme);render();
-   document.querySelector('.swatch[aria-pressed=true]')?.focus({preventScroll:true});return;
+   {const swatch=document.querySelector('.swatch[aria-pressed=true]');
+    swatch?.focus({preventScroll:true});
+    animateOnce(swatch?.querySelector('.swatchName>.ic'),[
+     {scale:.58,opacity:.35},{scale:1.18,opacity:1,offset:.63},{scale:1,opacity:1}
+    ],{duration:285,easing:'ease-out'})}
+   return;
   case 'motion':
    if(!reduceQuery?.matches){
      motion=!motion;applyLook();savePreference('motion',motion?'yes':'no');render();

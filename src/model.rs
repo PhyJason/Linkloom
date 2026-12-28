@@ -192,9 +192,13 @@ pub struct Clip {
 pub struct Job {
     pub id: u32,
     pub items: Vec<Item>,
+    // The Windows renderer receives counters separately, so progress alone
+    // does not invalidate the structural snapshot. Android keeps its payload.
+    #[cfg_attr(windows, serde(skip))]
     pub done: u64,
     pub total: u64,
     pub phase: &'static str,
+    #[cfg_attr(windows, serde(skip))]
     pub index: usize,
     pub start: u64,
     pub clipboard: bool,

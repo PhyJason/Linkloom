@@ -4,10 +4,10 @@ use crate::{
     session::{self, Target},
 };
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use rfd::FileDialog;
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     fs,
     path::PathBuf,
     process::Command,
@@ -25,6 +25,7 @@ use tao::{
     platform::windows::{IconExtWindows, WindowBuilderExtWindows},
     window::{Icon, UserAttentionType, Window, WindowBuilder},
 };
+use wry::http::{Method, Request, Response, StatusCode};
 use wry::{DragDropEvent, WebContext, WebViewBuilder};
 
 enum Ui {
@@ -367,7 +368,95 @@ fn shutdown(app: &Shared, window: &Window) -> bool {
     app.lock().unwrap().clear();
     true
 }
-fn ui_builder(context: &mut WebContext) -> WebViewBuilder<'_> {
+fn viewing(m: &Model) -> Option<(u32, u32)> {
+    m.sharing
+        .as_ref()
+        .filter(|s| {
+            !m.stopped && !m.mini && s.phase == "sending" && matches!(s.side.as_str(), "view" | "phone")
+        })
+        .map(|s| (m.sid, s.id))
+}
+
+fn ui_response(app: &Shared, req: &Request<Vec<u8>>, html: &str) -> Response<Cow<'static, [u8]>> {
+    let response = Response::builder()
+        .header("Cache-Control", "no-store")
+        .header("Cross-Origin-Resource-Policy", "same-origin")
+        .header("X-Content-Type-Options", "nosniff");
+    let missing = || {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("Cache-Control", "no-store")
+            .body(Cow::Borrowed(&[][..]))
+            .unwrap()
+    };
+    let uri = req.uri();
+    if req.method() != Method::GET
+        || uri.scheme_str() != Some("linkloom")
+        || uri.authority().map(|host| host.as_str()) != Some("localhost")
+        || uri.query().is_some()
+    {
+        return missing();
+    }
+    if uri.path() == "/" {
+        return response
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(Cow::Owned(html.as_bytes().to_vec()))
+            .unwrap();
+    }
+    if req
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin")
+    {
+        return missing();
+    }
+    let Some((sid, id)) = uri.path().strip_prefix("/frame/").and_then(|path| {
+        let (sid, id) = path.split_once('/')?;
+        Some((sid.parse::<u32>().ok()?, id.parse::<u32>().ok()?))
+    }) else {
+        return missing();
+    };
+    // This is a WebView2 resource handler, not a local HTTP server. Consume
+    // the latest slot only for the still-authorized viewer, under the same lock.
+    let frame = {
+        let mut m = app.lock().unwrap();
+        if viewing(&m) != Some((sid, id)) {
+            return missing();
+        }
+        m.frame.take()
+    };
+    if let Some(frame) = frame {
+        let tag = blake3::hash(&frame.jpeg).to_hex();
+        let response = response
+            .header("X-Linkloom-Jpeg", tag.as_str())
+            .header("X-Linkloom-X", frame.x.to_string())
+            .header("X-Linkloom-Y", frame.y.to_string());
+        // Only the viewer can say what it successfully decoded. Re-send bytes
+        // if the viewer has no image or if any content changed; cursor metadata
+        // and the frame heartbeat are independent of the JPEG.
+        if req
+            .headers()
+            .get("X-Linkloom-Jpeg")
+            .is_some_and(|shown| shown == tag.as_str())
+        {
+            return response
+                .status(StatusCode::NO_CONTENT)
+                .body(Cow::Borrowed(&[][..]))
+                .unwrap();
+        }
+        response
+            .header("Content-Type", "image/jpeg")
+            .body(Cow::Owned(frame.jpeg))
+            .unwrap()
+    } else {
+        response
+            .status(StatusCode::NO_CONTENT)
+            .body(Cow::Borrowed(&[][..]))
+            .unwrap()
+    }
+}
+
+fn ui_builder(context: &mut WebContext, app: Shared) -> WebViewBuilder<'_> {
     let html = include_str!("../ui/index.html")
         .replace("/*STYLE*/", include_str!("../ui/style.css"))
         .replace("<!--ILLUSTRATION-->", include_str!("../ui/art.svg"))
@@ -386,20 +475,94 @@ fn ui_builder(context: &mut WebContext) -> WebViewBuilder<'_> {
             )
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_custom_protocol("linkloom".into(), move |_, req| {
-            let home = req.uri().path() == "/";
-            wry::http::Response::builder()
-                .header("Content-Type", "text/html; charset=utf-8")
-                .header("Cache-Control", "no-store")
-                .status(if home { 200 } else { 404 })
-                .body(if home {
-                    html.as_bytes().to_vec().into()
-                } else {
-                    Vec::new().into()
-                })
-                .unwrap()
-        })
+        .with_custom_protocol("linkloom".into(), move |_, req| ui_response(&app, &req, &html))
         .with_url("linkloom://localhost/")
+}
+
+#[test]
+fn frame_resource_is_private_current_and_consumed_once() -> Result<()> {
+    let app = Model::new(Config {
+        name: "Test".into(),
+        dir: PathBuf::new(),
+        visible: false,
+        encrypted: true,
+        side: default_side(),
+    });
+    let fixture = crate::screen::capture()?;
+    let (x, y, jpeg) = (fixture.x, fixture.y, fixture.jpeg.clone());
+    {
+        let mut m = app.lock().unwrap();
+        m.sid = 4;
+        m.sharing = Some(Sharing {
+            id: 2,
+            phase: "sending",
+            side: "view".into(),
+            touch: false,
+        });
+        m.frame = Some(fixture);
+    }
+    let get = |uri: &str, site: &str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header("Sec-Fetch-Site", site)
+            .body(Vec::new())
+            .unwrap();
+        ui_response(&app, &req, "")
+    };
+    let path = "linkloom://localhost/frame/4/2";
+    assert_eq!(get(path, "cross-site").status(), StatusCode::NOT_FOUND);
+    for uri in [
+        "linkloom://localhost/frame/3/2",
+        "linkloom://localhost/frame/4/1",
+        "linkloom://localhost/frame/4/2?cache=1",
+        "linkloom://other/frame/4/2",
+    ] {
+        assert_eq!(get(uri, "same-origin").status(), StatusCode::NOT_FOUND);
+    }
+    app.lock().unwrap().mini = true;
+    assert_eq!(get(path, "same-origin").status(), StatusCode::NOT_FOUND);
+    app.lock().unwrap().mini = false;
+    let frame = get(path, "same-origin");
+    assert_eq!(frame.status(), StatusCode::OK);
+    assert_eq!(frame.headers()["Cache-Control"], "no-store");
+    assert_eq!(frame.headers()["Content-Type"], "image/jpeg");
+    assert_eq!(frame.headers()["X-Linkloom-X"], x.to_string());
+    assert_eq!(frame.headers()["X-Linkloom-Y"], y.to_string());
+    assert_eq!(frame.body().as_ref(), jpeg);
+    let tag = frame.headers()["X-Linkloom-Jpeg"].clone();
+    let same_frame = Request::builder()
+        .uri(path)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Linkloom-Jpeg", &tag)
+        .body(Vec::new())?;
+    assert!(!ui_response(&app, &same_frame, "")
+        .headers()
+        .contains_key("X-Linkloom-Jpeg"));
+    app.lock().unwrap().frame = Some(crate::video::Frame {
+        jpeg,
+        x: x + 1,
+        y,
+    });
+    let same = ui_response(&app, &same_frame, "");
+    assert_eq!(same.status(), StatusCode::NO_CONTENT);
+    assert_eq!(same.headers()["X-Linkloom-Jpeg"], tag);
+    assert_eq!(same.headers()["X-Linkloom-X"], (x + 1).to_string());
+    assert!(same.body().is_empty());
+    app.lock().unwrap().frame = Some(crate::screen::capture()?);
+    let different_tag = Request::builder()
+        .uri(path)
+        .header("X-Linkloom-Jpeg", "unrecognized")
+        .body(Vec::new())?;
+    assert_eq!(
+        ui_response(&app, &different_tag, "").status(),
+        StatusCode::OK
+    );
+    let mut m = app.lock().unwrap();
+    m.sharing = None;
+    m.frame = Some(crate::screen::capture()?);
+    drop(m);
+    assert_eq!(get(path, "same-origin").status(), StatusCode::NOT_FOUND);
+    Ok(())
 }
 
 #[test]
@@ -413,13 +576,6 @@ fn native_ui_smoke() -> Result<()> {
     let proxy = events.create_proxy();
     let window = WindowBuilder::new().with_visible(false).build(&events)?;
     let mut context = WebContext::new(Some(temp.path().join("webview")));
-    let view = ui_builder(&mut context)
-        .with_on_page_load_handler(|_, url| eprintln!("page: {url}"))
-        .with_ipc_handler(move |r| {
-            eprintln!("ipc: {}", r.body());
-            let _ = proxy.send_event(r.body().clone());
-        })
-        .build(&window)?;
     let state = Model::new(Config {
         name: "Test".into(),
         dir: temp.path().to_owned(),
@@ -427,6 +583,13 @@ fn native_ui_smoke() -> Result<()> {
         encrypted: false,
         side: default_side(),
     });
+    let view = ui_builder(&mut context, state.clone())
+        .with_on_page_load_handler(|_, url| eprintln!("page: {url}"))
+        .with_ipc_handler(move |r| {
+            eprintln!("ipc: {}", r.body());
+            let _ = proxy.send_event(r.body().clone());
+        })
+        .build(&window)?;
     let initial_state = serde_json::to_string(&*state.lock().unwrap())?;
     let ready_state = {
         let mut m = state.lock().unwrap();
@@ -455,6 +618,8 @@ fn native_ui_smoke() -> Result<()> {
         });
         serde_json::to_string(&*m)?
     };
+    let mut identical_frame = Some(crate::screen::capture()?);
+    identical_frame.as_mut().unwrap().x = 42000;
     let viewer_state = {
         let mut m = state.lock().unwrap();
         m.sharing = Some(Sharing {
@@ -469,6 +634,7 @@ fn native_ui_smoke() -> Result<()> {
             current: 0,
             requested: String::new(),
         };
+        m.frame = Some(crate::screen::capture()?);
         serde_json::to_string(&*m)?
     };
     let mut ok = false;
@@ -498,7 +664,7 @@ fn native_ui_smoke() -> Result<()> {
                                 throw new Error('missing shelf item or chat message');
                             }}
                             window.sync({viewer_state});
-                            setTimeout(() => {{
+                            setTimeout(async () => {{
                                 try {{
                                     const viewer = document.querySelector('#viewer');
                                     const quality = document.querySelector('#viewerQuality .qualityGroup');
@@ -508,10 +674,32 @@ fn native_ui_smoke() -> Result<()> {
                                     if (!viewer || !quality || !display || !direct || !directRow || directRow.hidden) {{
                                         throw new Error('missing live remote viewer controls');
                                     }}
-                                    if (window.__smokeErrors.length) {{
-                                        throw new Error('JS errors: ' + window.__smokeErrors.join('; '));
+                                    await window.frame(1,1);
+                                    for (let attempt=0; !viewer.classList.contains('loaded') && attempt<50; attempt++) {{
+                                        await new Promise(resolve=>setTimeout(resolve,40));
                                     }}
-                                    window.ipc.postMessage('rendered');
+                                    const img=document.querySelector('#displayFrame');
+                                    if (!viewer.classList.contains('loaded') || img.naturalWidth!==32 || !img.src.startsWith('blob:')) {{
+                                        throw new Error('binary JPEG did not decode');
+                                    }}
+                                    window.__repeatFrame = async () => {{
+                                        try {{
+                                            const src = img.src;
+                                            const cursor = document.querySelector('#cursor');
+                                            const left = cursor.style.left;
+                                            await window.frame(1,1);
+                                            if (img.src!==src || cursor.style.left===left) {{
+                                                throw new Error('identical JPEG should update the cursor without a new image');
+                                            }}
+                                            if (window.__smokeErrors.length) {{
+                                                throw new Error('JS errors: ' + window.__smokeErrors.join('; '));
+                                            }}
+                                            window.ipc.postMessage('rendered');
+                                        }} catch (err) {{
+                                            window.ipc.postMessage('error:' + (err.stack || err));
+                                        }}
+                                    }};
+                                    window.ipc.postMessage('repeat-frame');
                                 }} catch (err) {{
                                     window.ipc.postMessage('error:' + (err && err.stack ? err.stack : err));
                                 }}
@@ -522,6 +710,9 @@ fn native_ui_smoke() -> Result<()> {
                     }})()"#
                 );
                 let _=view.evaluate_script(&script);
+            }else if s=="repeat-frame"{
+                state.lock().unwrap().frame=identical_frame.take();
+                let _=view.evaluate_script("window.__repeatFrame()");
             }else if s=="rendered"{ok=true;}
             else if let Some(msg) = s.strip_prefix("error:") {
                 js_error = Some(msg.to_owned());
@@ -613,7 +804,7 @@ pub fn run() -> Result<()> {
         m.book = crate::address_book::Book::open(storage.join("address-book.json"));
     }
     let mut context = WebContext::new(Some(data_dir().join("WebView")));
-    let view = ui_builder(&mut context)
+    let view = ui_builder(&mut context, app.clone())
         .with_ipc_handler(move |req| {
             if req.body().len() <= 4096 {
                 let _ = proxy.send_event(Ui::Action(req.body().clone()));
@@ -637,7 +828,9 @@ pub fn run() -> Result<()> {
         .build(&window)
         .context("无法创建应用窗口，请检查 Microsoft Edge WebView2 运行时")?;
     lan::start(app.clone());
-    let mut last = String::new();
+    let mut last = Vec::new();
+    let mut current = Vec::new();
+    let mut last_meters = [None, None];
     let mut last_notice = false;
     let mut initialized = false;
     let mut full = None;
@@ -726,21 +919,36 @@ pub fn run() -> Result<()> {
                             .is_some_and(|k| k.phase == "receiving" && k.side == "view"))
                     || m.incoming.as_ref().is_some_and(|j| j.phase == "wait")
                     || m.link.extra.pick.is_some();
-                let state = serde_json::to_string(&*m).unwrap();
-                let frame = m.frame.take();
+                current.clear();
+                serde_json::to_writer(&mut current, &*m).unwrap();
+                let meters = [&m.outgoing, &m.incoming].map(|job| job.as_ref().map(|j| (j.id, j.done)));
+                let sid = m.sid;
+                let frame = viewing(&m).filter(|_| m.frame.is_some());
+                if frame.is_none() {
+                    m.frame = None;
+                }
                 drop(m);
                 if notice && !last_notice {
                     window.request_user_attention(Some(UserAttentionType::Informational));
                 }
                 last_notice = notice;
-                if state != last {
-                    let _ = view.evaluate_script(&format!("window.sync({state})"));
-                    last = state;
+                if current != last {
+                    let state = std::str::from_utf8(&current).unwrap();
+                    let values = serde_json::to_string(&meters).unwrap();
+                    let _ = view.evaluate_script(&format!("window.sync({state},{values})"));
+                    std::mem::swap(&mut last, &mut current);
+                } else if meters != last_meters {
+                    let values = serde_json::to_string(&meters).unwrap();
+                    let _ = view.evaluate_script(&format!("window.syncProgress({sid},{values})"));
                 }
-                if let Some(f) = frame {
-                    let data = STANDARD.encode(f.jpeg);
-                    let _ =
-                        view.evaluate_script(&format!("window.frame?.('{data}',{},{})", f.x, f.y));
+                // Keep steady-state buffers reusable without pinning the memory
+                // used by a large history after the user clears it.
+                if current.capacity() > 128 * 1024 && current.len() < current.capacity() / 4 {
+                    current.shrink_to(current.len().max(128 * 1024));
+                }
+                last_meters = meters;
+                if let Some((sid, id)) = frame {
+                    let _ = view.evaluate_script(&format!("window.frame?.({sid},{id})"));
                 }
             }
         }

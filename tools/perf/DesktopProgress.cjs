@@ -1,0 +1,177 @@
+// Offline synthetic comparison of the desktop renderer and a small motion/frame QA.
+const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const {chromium} = require(process.env.LINKLOOM_PLAYWRIGHT || 'playwright-core');
+const root = path.resolve(__dirname, '../..');
+const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const shots = process.env.LINKLOOM_QA_SHOTS;
+const ref = process.argv[2] || 'HEAD';
+const host = 'http://linkloom.localhost';
+const read = (name, base) => base
+  ? execFileSync('git', ['show', `${ref}:ui/${name}`], {cwd:root,encoding:'utf8'})
+  : fs.readFileSync(path.join(root, 'ui', name), 'utf8');
+const html = base => read('index.html', base)
+  .replace('/*STYLE*/', () => read('style.css', base))
+  .replace('<!--ILLUSTRATION-->', () => read('art.svg', base))
+  .replace('/*APP*/', () => 'window.ipc={postMessage(){}};'+read('app.js', base));
+const files = Array.from({length:64}, (_,i) => ({name:`样本文件 ${i+1}.zip`, size:1024*1024}));
+const total = files.length*files[0].size;
+const job = id => ({id,items:files,total,done:0,start:Date.now()-2000,phase:'active'});
+const fixture = {
+  config:{name:'书房电脑',dir:'C:\\Samples',visible:true,encrypted:true,side:'right'},
+  device_id:'547291638',mini:false,peers:[],sid:7,nics:[],screens:[],history:[],
+  note:[0,''],clip:{},queue:[],sharing:null,outgoing:job(11),incoming:job(14),
+  link:{phase:'ready',peer:'工作室',addr:'192.0.2.2',route:'直连',encrypted:true,
+    extra:{caps:{chat:true,shelf:true,desktop:true},remote:files,
+      messages:Array.from({length:32},(_,i)=>({mine:i%2===0,text:'合成会话样本 '+(i+1)}))}}
+};
+const shot = (page,name) => shots && page.screenshot({
+  path:path.join(shots,name+'.png'),animations:'disabled',timeout:15000
+});
+
+async function bench(page, base) {
+  return page.evaluate(({fixture,base}) => {
+    const count=120, rounds=7, times=[];
+    const updates=Array.from({length:count},(_,i)=>[
+      [11, (i+1)*471859], [14, (i+1)*412527]
+    ]);
+    const snapshots=updates.map(([out,incoming])=>({
+      ...fixture,outgoing:{...fixture.outgoing,done:out[1]},
+      incoming:{...fixture.incoming,done:incoming[1]}
+    }));
+    for(let i=0;i<=rounds;i++){
+      window.sync(structuredClone(fixture));
+      const start=performance.now();
+      for(let n=0;n<count;n++){
+        if(base)window.sync(snapshots[n]);
+        else window.syncProgress(fixture.sid,updates[n]);
+      }
+      const elapsed=performance.now()-start;
+      if(i>0)times.push(elapsed/count)
+    }
+    return times.sort((a,b)=>a-b)[Math.floor(rounds/2)]
+  },{fixture,base})
+}
+
+async function main(){
+  if(shots)fs.mkdirSync(shots,{recursive:true});
+  const browser=await chromium.launch({
+    headless:true,executablePath:edge,
+    args:['--disable-background-networking','--disable-extensions','--disable-sync','--no-first-run']
+  });
+  try{
+    let jpeg=null,jpegTag='sample-1',cursorX=42000,frameRequests=0,jpegBodies=0;
+    const errors=[];
+    async function open(base){
+      const page=await browser.newPage({viewport:{width:1120,height:746},offline:true,reducedMotion:'reduce'});
+      page.on('pageerror', e=>errors.push(e.message));
+      const markup=html(base);
+      await page.route('**/*',route=>{
+        const url=route.request().url();
+        if(url===host+'/')return route.fulfill({contentType:'text/html; charset=utf-8',body:markup});
+        if(url===host+'/frame/7/88'&&jpeg){
+          frameRequests++;
+          const headers={
+            'Cache-Control':'no-store','X-Linkloom-Jpeg':jpegTag,
+            'X-Linkloom-X':String(cursorX),'X-Linkloom-Y':'31000'
+          };
+          if(route.request().headers()['x-linkloom-jpeg']===jpegTag){
+            return route.fulfill({status:204,headers})
+          }
+          jpegBodies++;
+          return route.fulfill({contentType:'image/jpeg',body:jpeg,headers})
+        }
+        return route.abort()
+      });
+      await page.goto(host+'/');
+      return page
+    }
+    const baseline=await open(true), current=await open(false);
+    const baseMs=await bench(baseline,true);
+    const updatedMs=await bench(current,false);
+    await baseline.close();
+    const counters=await current.evaluate(fixture=>{
+      const snapshot=structuredClone(fixture);
+      window.sync(snapshot);
+      const page=document.querySelector('#page'), send=document.querySelector('#sendMeter');
+      const chat=document.querySelector('#chatInput'),list=document.querySelector('.shelfList');
+      list.scrollTop=37;const scroll=list.scrollTop;
+      chat.focus();chat.value='测试草稿';chat.setSelectionRange(1,3);
+      window.syncProgress(7,[[11,fixture.outgoing.total/2],[14,fixture.incoming.total/4]]);
+      window.syncProgress(6,[[11,0],[14,0]]);
+      window.syncProgress(7,[[99,0],[98,0]]);
+      const progress=id=>document.querySelector('#'+id+' [role=progressbar]').getAttribute('aria-valuenow');
+      return {send:progress('sendMeter'),receive:progress('receiveMeter'),
+        intact:page.contains(list)&&page.contains(send)&&list.scrollTop===scroll&&
+          document.activeElement===chat&&chat.value==='测试草稿'&&chat.selectionStart===1&&chat.selectionEnd===3}
+    },fixture);
+    assert.deepEqual(counters,{send:'50',receive:'25',intact:true});
+    await current.emulateMedia({reducedMotion:'no-preference'});
+    await current.locator('html[data-motion=yes]').waitFor({state:'attached'});
+    const motion=await current.evaluate(()=>{
+      go('keys'); return document.querySelector('#page').getAnimations({subtree:true}).some(a=>a.playState==='running')
+    });
+    assert.equal(motion,true);
+    await current.evaluate(()=>drag(true));
+    assert.equal(await current.locator('.dropCard').isVisible(),true);
+    await shot(current,'drop');
+    await current.evaluate(()=>{drag(false);go('files')});
+    await shot(current,'transfers');
+    await current.evaluate(()=>{act('appearance');act('theme','night');go('files')});
+    await current.setViewportSize({width:820,height:580});
+    await shot(current,'transfers-dark-narrow');
+    await current.emulateMedia({reducedMotion:'reduce'});
+    await current.locator('html[data-motion=no]').waitFor({state:'attached'});
+    assert.equal(await current.evaluate(()=>{go('keys');return document.querySelector('#page').getAnimations({subtree:true}).length}),0);
+    const picture=async color=>Buffer.from(await current.evaluate(async color=>{
+      const c=document.createElement('canvas');c.width=160;c.height=90;
+      const ctx=c.getContext('2d');ctx.fillStyle=color;ctx.fillRect(0,0,160,90);
+      const img=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.89));
+      return [...new Uint8Array(await img.arrayBuffer())]
+    },color));
+    jpeg=await picture('#318ec9');
+    await current.evaluate(fixture=>{
+      const snapshot=structuredClone(fixture);
+      snapshot.sharing={id:88,phase:'sending',side:'view',touch:false};
+      window.sync(snapshot);
+      for(let i=0;i<5;i++)window.frame(7,88)
+    },fixture);
+    const frame=current.locator('#viewer.loaded #displayFrame');
+    await frame.waitFor({state:'visible'});
+    assert.equal(await frame.evaluate(img=>img.naturalWidth),160);
+    assert.equal(frameRequests,1);
+    await shot(current,'viewer-dark-narrow');
+    cursorX=18000;
+    const repeated=await current.evaluate(async()=>{
+      const img=document.querySelector('#displayFrame'),cursor=document.querySelector('#cursor');
+      const src=img.src,left=cursor.style.left;
+      await window.frame(7,88);
+      return img.src===src&&cursor.style.left!==left
+    });
+    assert.equal(repeated,true);
+    assert.equal(jpegBodies,1);
+    jpeg=await picture('#49b489');
+    jpegTag='sample-2';
+    const changed=await current.evaluate(()=>new Promise((resolve,reject)=>{
+      const img=document.querySelector('#displayFrame'),src=img.src;
+      const deadline=setTimeout(()=>reject(new Error('changed JPEG not decoded')),3000);
+      img.addEventListener('load',()=>{clearTimeout(deadline);resolve(img.src!==src)},{once:true});
+      window.frame(7,88)
+    }));
+    assert.equal(changed,true);
+    assert.equal(jpegBodies,2);
+    await current.evaluate(fixture=>{window.sync(fixture);window.frame(7,88)},fixture);
+    assert.equal(await current.locator('#viewer').count(),0);
+    assert.equal(frameRequests,3);
+    assert.deepEqual(errors,[]);
+    const bytesA=Buffer.byteLength(`window.sync(${JSON.stringify(fixture)})`);
+    const bytesB=Buffer.byteLength('window.syncProgress(7,[[11,33554432],[14,16777216]])');
+    console.log(JSON.stringify({ref,batch:'120 ticks, median of 7 batches (JS/DOM only)',
+      baseMs,updatedMs,speedup:baseMs/updatedMs,bytesA,bytesB,
+      frameRequests,jpegBodies,
+      checks:'meter updates, focus/caret/scroll, motion, reduced motion, bounded JPEG, identical reuse, changed JPEG, stop'},null,2));
+  }finally{await browser.close()}
+}
+main().catch(e=>{console.error(e);process.exitCode=1});

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'">
 <title>连屿 · Linkloom</title><style>/*STYLE*/</style></head>
 <body>
 <aside>
@@ -18,7 +18,10 @@
 <main><header id="header"></header><div id="control"></div><div id="hero"></div><section id="page"></section></main>
 <section id="widget" aria-label="连屿小组件"></section>
 <div id="modal"></div><div id="toast" role="status"></div>
-<div id="drop">松开鼠标，添加到发送列表</div>
+<div id="drop" aria-hidden="true"><div class="dropCard">
+  <span class="dropIcon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m-4-4 4 4 4-4M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg></span>
+  <strong>松开鼠标，添加到发送列表</strong><small>加入待发队列，不会立即发送</small>
+</div></div>
 <template id="picture"><!--ILLUSTRATION--></template>
 <script>/*APP*/</script>
 </body></html>
