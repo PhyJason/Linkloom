@@ -453,7 +453,9 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeAwaitFrame(
         // JNI jbyte is i8. u8 and i8 have the same representation and
         // alignment and every bit pattern is valid; JNI copies the bytes.
         let jpeg = unsafe { std::slice::from_raw_parts(f.jpeg.as_ptr().cast(), f.jpeg.len()) };
-        env.set_byte_array_region(&data, 4, jpeg)?;
+        if !jpeg.is_empty() {
+            env.set_byte_array_region(&data, 4, jpeg)?;
+        }
         Ok(data.into_raw())
     })
 }
@@ -509,6 +511,22 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostPhase(
                 if offer == 0 { "receiving" } else { "offer" },
             )
         }) as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostInterval(
+    env: JNIEnv,
+    _: JClass,
+    sid: jlong,
+    id: jlong,
+) -> jint {
+    guarded(env, video::phone_interval_ms(false), |_| {
+        let quick = current().is_some_and(|app| {
+            let m = app.lock().unwrap();
+            sharing(&m, sid, id, "phone", "receiving") && m.link.quick_video()
+        });
+        Ok(video::phone_interval_ms(quick))
     })
 }
 

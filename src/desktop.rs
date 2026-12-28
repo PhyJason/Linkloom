@@ -90,6 +90,48 @@ fn add(app: &Shared, paths: Vec<PathBuf>) -> Result<()> {
 }
 fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
     match a.op.as_str() {
+        "usbPhone" => {
+            {
+                let m = app.lock().unwrap();
+                ensure!(
+                    !m.stopped && !m.mini && m.link.phase.is_empty() && m.sid == a.sid,
+                    "请先断开连屿连接，再启动独立的 USB 调试窗口"
+                );
+            }
+            if let Some(path) = FileDialog::new()
+                .set_title("选择从 Genymobile 官方发布包解压的 scrcpy.exe")
+                .add_filter("应用程序", &["exe"])
+                .pick_file()
+            {
+                let path = path.canonicalize()?;
+                let full = path.to_str().context("无法识别应用路径")?;
+                let drive = full.strip_prefix(r"\\?\").unwrap_or(full).as_bytes();
+                ensure!(
+                    path.is_file()
+                        && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("scrcpy.exe"))
+                        && drive.len() >= 3 && drive[0].is_ascii_alphabetic() && &drive[1..3] == b":\\",
+                    "请选择本机磁盘上的官方 scrcpy.exe"
+                );
+                let folder = path.parent().context("应用目录不存在")?;
+                let adb = folder.join("adb.exe");
+                ensure!(
+                    adb.is_file() && folder.join("scrcpy-server").is_file(),
+                    "请完整解压 scrcpy 的官方 Windows 包，再选择其中的 scrcpy.exe"
+                );
+                Command::new(&path)
+                    .current_dir(folder)
+                    .env("ADB", adb)
+                    .env_remove("ADB_SERVER_SOCKET")
+                    .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+                    .env_remove("ANDROID_ADB_SERVER_PORT")
+                    .env_remove("ANDROID_SERIAL")
+                    .env_remove("SCRCPY_SERVER_PATH")
+                    .args(["--select-usb", "--no-audio", "--no-clipboard-autosync",
+                        "--video-codec=h264", "--max-fps=60", "--no-downsize-on-error"])
+                    .spawn().context("无法启动 scrcpy，请完整解压官方 Windows 发布包")?;
+                app.lock().unwrap().note("已启动独立 USB 控制窗口；请在手机上确认 USB 调试");
+            }
+        }
         "bookWake" => {
             let packet = lan::wake_packet(&a.value)?;
             let target = {
@@ -157,7 +199,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             m.screen_selection = a.value;
             m.note("已更新本次运行的共享屏幕；尚未开始共享");
         }
-        "diagnose" | "firewall" => {
+        "diagnose" | "firewall" | "trustNetwork" => {
             {
                 let m = app.lock().unwrap();
                 ensure!(
@@ -167,6 +209,8 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             }
             if a.op == "diagnose" {
                 crate::firewall::diagnose(app)?;
+            } else if a.op == "trustNetwork" {
+                crate::firewall::trust_and_repair(app, a.id, a.value)?;
             } else {
                 crate::firewall::change(app, a.ok)?;
             }
@@ -648,6 +692,7 @@ fn native_ui_smoke() -> Result<()> {
             desktop: true,
             viewer: true,
             frame_pulse: true,
+            quick_video: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;
@@ -882,8 +927,10 @@ pub fn run() -> Result<()> {
     let mut full = None;
     let mut next = Instant::now();
     let mut next_screen_scan = next;
+    let mut last_viewer = None;
     event_loop.run(move |event, _, control| {
         let _keep_context = &context;
+        let mut frame_hint = None;
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -895,6 +942,17 @@ pub fn run() -> Result<()> {
                 } else if shutdown(&app, &window) {
                     *control = ControlFlow::Exit;
                     return;
+                }
+            }
+            Event::UserEvent(Ui::Frame) => {
+                wake.ready();
+                if initialized {
+                    let m = app.lock().unwrap();
+                    frame_hint = viewing(&m).filter(|_| m.frame.is_some() || m.frame_cursor.is_some());
+                    // Establish the viewer DOM before announcing the first frame.
+                    if frame_hint.is_some() && frame_hint != last_viewer {
+                        next = Instant::now();
+                    }
                 }
             }
             Event::UserEvent(msg) => {
@@ -931,10 +989,7 @@ pub fn run() -> Result<()> {
                         let _ = view.evaluate_script(&format!("drag({b})"));
                         Ok(())
                     }
-                    Ui::Frame => {
-                        wake.ready();
-                        Ok(())
-                    }
+                    Ui::Frame => unreachable!(),
                 };
                 if let Err(e) = result {
                     app.lock().unwrap().note(e.to_string());
@@ -974,6 +1029,7 @@ pub fn run() -> Result<()> {
                 let meters = [&m.outgoing, &m.incoming].map(|job| job.as_ref().map(|j| (j.id, j.done)));
                 let sid = m.sid;
                 let viewer = viewing(&m);
+                last_viewer = viewer;
                 let frame = viewer.filter(|_| m.frame.is_some() || m.frame_cursor.is_some());
                 if viewer.is_none() {
                     m.clear_frame();
@@ -1002,6 +1058,9 @@ pub fn run() -> Result<()> {
                     let _ = view.evaluate_script(&format!("window.frame?.({sid},{id})"));
                 }
             }
+        } else if let Some((sid, id)) = frame_hint {
+            // Media updates do not serialize or rebuild unrelated UI state.
+            let _ = view.evaluate_script(&format!("window.frame?.({sid},{id})"));
         }
         *control = ControlFlow::WaitUntil(next);
     })

@@ -10,7 +10,9 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.os.*;
@@ -41,6 +43,7 @@ public final class MainActivity extends Activity {
     private static final android.view.animation.Interpolator EASE=
             new android.view.animation.PathInterpolator(.20f,.76f,.24f,1f);
     private static final int FULL=-1, WRAP=-2;
+    private static final int PAD_HEIGHT=198;
     private static final String[] TABS={"设备","互传","遥控","教程"};
     private static final String[] QUALITIES={"saver","balanced","sharp"};
     private final Handler handler=new Handler(Looper.getMainLooper());
@@ -53,14 +56,13 @@ public final class MainActivity extends Activity {
             if(foreground&&!closing)handler.postDelayed(this,230);
         }
     };
-    private LinearLayout root, nearby, controls, keyboard, clipCard, top, nav, theater, displaySlot;
+    private LinearLayout root, nearby, controls, keyboard, clipCard, top, nav, theater, theaterScreen, displaySlot;
     private FrameLayout body;
     private AlertDialog accountDialog, bookDialog, optionsDialog, serviceDialog;
     private BooleanSupplier optionsValid;
-    private LinearLayout chatCard, shelfCard, videoTools, directCard;
+    private LinearLayout chatCard, shelfCard, directCard;
     private EditText chatDraft, directText;
-    private TextView chatPreview, chatToggle, chatLog, shelfHint, publish, browse, displayButton;
-    private final TextView[] qualityButtons=new TextView[QUALITIES.length];
+    private TextView chatPreview, chatToggle, chatLog, shelfHint, publish, browse;
     private boolean chatExpanded;
     private TextView bookStatus, bookOpen;
     private TextView accountStatus, accountAction, accountCheck, udpStatus, udpAction, udpOff;
@@ -71,10 +73,14 @@ public final class MainActivity extends Activity {
     private EditText ip, text, relayServer, relaySecret, relayRoom, relayPin;
     private LinearLayout relayPanel;
     private TextView relayToggle, deviceId, invitation;
-    private TextView viewMode, padMode, touchHint, expandButton, hostStop, hostAccess, largeTitle;
+    private TextView viewMode, padMode, expandButton, hostStop, hostAccess, largeTitle,
+            rateLabel, touchModeButton, typeButton, padTitle;
+    private LinearLayout padTools, padDock, padHome, padWorkspace, padLargeSlot;
     private DesktopSurface desktop;
-    private boolean showVideo=true, expanded;
+    private boolean showVideo=true, expanded, padWide;
+    private int padReturnOrientation;
     private Trackpad pad;
+    private final TextView[] padButtons=new TextView[3];
     private JSONObject model=new JSONObject(), link=new JSONObject(), clip=new JSONObject();
     private int page, lastNote=-1, lastClipSerial=-1;
     private long controlId, requestSid=-1, seenSid=-1, switchingFrom;
@@ -341,13 +347,8 @@ public final class MainActivity extends Activity {
         }
         theater=stack(false);theater.setBackgroundColor(0xff0a1f26);
         root.addView(theater,new LinearLayout.LayoutParams(FULL,0,1));show(theater,false);
-        LinearLayout toolbar=row(theater,0);toolbar.setPadding(dp(8),dp(4),dp(8),dp(4));
-        largeTitle=title("",14,Color.WHITE,true);largeTitle.setSingleLine();largeTitle.setEllipsize(TextUtils.TruncateAt.END);
-        toolbar.addView(largeTitle,new LinearLayout.LayoutParams(0,WRAP,1));
-        toolbar.addView(button("还原",false,()->expand(false)),lp(dp(68),dp(44)));
-        TextView leave=button("停止",true,this::stopRemote);leave.setBackground(panel(RED,12,0));
-        leave.setTextColor(Color.WHITE);
-        LinearLayout.LayoutParams end=lp(dp(68),dp(44));end.leftMargin=dp(8);toolbar.addView(leave,end);
+        buildRemoteWorkspace();
+        buildPadWorkspace();
         showVideo=saved==null||saved.getBoolean("video",true);
         setContentView(root);
         // PhoneWindow's insets controller depends on its installed DecorView.
@@ -369,6 +370,70 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void buildRemoteWorkspace(){
+        LinearLayout toolbar=row(theater,0);toolbar.setPadding(dp(8),dp(4),dp(8),dp(4));
+        LinearLayout session=stack(false);
+        largeTitle=title("",15,Color.WHITE,true);largeTitle.setSingleLine();largeTitle.setEllipsize(TextUtils.TruncateAt.END);
+        session.addView(largeTitle,lp(FULL,WRAP));
+        rateLabel=title("等待首帧",12,0xffb9d8df,false);
+        rateLabel.setSingleLine();session.addView(rateLabel,lp(FULL,WRAP));
+        toolbar.addView(session,new LinearLayout.LayoutParams(0,WRAP,1));
+        toolbar.addView(button("还原",false,()->expand(false)),lp(dp(54),dp(44)));
+        TextView leave=button("停止",true,this::stopRemote);leave.setBackground(panel(RED,12,0));
+        leave.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams end=lp(dp(54),dp(44));end.leftMargin=dp(7);toolbar.addView(leave,end);
+        theaterScreen=stack(false);
+        theater.addView(theaterScreen,new LinearLayout.LayoutParams(FULL,0,1));
+
+        directCard=stack(false);
+        directCard.setPadding(dp(8),0,dp(8),dp(5));
+        theater.addView(directCard,lp(FULL,WRAP));
+        LinearLayout input=row(directCard,2);
+        directText=sessionField(input,"输入中文或单行文字");
+        directText.setLayoutParams(new LinearLayout.LayoutParams(0,dp(44),1));
+        directText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(256)});
+        directText.setOnEditorActionListener((v,action,event)->{
+            if(action==android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                    ||event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER){
+                if(event==null||event.getAction()==KeyEvent.ACTION_DOWN)sendDirectText();
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams send=lp(dp(58),dp(44));send.leftMargin=dp(6);
+        input.addView(button("发送",true,this::sendDirectText),send);
+        show(directCard,false);
+
+        LinearLayout bottom=row(theater,0);
+        bottom.setPadding(dp(8),dp(4),dp(8),dp(6));
+        touchModeButton=cell(bottom,"触屏",true,this::toggleTouchMode);
+        touchModeButton.setContentDescription("切换触屏或鼠标模式");
+        typeButton=cell(bottom,"键盘",false,this::toggleRemoteKeyboard);
+        cell(bottom,"右键",false,()->tapMouse("right"));
+        cell(bottom,"更多",false,this::remoteTools);
+    }
+
+    private void buildPadWorkspace(){
+        padWorkspace=stack(false);
+        padWorkspace.setPadding(dp(10),dp(4),dp(10),dp(6));
+        root.addView(padWorkspace,new LinearLayout.LayoutParams(FULL,0,1));
+        LinearLayout toolbar=row(padWorkspace,0);
+        padTitle=title("横屏触控板",16,INK,true);
+        padTitle.setSingleLine();padTitle.setEllipsize(TextUtils.TruncateAt.END);
+        toolbar.addView(padTitle,new LinearLayout.LayoutParams(0,WRAP,1));
+        toolbar.addView(button("返回",false,()->widePad(false)),lp(dp(62),dp(46)));
+        TextView stop=button("停止",true,this::stopRemote);
+        stop.setBackground(panel(RED,12,0));stop.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams end=lp(dp(62),dp(46));end.leftMargin=dp(7);
+        toolbar.addView(stop,end);
+        padLargeSlot=stack(false);
+        LinearLayout.LayoutParams fill=new LinearLayout.LayoutParams(FULL,0,1);fill.topMargin=dp(6);
+        padWorkspace.addView(padLargeSlot,fill);
+        TextView hint=label(padWorkspace,"双击第二下拖动  ·  双指右键 / 滚动  ·  三指中键",12,SUB,5);
+        hint.setSingleLine();hint.setEllipsize(TextUtils.TruncateAt.END);
+        show(padWorkspace,false);
+    }
+
     private void select(int i){
         if(page==2 && i!=2)stopRemote();
         if(root.getWindowToken()!=null) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
@@ -385,7 +450,12 @@ public final class MainActivity extends Activity {
         if(i==2)renderRemote();
     }
     private void back(){
-        if(expanded){expand(false);return;}
+        if(padWide){widePad(false);return;}
+        if(expanded){
+            if(directCard.getVisibility()==View.VISIBLE)showRemoteKeyboard(false);
+            else expand(false);
+            return;
+        }
         if(page!=0){select(0);return;}
         moveTaskToBack(true);
     }
@@ -477,9 +547,15 @@ public final class MainActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focus){
         super.onWindowFocusChanged(focus);
         if(!focus&&controlId>0){
-            pad.reset();desktop.resetTouch();setShift(false);
+            resetPad();desktop.resetTouch();setShift(false);
             BridgeService.send("event",controlId,"\"release\"",true);
         }
+    }
+    @Override public void onConfigurationChanged(Configuration updated){
+        super.onConfigurationChanged(updated);
+        if(pad!=null)resetPad();
+        if(desktop!=null)desktop.resetTouch();
+        if(root!=null)root.requestApplyInsets();
     }
 
     private void devicePage(LinearLayout p){
@@ -1085,24 +1161,53 @@ public final class MainActivity extends Activity {
     private void setShift(boolean value){
         shiftNext=value;if(shift!=null)set(shift,value?"⇧ 已开":"Shift");
     }
+    private void updateWorkspaceVisibility(){
+        boolean inline=!expanded&&!padWide;
+        show(top,inline);show(body,inline);show(nav,inline);
+        show(theater,expanded);show(padWorkspace,padWide);
+    }
+    private void widePad(boolean full){
+        if(padWide==full||full&&(showVideo||expanded||!controlling()))return;
+        resetPad();
+        if(root.getWindowToken()!=null)
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
+        padWide=full;
+        ((ViewGroup)padDock.getParent()).removeView(padDock);
+        if(full){
+            padReturnOrientation=getRequestedOrientation();
+            pad.setLayoutParams(new LinearLayout.LayoutParams(FULL,0,1));
+            padLargeSlot.addView(padDock,lp(FULL,FULL));
+        }else{
+            pad.setLayoutParams(lp(FULL,dp(PAD_HEIGHT)));
+            padHome.addView(padDock,lp(FULL,WRAP));
+        }
+        updateWorkspaceVisibility();
+        setRequestedOrientation(full?ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:padReturnOrientation);
+    }
+    private void resetPad(){
+        if(pad!=null)pad.reset();
+        for(TextView button:padButtons)if(button!=null)button.setPressed(false);
+    }
     private void expand(boolean full){
-        if(expanded==full||full&&(!showVideo||controlId==0))return;
+        if(expanded==full||full&&(!showVideo||padWide||controlId==0))return;
         desktop.resetTouch();
+        if(!full)showRemoteKeyboard(false);
         if(root.getWindowToken()!=null)
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
         expanded=full;
         ((ViewGroup)desktop.getParent()).removeView(desktop);
-        if(full)theater.addView(desktop,new LinearLayout.LayoutParams(FULL,0,1));
+        if(full)theaterScreen.addView(desktop,lp(FULL,FULL));
         else displaySlot.addView(desktop,lp(FULL,WRAP));
-        show(top,!full);show(body,!full);show(nav,!full);show(theater,full);
+        updateWorkspaceVisibility();
     }
     private void resetRemoteViews(){
+        if(padWide)widePad(false);else resetPad();
         controlId=0;
         expand(false);
         if(desktop!=null)desktop.stop();
-        if(pad!=null)pad.reset();
         setShift(false);
         if(directText!=null)directText.getText().clear();
+        if(rateLabel!=null)set(rateLabel,"等待首帧");
         if(keyboard!=null)show(keyboard,false);
         if(mode!=null)set(mode,"展开键盘");
         if(controls!=null)show(controls,false);
@@ -1132,6 +1237,92 @@ public final class MainActivity extends Activity {
         if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;
         if(idx<0||idx>=QUALITIES.length)return;
         emit("quality",controlId,QUALITIES[idx],false);
+    }
+    private boolean videoSession(long session){
+        return foreground&&!closing&&page==2&&showVideo&&session>0&&controlId==session
+                &&requestSid==seenSid&&ready();
+    }
+    private void toggleTouchMode(){
+        if(!videoSession(controlId))return;
+        boolean mouse=!desktop.mouseMode();
+        desktop.setMouseMode(mouse);
+        set(touchModeButton,mouse?"鼠标":"触屏");
+        toast(mouse?"滑动移动指针，双指轻点右键 · 双指捏合缩放":
+                "点哪里就点电脑哪里 · 长按拖动，双指捏合缩放");
+    }
+    private void toggleRemoteKeyboard(){
+        if(!videoSession(controlId))return;
+        if(!supports("desktop")){toast("请先更新电脑端以使用手机键盘");return;}
+        showRemoteKeyboard(directCard.getVisibility()!=View.VISIBLE);
+    }
+    private void showRemoteKeyboard(boolean open){
+        if(directCard==null)return;
+        if(!open){
+            if(directText.getWindowToken()!=null)
+                getSystemService(InputMethodManager.class).hideSoftInputFromWindow(directText.getWindowToken(),0);
+            directText.clearFocus();
+        }
+        show(directCard,open);
+        if(open){
+            final long session=controlId;
+            directText.requestFocus();
+            directText.post(()->{
+                if(expanded&&videoSession(session)&&directCard.getVisibility()==View.VISIBLE)
+                    getSystemService(InputMethodManager.class).showSoftInput(directText,InputMethodManager.SHOW_IMPLICIT);
+            });
+        }
+    }
+    private void chooseQuality(){
+        final long session=controlId;
+        if(!videoSession(session)||!supports("desktop"))return;
+        JSONObject view=obj(extra(),"view");
+        int current="saver".equals(view.optString("quality"))?0:"sharp".equals(view.optString("quality"))?2:1;
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("远程画质")
+                        .setSingleChoiceItems(new CharSequence[]{"省流","均衡","清晰"},current,(d,idx)->{
+                            d.dismiss();
+                            if(videoSession(session))setQuality(idx);
+                        }).setNegativeButton("关闭",null),
+                ()->videoSession(session)&&supports("desktop"));
+        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+    }
+    private void shortcuts(){
+        final long session=controlId;
+        final long connection=seenSid;
+        if(!videoSession(session))return;
+        CharSequence[] labels={"回车","退格","Tab","↑","↓","←","→","Ctrl+A","Ctrl+C","Ctrl+V","Ctrl+Z","Alt+Tab","F5"};
+        int[] keys={13,8,9,38,40,37,39,65,67,86,90,9,116};
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("发送快捷键")
+                        .setItems(labels,(d,idx)->{
+                            // Wait for the dialog to return focus; reject stale
+                            // selections on a changed connection or request.
+                            handler.postDelayed(()->{
+                                if(connection!=seenSid||!videoSession(session)||!controlling())return;
+                                if(idx>=7&&idx<=10)ctrl(keys[idx]);
+                                else if(idx==11){key(164,true);press(9);key(164,false);}
+                                else press(keys[idx]);
+                            },100);
+                        }).setNegativeButton("关闭",null),()->videoSession(session)&&seenSid==connection);
+        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+    }
+    private void remoteTools(){
+        final long session=controlId;
+        final long connection=seenSid;
+        if(!videoSession(session))return;
+        ArrayList<CharSequence> labels=new ArrayList<>();
+        ArrayList<Runnable> actions=new ArrayList<>();
+        labels.add("画面适应屏幕");actions.add(desktop::resetZoom);
+        labels.add("快捷键");actions.add(this::shortcuts);
+        if(supports("desktop")){
+            labels.add("画质");actions.add(this::chooseQuality);
+            if(arr(obj(extra(),"view"),"displays").length()>1){
+                labels.add("切换远程屏幕");actions.add(this::chooseDisplay);
+            }
+        }
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("远控工具")
+                        .setItems(labels.toArray(new CharSequence[0]),(d,idx)->{
+                            handler.post(()->{if(seenSid==connection&&videoSession(session))actions.get(idx).run();});
+                        }).setNegativeButton("关闭",null),()->videoSession(session)&&seenSid==connection);
+        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
     }
     private void chooseDisplay(){
         if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;
@@ -1216,6 +1407,54 @@ public final class MainActivity extends Activity {
             l.addView(t,params);
         }
     }
+    private void buildTouchpad(LinearLayout home){
+        // Keep a finger on the button rail and move a different finger on the pad.
+        padDock=new LinearLayout(this){
+            @Override public boolean dispatchTouchEvent(MotionEvent e){
+                int action=e.getActionMasked();
+                ViewParent parent=getParent();
+                if(parent!=null&&action==MotionEvent.ACTION_DOWN)parent.requestDisallowInterceptTouchEvent(true);
+                boolean accepted=super.dispatchTouchEvent(e);
+                if(parent!=null&&(!accepted||action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL))
+                    parent.requestDisallowInterceptTouchEvent(false);
+                return accepted;
+            }
+        };
+        padDock.setOrientation(LinearLayout.VERTICAL);
+        padDock.setMotionEventSplittingEnabled(true);
+        home.addView(padDock,lp(FULL,WRAP));
+        pad=new Trackpad(this,new TouchpadGestures.Output(){
+            public void move(int dx,int dy){event("{\"move\":{\"dx\":"+dx+",\"dy\":"+dy+"}}");}
+            public void wheel(int delta,boolean horizontal){
+                event("{\"wheel\":{\"horizontal\":"+horizontal+",\"delta\":"+delta+"}}");
+            }
+            public void button(TouchpadGestures.Button which,boolean down){mouse(which.wire,down);}
+        });
+        pad.setBackground(panel(MINT,15,LINE));pad.setAccent(SEA);
+        padDock.addView(pad,lp(FULL,dp(PAD_HEIGHT)));
+        LinearLayout rail=row(padDock,6);
+        rail.setMotionEventSplittingEnabled(true);
+        addPadButton(rail,"左键",TouchpadGestures.Button.LEFT);
+        addPadButton(rail,"中键",TouchpadGestures.Button.MIDDLE);
+        addPadButton(rail,"右键",TouchpadGestures.Button.RIGHT);
+    }
+    private void addPadButton(LinearLayout rail,String label,TouchpadGestures.Button which){
+        TextView button=cell(rail,label,false,()->pad.click(which)); // accessibility / keyboard click
+        padButtons[which.ordinal()]=button;
+        button.setOnTouchListener((v,e)->{
+            switch(e.getActionMasked()){
+                case MotionEvent.ACTION_DOWN:
+                    v.setPressed(controlling()&&pad.press(which));
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    pad.release(which);
+                    v.setPressed(false);
+                    break;
+            }
+            return true;
+        });
+    }
     private void remotePage(LinearLayout p){
         LinearLayout status=card(p);
         heading(status,"遥控 Windows 电脑");
@@ -1229,40 +1468,25 @@ public final class MainActivity extends Activity {
         displaySlot=stack(false);add(touch,displaySlot,0);
         desktop=new DesktopSurface(this,new DesktopSurface.Output(){
             public void point(int x,int y){event("{\"point\":{\"x\":"+x+",\"y\":"+y+"}}");}
-            public void left(boolean down){mouse("left",down);}
+            public void button(String which,boolean down){mouse(which,down);}
             public void wheel(int delta){event("{\"wheel\":{\"delta\":"+delta+",\"horizontal\":false}}");}
+            public void rate(String status){if(rateLabel!=null)set(rateLabel,status);}
             public void lost(){
                 stopRemote();toast("未收到有效的电脑画面，已停止遥控");
             }
         });
         displaySlot.addView(desktop,lp(FULL,WRAP));
-        expandButton=action(touch,"放大画面",false,()->expand(true));
-        videoTools=stack(false);add(touch,videoTools,0);
-        LinearLayout qualityRow=row(videoTools,10);
-        String[] qualityLabels={"省流","均衡","清晰"};
-        for(int k=0;k<QUALITIES.length;k++){
-            final int idx=k;
-            qualityButtons[k]=cell(qualityRow,qualityLabels[k],k==1,()->setQuality(idx));
-        }
-        displayButton=action(videoTools,"切换屏幕",false,this::chooseDisplay);
-        show(videoTools,false);
-        pad=new Trackpad(this,new Trackpad.Output(){
-            public void move(int dx,int dy){event("{\"move\":{\"dx\":"+dx+",\"dy\":"+dy+"}}");}
-            public void wheel(int delta){event("{\"wheel\":{\"horizontal\":false,\"delta\":"+delta+"}}");}
-            public void left(boolean down){mouse("left",down);}
-        });
-        pad.setBackground(panel(MINT,15,LINE));pad.setAccent(SEA);
-        touch.addView(pad,lp(FULL,dp(198)));
-        LinearLayout b=row(touch,8);
-        cell(b,"左键",false,()->tapMouse("left"));
-        cell(b,"中键",false,()->tapMouse("middle"));
-        cell(b,"右键",false,()->tapMouse("right"));
-        touchHint=line(touch,"",9);
-        LinearLayout shortcuts=row(touch,10);
+        expandButton=action(touch,"进入远控工作台",true,()->expand(true));
+        LinearLayout padArea=stack(false);add(touch,padArea,0);padTools=padArea;
+        padHome=stack(false);add(padArea,padHome,0);
+        buildTouchpad(padHome);
+        line(padArea,"双击第二下按住拖动。双指轻点右键、上下左右滚动，三指轻点中键。下方鼠标键可按住，同时滑动触控板。",9);
+        action(padArea,"横屏触控板",true,()->widePad(true));
+        LinearLayout shortcuts=row(padArea,10);
         cell(shortcuts,"Ctrl+C",false,()->ctrl('C'));
         cell(shortcuts,"Ctrl+V",false,()->ctrl('V'));
         cell(shortcuts,"Ctrl+Z",false,()->ctrl('Z'));
-        LinearLayout moreShortcuts=row(touch,8);
+        LinearLayout moreShortcuts=row(padArea,8);
         TextView[] compact={
                 cell(moreShortcuts,"Ctrl+A",false,()->ctrl('A')),
                 cell(moreShortcuts,"Ctrl+X",false,()->ctrl('X')),
@@ -1270,13 +1494,13 @@ public final class MainActivity extends Activity {
                 cell(moreShortcuts,"F5",false,()->press(116))
         };
         for(TextView btn:compact)btn.setPadding(dp(2),dp(6),dp(2),dp(6));
-        mode=action(touch,"展开键盘",true,()->{
+        mode=action(padArea,"展开键盘",true,()->{
             boolean open=keyboard.getVisibility()!=View.VISIBLE;
             show(keyboard,open);set(mode,open?"收起键盘":"展开键盘");
             if(open)keyboard.post(()->keyboard.requestRectangleOnScreen(
                     new Rect(0,0,keyboard.getWidth(),keyboard.getHeight()),false));
         });
-        keyboard=stack(false);add(touch,keyboard,5);
+        keyboard=stack(false);add(padArea,keyboard,5);
         for(String s:new String[]{"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"})keys(keyboard,s);
         LinearLayout r=row(keyboard,6);
         shift=cell(r,"Shift",false,()->setShift(!shiftNext));
@@ -1289,21 +1513,6 @@ public final class MainActivity extends Activity {
         LinearLayout keys=row(keyboard,6);
         cell(keys,"空格",false,()->press(32));cell(keys,"回车",false,()->press(13));
         show(keyboard,false);
-        directCard=card(controls);
-        heading(directCard,"直接输入文字（不经剪贴板）");
-        line(directCard,"发送到当前聚焦的电脑输入框，最多 256 个字符，不经过剪贴板。",5);
-        directText=sessionField(directCard,"输入中文或单行文字");
-        directText.setFilters(new InputFilter[]{new InputFilter.LengthFilter(256)});
-        directText.setOnEditorActionListener((v,action,event)->{
-            if(action==android.view.inputmethod.EditorInfo.IME_ACTION_DONE
-                    ||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER)){
-                if(event==null||event.getAction()==KeyEvent.ACTION_DOWN)sendDirectText();
-                return true;
-            }
-            return false;
-        });
-        action(directCard,"发送输入",true,this::sendDirectText);
-        show(directCard,false);
         LinearLayout typing=card(controls);
         heading(typing,"中文与长文本");
         line(typing,"双方先开启剪贴板共享。发送后等电脑收到，再按 Ctrl+V 粘贴。",5);
@@ -1524,34 +1733,21 @@ public final class MainActivity extends Activity {
         if(share==null&&!asking)requestSid=-1;
         boolean live=current>0;
         if(live&&controlId!=current){
-            pad.reset();setShift(false);controlId=current;
-            if(showVideo)desktop.watch(seenSid,current);
+            resetPad();setShift(false);controlId=current;
+            if(showVideo){
+                set(rateLabel,"等待首帧");
+                desktop.watch(seenSid,current);
+                expand(true);
+            }
             panes[2].post(()->panes[2].scrollTo(0,0));
         }
         boolean unlocked=share==null&&!asking;
-        boolean videoExtras=live&&showVideo&&supports("desktop");
         styleMode(viewMode,showVideo,unlocked);styleMode(padMode,!showVideo,unlocked);
         show(controls,live);show(hostAccess,unlocked);show(displaySlot,showVideo);
-        show(pad,!showVideo);show(expandButton,showVideo);
-        show(videoTools,videoExtras);show(directCard,videoExtras);
-        if(videoExtras){
-            JSONObject view=obj(extra(),"view");
-            String quality=view.optString("quality","balanced");
-            for(int k=0;k<QUALITIES.length;k++)
-                styleMode(qualityButtons[k],QUALITIES[k].equals(quality),true);
-            JSONArray displays=arr(view,"displays");
-            int currentDisplay=view.optInt("current",0);
-            boolean multi=displays.length()>1;
-            show(displayButton,multi);
-            if(multi){
-                String currentLabel=currentDisplay>=0&&currentDisplay<displays.length()
-                        ?displays.optString(currentDisplay):"屏幕 "+(currentDisplay+1);
-                set(displayButton,"切换屏幕 · "+currentLabel);
-            }
-        }
-        set(largeTitle,"正在控制 · "+peer);
-        set(touchHint,showVideo?"轻点画面选择，滑动定位，长按拖动，两指上下滚动。放大后可横屏使用。":
-                "单指滑动指针，两指上下滚动。电脑端按 Esc 可停止。");
+        show(padTools,!showVideo);show(expandButton,showVideo);
+        enable(typeButton,supports("desktop"));
+        set(largeTitle,peer.isEmpty()?"远控工作台":peer);
+        set(padTitle,peer.isEmpty()?"横屏触控板":peer+" · 触控板");
         show(request,!host);
         enable(request,live||asking||unlocked&&!link.optBoolean("mobile"));
         set(request,live?"结束遥控":asking?"取消请求":!ready?"先连接电脑":showVideo?"请求远程桌面":"申请键鼠遥控");

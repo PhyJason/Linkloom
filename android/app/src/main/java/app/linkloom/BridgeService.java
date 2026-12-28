@@ -50,6 +50,7 @@ public final class BridgeService extends Service {
     private static native boolean nativeHostFrame(long sid,long id,byte[] jpeg,int length);
     private static native String nativeHostInput(long sid,long id);
     private static native boolean nativeHostPhase(long sid,long id,boolean offer);
+    private static native int nativeHostInterval(long sid,long id);
 
     private final ExecutorService files=Executors.newSingleThreadExecutor();
     private final ExecutorService bookIo=Executors.newSingleThreadExecutor();
@@ -114,6 +115,10 @@ public final class BridgeService extends Service {
                         && nativeHostPhase(sid,id,"offer".equals(phase));
             }catch(RuntimeException|LinkageError e){return false;}
         }
+    }
+    static int hostInterval(long sid,long id){
+        try{return active==null?200:nativeHostInterval(sid,id);}
+        catch(RuntimeException|LinkageError e){return 200;}
     }
     static void hostPermit(long sid,long id,boolean ok,boolean control){
         BridgeService s=active;

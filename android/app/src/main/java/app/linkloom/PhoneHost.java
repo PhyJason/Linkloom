@@ -526,22 +526,26 @@ public final class PhoneHost extends Service {
         private final ImageReader images;
         private final EncodedFrame bytes=new EncodedFrame();
         private final int[] qualities={72,46,28,14};
+        private final int interval;
         private final Pixels rgba=new Pixels();
         private Bitmap bitmap;
-        Frames(ImageReader images,Request request){this.images=images;this.request=request;}
-        private void jpeg(Image image){
+        Frames(ImageReader images,Request request){
+            this.images=images;this.request=request;
+            interval=BridgeService.hostInterval(request.sid,request.id);
+        }
+        private boolean jpeg(Image image){
             int w=image.getWidth(),h=image.getHeight();
             Image.Plane plane=image.getPlanes()[0];
             if(plane.getPixelStride()!=4)throw new IllegalArgumentException();
             ByteBuffer pixels=rgba.prepare(plane.getBuffer(),w,h,plane.getRowStride());
-            if(pixels==null)return; // keep sending the existing JPEG at the same cadence
+            if(pixels==null)return false;
             if(bitmap==null)bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
             else if(bitmap.getWidth()!=w||bitmap.getHeight()!=h)throw new IllegalArgumentException();
             bitmap.copyPixelsFromBuffer(pixels);
             for(int quality:qualities){
                 bytes.reset();
                 if(bitmap.compress(Bitmap.CompressFormat.JPEG,quality,bytes)&&bytes.size()<=400*1024)
-                    return;
+                    return true;
             }
             throw new IllegalStateException();
         }
@@ -554,8 +558,8 @@ public final class PhoneHost extends Service {
                 if(!valid())return;
                 boolean changed;
                 try(Image im=images.acquireLatestImage()){
-                    changed=im!=null;
-                    if(changed){lastImage=now();jpeg(im);}
+                    changed=false;
+                    if(im!=null){lastImage=now();changed=jpeg(im);}
                 }
                 // Static phone displays do not always produce new buffers.
                 if(valid()&&bytes.size()!=0&&(changed||now()-lastFrame>=850)){
@@ -564,7 +568,7 @@ public final class PhoneHost extends Service {
                     }
                     lastFrame=now();
                 }
-                if(valid())worker.postDelayed(this,Math.max(1,200-(now()-start)));
+                if(valid())worker.postDelayed(this,Math.max(1,interval-(now()-start)));
             }catch(RuntimeException|LinkageError|OutOfMemoryError e){
                 MAIN.post(()->{if(current==request)end("画面编码失败，已停止共享。");});
             }

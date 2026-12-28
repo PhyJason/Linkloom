@@ -19,6 +19,7 @@ pub struct Capabilities {
     pub desktop: bool,
     pub viewer: bool,
     pub frame_pulse: bool,
+    pub quick_video: bool,
 }
 
 impl Capabilities {
@@ -28,7 +29,8 @@ impl Capabilities {
             shelf: encrypted,
             desktop: cfg!(windows),
             viewer: true,
-            frame_pulse: cfg!(windows),
+            frame_pulse: true,
+            quick_video: true,
         }
     }
 }

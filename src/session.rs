@@ -439,7 +439,6 @@ pub(crate) fn run_session(
                         let mut m=app.lock().unwrap();
                         caps.shelf &= encrypted;
                         caps.desktop &= !m.link.mobile;
-                        caps.frame_pulse &= !m.link.mobile && cfg!(windows);
                         m.link.extra.caps=caps;
                         negotiated=true;
                     }
@@ -540,6 +539,23 @@ pub(crate) fn run_session(
                                 let wake = m.frame_wake.clone();
                                 drop(m);
                                 if let Some(wake) = wake { wake.post(); }
+                            }
+                        }
+                    }
+                    #[cfg(target_os="android")]
+                    Msg::FramePulse { id, x, y, .. } if negotiated => {
+                        if kvm.id == Some(id) && kvm.viewing {
+                            let mut m = app.lock().unwrap();
+                            if m.link.extra.caps.frame_pulse && m.sharing.as_ref()
+                                .is_some_and(|s| s.id == id && s.phase == "sending" && s.side == "view")
+                            {
+                                if let Some(frame) = m.frame.as_mut() {
+                                    (frame.x, frame.y) = (x, y);
+                                } else {
+                                    m.frame = Some(crate::video::Frame { jpeg: Vec::new(), x, y });
+                                }
+                                drop(m);
+                                crate::frame_changed();
                             }
                         }
                     }
@@ -1132,8 +1148,11 @@ impl Kvm {
                     self.displays = choices;
                 }
             }
-            let smart = app.lock().unwrap().link.extra.caps.frame_pulse;
-            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen, smart));
+            let (smart, quick) = {
+                let m = app.lock().unwrap();
+                (m.link.extra.caps.frame_pulse, m.link.quick_video())
+            };
+            self.sender = Some(crate::video::Sender::start(id, w.tx.clone(), screen, smart, quick));
         }
         Ok(())
     }

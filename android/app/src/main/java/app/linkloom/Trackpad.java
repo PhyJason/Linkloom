@@ -7,130 +7,116 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 
-/** A relative pointer surface. Only gestures inside this foreground view become events. */
+/** Android pointer routing and frame batching for the relative touchpad. */
 final class Trackpad extends View {
-    interface Output {
-        void move(int dx,int dy);
-        void wheel(int delta);
-        void left(boolean down);
-    }
-    private final Output output;
+    private final TouchpadGestures gestures;
     private final float density;
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final int slop;
+    private float[] grid=new float[0];
     private int accent=0xff007c6e;
-    void setAccent(int color){accent=color;invalidate();}
-    private boolean touching, dragging, moved, scrolling;
-    private float x, y, originX, originY, dx, dy, scroll;
-    private final Runnable hold=() -> beginDrag();
+    private boolean touching, tracking, frameQueued;
+    private float x,y;
+    private final Runnable frame=this::flushFrame;
 
-    Trackpad(Context context, Output output) {
+    Trackpad(Context context,TouchpadGestures.Output output){
         super(context);
-        this.output=output;
         density=getResources().getDisplayMetrics().density;
-        slop=ViewConfiguration.get(context).getScaledTouchSlop();
-        setContentDescription("触控板。单指移动，轻点左键，长按拖拽，双指滚动。");
+        ViewConfiguration config=ViewConfiguration.get(context);
+        gestures=new TouchpadGestures(output,config.getScaledTouchSlop(),
+                Math.min(config.getScaledDoubleTapSlop(),28*density),
+                2.6f/density,18*density,220,ViewConfiguration.getDoubleTapTimeout());
+        setContentDescription("触控板。单指轻点左键，连续轻点双击，第二下按住拖动。双指轻点右键或滑动滚动，三指轻点中键。");
         setClickable(true);
+        setFocusable(true);
     }
 
-    private void beginDrag(){
-        if(!touching || scrolling || moved) return;
-        dragging=true;
-        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-        output.left(true); invalidate();
-    }
-
-    private void flush() {
-        removeCallbacks(frame);hasPending=false;
-        if(!touching) return;
-        int mx=Math.round(dx), my=Math.round(dy);
-        dx-=mx; dy-=my;
-        if(mx!=0 || my!=0) output.move(mx,my);
-    }
+    void setAccent(int color){accent=color;invalidate();}
 
     void reset(){
-        removeCallbacks(hold);removeCallbacks(frame);hasPending=false;
-        if(dragging) output.left(false);
-        touching=dragging=moved=scrolling=false;
-        dx=dy=scroll=0;
-        if(getParent()!=null) getParent().requestDisallowInterceptTouchEvent(false);
+        clearFrame();
+        gestures.cancel();
+        touching=tracking=false;
         invalidate();
     }
+
+    boolean press(TouchpadGestures.Button button){return gestures.press(button);}
+    void release(TouchpadGestures.Button button){gestures.release(button);}
+    void click(TouchpadGestures.Button button){gestures.click(button);}
 
     @Override public boolean performClick(){
         super.performClick();
-        output.left(true); output.left(false);
+        click(TouchpadGestures.Button.LEFT);
         return true;
     }
 
-    @Override public boolean onTouchEvent(MotionEvent e) {
-        switch(e.getActionMasked()){
-            case MotionEvent.ACTION_DOWN:
-                reset();
-                getParent().requestDisallowInterceptTouchEvent(true);
-                touching=true;
-                x=originX=e.getX();y=originY=e.getY();
-                postDelayed(hold,ViewConfiguration.getLongPressTimeout());
-                break;
-            case MotionEvent.ACTION_POINTER_DOWN:
-                if(!touching) return true;
-                removeCallbacks(hold);
-                if(dragging) output.left(false);
-                dragging=false; scrolling=true; moved=true;
-                y=(e.getY(0)+e.getY(1))/2;
-                break;
-            case MotionEvent.ACTION_MOVE:
-                if(!touching) return true;
-                if(scrolling) {
-                    if(e.getPointerCount()<2) return true;
-                    float cy=(e.getY(0)+e.getY(1))/2;
-                    scroll+=(cy-y)/(21*density); y=cy;
-                    int steps=Math.max(-8,Math.min(8,(int)scroll));
-                    if(steps!=0) {output.wheel(120*steps);scroll-=steps;}
-                } else {
-                    if(!moved && !dragging && Math.hypot(e.getX()-originX,e.getY()-originY)<slop)
-                        return true;
-                    removeCallbacks(hold); moved=true;
-                    dx+=(e.getX()-x)*2.6f/density; dy+=(e.getY()-y)*2.6f/density;
-                    x=e.getX(); y=e.getY();
-                    if(!hasPending){hasPending=true;postOnAnimation(frame);}
-                }
-                break;
-            case MotionEvent.ACTION_POINTER_UP:
-                // Do not turn a completed two-finger scroll into a one-finger click.
-                if(scrolling) reset();
-                break;
-            case MotionEvent.ACTION_UP:
-                if(touching){
-                    flush();
-                    if(!moved && !dragging && !scrolling) performClick();
-                }
-                reset();
-                break;
-            case MotionEvent.ACTION_CANCEL:
-                reset();
-                break;
+    @Override public boolean onTouchEvent(MotionEvent e){
+        int action=e.getActionMasked(),i=e.getActionIndex();
+        if(action==MotionEvent.ACTION_DOWN){
+            tracking=true;
+            gestures.down(e.getPointerId(0),e.getX(),e.getY(),e.getEventTime());
+        }else if(!tracking){
+            return true;
+        }else if(action==MotionEvent.ACTION_POINTER_DOWN){
+            positions(e,-1);
+            gestures.down(e.getPointerId(i),e.getX(i),e.getY(i),e.getEventTime());
+        }else if(action==MotionEvent.ACTION_MOVE){
+            // A coalesced move can include crossing the tap threshold even if it ends near the origin.
+            for(int h=0;h<e.getHistorySize();h++){positions(e,h);gestures.motion();}
+            positions(e,-1);gestures.motion();
+            if(gestures.pendingMove()&&!frameQueued){frameQueued=true;postOnAnimation(frame);}
+        }else if(action==MotionEvent.ACTION_POINTER_UP||action==MotionEvent.ACTION_UP){
+            positions(e,-1);gestures.motion();
+            gestures.up(e.getPointerId(i),e.getEventTime());
+            if(action==MotionEvent.ACTION_UP){clearFrame();tracking=false;}
+        }else if(action==MotionEvent.ACTION_CANCEL){
+            clearFrame();gestures.cancelTouch();tracking=false;
         }
-        invalidate();
+        touching=tracking&&e.getPointerCount()==1;
+        if(touching){x=e.getX();y=e.getY();}
+        postInvalidateOnAnimation();
         return true;
     }
 
-    private boolean hasPending;
-    private final Runnable frame=() -> {hasPending=false;flush();};
+    private void positions(MotionEvent e,int history){
+        for(int p=0;p<e.getPointerCount();p++){
+            gestures.position(e.getPointerId(p),history<0?e.getX(p):e.getHistoricalX(p,history),
+                    history<0?e.getY(p):e.getHistoricalY(p,history));
+        }
+    }
+
+    private void flushFrame(){frameQueued=false;gestures.flushMoves();}
+    private void clearFrame(){removeCallbacks(frame);frameQueued=false;}
+
+    @Override protected void onSizeChanged(int w,int h,int ow,int oh){
+        super.onSizeChanged(w,h,ow,oh);
+        float step=16*density, margin=13*density;
+        int cols=Math.max(0,(int)((w-2*margin)/step)+1);
+        int rows=Math.max(0,(int)((h-2*margin)/step)+1);
+        grid=new float[cols*rows*2];
+        float sx=(w-(cols-1)*step)/2,sy=(h-(rows-1)*step)/2;
+        int i=0;
+        for(int r=0;r<rows;r++)for(int c=0;c<cols;c++){
+            grid[i++]=sx+c*step;grid[i++]=sy+r*step;
+        }
+    }
 
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);
         paint.setColor((accent&0xffffff)|0x29000000);
-        for(float px=15*density;px<getWidth();px+=16*density)
-            for(float py=14*density;py<getHeight();py+=16*density)
-                c.drawCircle(px,py,density,paint);
-        paint.setTextSize(14*getResources().getDisplayMetrics().scaledDensity);
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(accent);
-        c.drawText(dragging?"拖拽中 · 松开即放下":scrolling?"双指滚动":"轻点选择   /   长按拖拽",getWidth()/2f,getHeight()/2f,paint);
-        if(touching && !scrolling){
-            paint.setColor((accent&0xffffff)|0x22000000);c.drawCircle(x,y,24*density,paint);
-            paint.setColor((accent&0xffffff)|0x88000000);c.drawCircle(x,y,6*density,paint);
+        paint.setStrokeWidth(2*density);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        c.drawPoints(grid,paint);
+        if(touching&&!gestures.scrolling()){
+            paint.setColor((accent&0xffffff)|0x22000000);c.drawCircle(x,y,22*density,paint);
+            paint.setColor((accent&0xffffff)|0x88000000);c.drawCircle(x,y,5*density,paint);
+        }
+        String prompt=gestures.dragging()?"拖动中 · 松开即放下":
+                gestures.scrolling()?"双指滚动":!tracking?"以指滑动 · 轻点选择":null;
+        if(prompt!=null){
+            paint.setTextSize(14*getResources().getDisplayMetrics().scaledDensity);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(accent);
+            c.drawText(prompt,getWidth()/2f,getHeight()/2f-(paint.ascent()+paint.descent())/2,paint);
         }
     }
 }

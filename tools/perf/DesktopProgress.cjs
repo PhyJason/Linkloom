@@ -197,13 +197,43 @@ async function main(){
     assert.deepEqual(wake,{op:'bookWake',sid:7,id:1,value:'02:11:22:33:44:55'});
     await current.locator('#bookGroup').selectOption('g:工作室');
     assert.equal(await current.locator('.bookRow:visible [data-op=bookWakeOpen]').count(),0);
+    const testIn=op=>current.evaluate(op=>window.testIpc.slice(1).map(s=>JSON.parse(s)).filter(a=>a.op===op),op);
+    const hash='F'.repeat(64);
+    await current.evaluate(({fixture,hash})=>{
+      window.sync({...fixture,sid:8,link:{phase:''},incoming:null,outgoing:null,net_busy:false,
+        nics:[{route:'局域网',ip:'192.168.1.55'}],net_candidates:[
+          {index:25,name:'家庭 Wi-Fi',alias:'无线局域网',addresses:['192.168.1.55'],fingerprint:hash}
+        ]})
+    },{fixture,hash});
+    await current.locator('[data-op=repair]').first().click();
+    assert.equal((await testIn('diagnose')).length,1);
+    await current.locator('[data-op=trustNetworkOpen]').click();
+    assert.match(await current.locator('#modal').innerText(),/家庭 Wi-Fi/);
+    assert.equal((await testIn('trustNetwork')).length,0);
+    await shot(current,'trust-network');
+    await current.locator('[data-op=trustNetwork]').click();
+    assert.deepEqual(await testIn('trustNetwork'),[{op:'trustNetwork',sid:8,id:25,value:hash}]);
+    await current.locator('[data-op=close]').first().click();
+    await current.locator('#nav [data-op=remote]').click();
+    await current.locator('[data-op=usbPhone]').click();
+    assert.match(await current.locator('#modal').innerText(),/不需要连屿无障碍服务/);
+    await current.locator('[data-op=usbLaunch]').click();
+    assert.deepEqual(await testIn('usbPhone'),[{op:'usbPhone',sid:8}]);
+    await current.evaluate(fixture=>window.sync({...fixture,sid:9}),fixture);
+    assert.equal(await current.locator('.trustHint').isVisible(),true);
+    assert.equal((await testIn('unattended')).length,0);
+    await current.locator('.trustHint [data-op=unattendedAsk]').click();
+    assert.match(await current.locator('#modal').innerText(),/最长 15 分钟/);
+    await current.locator('[data-op=unattendedOn]').click();
+    assert.deepEqual(await testIn('unattended'),[{op:'unattended',sid:9,ok:true}]);
+    assert.equal(await current.locator('.trustHint').count(),0);
     assert.deepEqual(errors,[]);
     const bytesA=Buffer.byteLength(`window.sync(${JSON.stringify(fixture)})`);
     const bytesB=Buffer.byteLength('window.syncProgress(7,[[11,33554432],[14,16777216]])');
     console.log(JSON.stringify({ref,batch:'120 ticks, median of 7 batches (JS/DOM only)',
       baseMs,updatedMs,speedup:baseMs/updatedMs,bytesA,bytesB,
       frameRequests,jpegBodies,
-      checks:'meter updates, focus/caret/scroll, motion, reduced motion, bounded JPEG, identical reuse, changed JPEG, stop, groups, local wake dialog IPC'},null,2));
+      checks:'meter/focus/scroll, motion, bounded JPEG, stop, groups, WoL, selected private-network confirmation, USB action, optional one-session approval'},null,2));
   }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

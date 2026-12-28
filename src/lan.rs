@@ -307,6 +307,7 @@ mod tests {
         assert_eq!(route("ZeroTier One [abc]", Ipv4Addr::LOCALHOST), "ZeroTier");
     }
 
+    #[cfg(windows)]
     #[test]
     fn wake_packet_is_exact_and_only_accepts_unicast_mac() {
         let expected = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
@@ -323,6 +324,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn wake_route_is_single_local_broadcast_never_an_overlay() {
         let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();

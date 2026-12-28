@@ -3,14 +3,26 @@ $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 $env:PSModulePath = $PSHOME + '\Modules'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+@NETWORK_IDENTITY@
 try {
     Import-Module ($PSHOME + '\Modules\NetConnection\NetConnection.psd1')
-    $types = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory })
+    $profiles = @(Get-NetConnectionProfile)
+    $types = @($profiles | ForEach-Object { [string]$_.NetworkCategory })
     if ($types -contains 'Private') { 'private' }
     if ($types -contains 'Public') { 'public' }
     if ($types -contains 'DomainAuthenticated') { 'domain' }
     'profiles'
 } catch { 'profile-unavailable' }
+try {
+    Import-Module ($PSHOME + '\Modules\NetAdapter\NetAdapter.psd1')
+    Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
+    $physical = @(Get-NetAdapter -Physical)
+    foreach ($profile in @($profiles | Where-Object NetworkCategory -eq 'Public' | Select-Object -First 8)) {
+        $identity = Get-LanProfileIdentity $profile $physical
+        if ($identity) { 'candidate ' + ($identity | ConvertTo-Json -Compress) }
+    }
+} catch { 'candidates-unavailable' }
 function MatchesPort($values) {
     foreach ($v in $values) {
         if ($v -eq 'Any' -or $v -eq '47830') { return $true }

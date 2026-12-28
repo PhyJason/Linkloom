@@ -47,6 +47,19 @@ impl Quality {
             interval: Duration::from_millis(ms),
         }
     }
+
+    fn interval(self, quick: bool) -> Duration {
+        if quick && self != Self::Saver {
+            Duration::from_millis(67)
+        } else {
+            self.profile().interval
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn phone_interval_ms(quick: bool) -> i32 {
+    if quick { 83 } else { 200 }
 }
 
 pub struct Frame {
@@ -161,7 +174,7 @@ pub struct Sender {
 #[cfg(windows)]
 impl Sender {
     // Called only after an explicit "view" permission, never for edge/keyboard sharing.
-    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target, smart: bool) -> Self {
+    pub fn start(id: u32, tx: Queue<Msg>, target: screen::Target, smart: bool, quick: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let (fail, error) = bounded(1);
@@ -170,12 +183,20 @@ impl Sender {
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             let mut adaptive = Adaptive::default();
+            let mut last_post: Option<Instant> = None;
             while !signal.load(Ordering::Acquire) {
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let quality = *selected.lock().unwrap();
-                let result = capture.capture(&target, quality).and_then(|frame| {
+                let congested = quick && tx.len() > 1 && last_post.is_some_and(|at| {
+                    tick.duration_since(at) < Duration::from_millis(750)
+                });
+                let result = if congested {
+                    // Do not capture another full image while old bulk data is
+                    // still queued. Continue enforcing the authorized desktop.
+                    target.validate()
+                } else { capture.capture(&target, quality).and_then(|frame| {
                     if signal.load(Ordering::Acquire) {
                         return Ok(());
                     }
@@ -184,6 +205,7 @@ impl Sender {
                     } else {
                         Update::Image
                     };
+                    if update != Update::None { last_post = Some(tick); }
                     match update {
                         Update::Image => publish(&tx, &signal, id, &frame),
                         Update::Cursor => tx
@@ -199,12 +221,12 @@ impl Sender {
                             .map_err(|_| anyhow::anyhow!("画面传输拥堵，请稍后重连")),
                         Update::None => Ok(()),
                     }
-                });
+                }) };
                 if let Err(e) = result {
                     let _ = fail.try_send(e.to_string());
                     break;
                 }
-                thread::sleep(quality.profile().interval.saturating_sub(tick.elapsed()));
+                thread::sleep(quality.interval(quick).saturating_sub(tick.elapsed()));
             }
         });
         Self {
@@ -273,9 +295,12 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::wire::Wire;
+    #[cfg(windows)]
     use std::net::{TcpListener, TcpStream};
 
+    #[cfg(windows)]
     #[test]
     fn quality_names_and_defaults_are_stable() {
         assert_eq!(Quality::default(), Quality::Balanced);
@@ -287,8 +312,27 @@ mod tests {
             assert_eq!(serde_json::to_value(quality).unwrap(), name);
             assert_eq!(quality.profile().interval, Duration::from_millis(ms));
         }
+        assert_eq!(Quality::Saver.interval(true), Duration::from_millis(250));
+        assert_eq!(Quality::Balanced.interval(true), Duration::from_millis(67));
+        assert_eq!(Quality::Sharp.interval(true), Duration::from_millis(67));
     }
 
+    #[test]
+    fn phone_cadence_requires_negotiation_and_a_nonrelay_path() {
+        assert_eq!(phone_interval_ms(false), 200);
+        assert_eq!(phone_interval_ms(true), 83);
+        let mut link = crate::model::Link::default();
+        assert!(!link.quick_video());
+        link.extra.caps.quick_video = true;
+        link.route = "中继".into();
+        assert!(!link.quick_video());
+        for path in ["局域网", "UDP 直连"] {
+            link.route = path.into();
+            assert!(link.quick_video());
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn adaptive_never_skips_changed_jpeg_and_recovers_with_a_full_refresh() -> Result<()> {
         let target = screen::Target::resolve("")?;
@@ -311,6 +355,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn coalesced_frame_wake_rearms_after_each_ui_turn() {
         use std::sync::atomic::AtomicUsize;
@@ -324,6 +369,7 @@ mod tests {
         assert_eq!(signals.load(Ordering::Relaxed), 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn static_720p_payload_over_ten_seconds() -> Result<()> {
         let (w, h) = (1280, 720);
@@ -361,11 +407,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn live_quality_change_reencodes_static_synthetic_frame() -> Result<()> {
         let target = screen::Target::resolve("")?;
         let (tx, rx) = bounded(2);
-        let sender = Sender::start(1, tx, target.clone(), true);
+        let sender = Sender::start(1, tx, target.clone(), true, false);
         let mut decoder = Decoder::default();
         let mut previous = Vec::new();
         for quality in [
@@ -400,6 +447,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn synthetic_video_over_clear_file_profile() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;

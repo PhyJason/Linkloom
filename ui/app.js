@@ -38,6 +38,7 @@ const put=(id,html)=>{let el=$(id);if(el.last!==html){let pos=el.querySelector('
 const sum=items=>sizes(items.reduce((n,f)=>n+f.size,0));
 const titles={files:'文件互传',keys:'键鼠共享',remote:'远程桌面',book:'设备簿',history:'传输记录',settings:'设置',guide:'使用教程'};
 let m,tab='files',panel='',side='right',lastNote=0,timer,dialogKey='',beforeGuide='files';
+let networkTarget=null,trustHintSid=-1;
 const navigation=['files','keys','remote','book','history'];
 let bookDraft,bookPreset,bookSearch='',bookGroup='';
 let chatDraft='',directDraft='',lastSid=-1,lastChatSig='';
@@ -173,6 +174,8 @@ window.sync=(data,meters)=>{
   if(live(data.sharing)&&!live(m?.sharing)&&!data.mini&&!leaving){tab='remote';panel='';window.scrollTo(0,0)}
   if(live(m?.sharing)&&(!live(data.sharing)||data.mini||data.sid!==m.sid||data.sharing?.id!==m.sharing?.id)){resetView();put('page','')}
   const first=!m,connected=m?.link.phase!=='ready'&&data.link.phase==='ready';
+  if(connected&&data.link.encrypted)trustHintSid=data.sid;
+  if(data.link.phase!=='ready')trustHintSid=-1;
   const found=!!m&&!m.link.phase&&!data.link.phase&&data.peers.some(p=>!m.peers.some(prev=>prev.ip===p.ip));
   m=data;
   if(resized){
@@ -415,12 +418,12 @@ function remotePage(){
  <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}${!phone&&caps.frame_pulse?'<span class="badge smartVideo" title="画面不变时优先传光标和心跳，保持原画质量">智能省流</span>':''}<small id="frameState">等待首帧</small></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
  <div class="viewport"><p>等待对方共享画面…</p><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div>
- <div class="row remoteHint">${i(phone?'phone':'keys')}<span>${phone?(k.touch?'左键点按或拖动滑动，可返回桌面打开普通应用。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span></div></section>`;
+ <div class="row remoteHint">${i(phone?'phone':'keys')}<span>${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span></div></section>`;
  const ask=remotePending(k)&&k.phase==='asking',receiving=k?.side==='view'&&k.phase==='receiving';
  const main=ask?btn('stop','取消请求','stop','white',k.id):receiving?btn('stop','停止共享','stop','danger',k.id):!ready()?btn('connect','连接设备','link','primary',0,!!l.phase):btn('viewRequest',l.mobile?'查看手机':'请求远程控制',l.mobile?'phone':'remote','primary',0,!!k);
  const title=ask?'等待对方允许':receiving?'正在共享选定的屏幕':ready()?'远程操作 '+l.peer:'查看并操作其他设备';
  const desc=receiving?'对方可以看见屏幕并操作本机。按 Esc 立即结束。':k&&!ask?'请先结束当前的键鼠共享。':l.mobile?'手机端确认后可查看画面；单独授权后还能点按和滑动。':'对方确认后，查看电脑或手机画面并进行操作。';
- return `<div class="rows"><section class="hero remoteCover"><div class="intro"><div class="tag"><span class="dot"></span>${ready()?esc(l.route):'Windows · Android'}</div><h2>${text(title)}</h2><p>${desc}</p><div class="buttons">${main}${l.phase?'':btn('relay','自建中继','relay','white')}</div></div><div class="art">${art}</div></section>
+ return `<div class="rows"><section class="hero remoteCover"><div class="intro"><div class="tag"><span class="dot"></span>${ready()?esc(l.route):'Windows · Android'}</div><h2>${text(title)}</h2><p>${desc}</p><div class="buttons">${main}${l.phase?'':btn('usbPhone','USB 控制手机','phone','white')+btn('relay','自建中继','relay','white')}</div></div><div class="art">${art}</div></section>
  <section class="sheet remoteNotes">${rowTitle('开始之前','lock',btn('guide','远控教程','guide','text'))}
  <p><b>连接</b>　同网优先直连。异地可手填虚拟网地址，或使用自建中继。请核对双方验证码。</p>
  <p><b>权限</b>　仅本次授权，双方都可停止。共享期间请关闭私人窗口。</p>
@@ -430,7 +433,7 @@ function remotePage(){
  <p><b>关屏</b>　关闭显示器后，只有 Windows 仍识别选定的屏幕、保持唤醒且已解锁时才能继续。关机或睡眠时无法连接。</p>
  ${screenOption()}`}</section></div>`
 }
-let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,leaving=false;
+let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,queuedFrame=null,leaving=false;
 const pointQueue=[];
 const focusLive=()=>live(m?.sharing)&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
 const viewerReady=()=>!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
@@ -441,8 +444,13 @@ function finishFrame(load){
  if(!load||frameLoad!==load)return;
  frameLoad=null;clearTimeout(load.timeout);
  if(load.url)URL.revokeObjectURL(load.url)
+ if(queuedFrame){
+   const next=queuedFrame;queuedFrame=null;
+   queueMicrotask(()=>window.frame(...next))
+ }
 }
 function resetView(){
+ queuedFrame=null;
  clearTimeout(scheduled);scheduled=0;pointQueue.length=0;
  clearTimeout(frameTimer);
  const img=$('displayFrame');
@@ -526,7 +534,7 @@ function bindViewer(){
     if(!m.sharing.touch){img.style.cursor='default';return}
     // One user drag generates one bounded gesture on release. Never send keys,
     // mouse hover, incomplete presses or gestures that leave the image.
-    let press=null;
+    let press=null,wheelAt=-Infinity;
     const point=e=>{
         const r=img.getBoundingClientRect();
         const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
@@ -548,6 +556,19 @@ function bindViewer(){
         const g={...a.p,toX:p.x,toY:p.y,ms:Math.round(Math.max(60,Math.min(650,dt)))};
         send('phoneTouch',{id:m.sharing.id,value:JSON.stringify(g)})
     };
+    img.addEventListener('wheel',e=>{
+        if(!focusLive()||!m.sharing.touch||press||e.ctrlKey)return;
+        const p=point(e);if(!p)return;
+        const axis=Math.abs(e.deltaX)>Math.abs(e.deltaY)?'x':'y';
+        const delta=axis==='x'?e.deltaX:e.deltaY;
+        if(!delta)return;
+        e.preventDefault();
+        const t=performance.now();if(t-wheelAt<210)return;wheelAt=t;
+        const inner=(value,lo,hi)=>Math.max(Math.round(lo*65535),Math.min(Math.round(hi*65535),value));
+        const x=inner(p.x,.28,.72),y=inner(p.y,.28,.72),step=Math.sign(delta)*15500;
+        send('phoneTouch',{id:m.sharing.id,value:JSON.stringify({x,y,
+            toX:axis==='x'?inner(x-step,.18,.82):x,toY:axis==='y'?inner(y-step,.18,.82):y,ms:145})})
+    },{passive:false});
     return
  }
  img.onpointerdown=e=>{
@@ -585,7 +606,13 @@ const wantsFrame=(sid,id)=>m?.sid===sid&&m.sharing?.id===id&&live(m.sharing)&&!m
 // a time; a slower renderer skips intervening frames instead of queuing them.
 window.frame=async(sid,id)=>{
  const img=$('displayFrame');
- if(frameLoad||!img||document.hidden||!wantsFrame(sid,id))return;
+ if(!img||document.hidden||!wantsFrame(sid,id))return;
+ if(frameLoad){
+   // A resource request already in flight takes the current native slot.
+   // Only retain a new notification once that response has been selected.
+   if(frameLoad.response)queuedFrame=[sid,id];
+   return
+ }
  const load={img,abort:new AbortController(),url:''};
  frameLoad=load;
  load.timeout=setTimeout(()=>{
@@ -595,6 +622,7 @@ window.frame=async(sid,id)=>{
    const headers=img.jpegTag?{'X-Linkloom-Jpeg':img.jpegTag}:{};
    const response=await fetch(`/frame/${sid}/${id}`,{cache:'no-store',mode:'same-origin',signal:load.abort.signal,headers});
    if(frameLoad!==load||!img.isConnected||!wantsFrame(sid,id)){finishFrame(load);return}
+   load.response=true;
    load.tag=response.headers.get('X-Linkloom-Jpeg');
    load.x=Number(response.headers.get('X-Linkloom-X'));
    load.y=Number(response.headers.get('X-Linkloom-Y'));
@@ -831,7 +859,8 @@ function render(){
  const broadcasting=k?.side==='view'&&k.phase==='receiving';
  const bar=k&&k.phase!=='offer'&&!live(k)?`<div class="activebar space ${broadcasting?'broadcasting':''}"><span>${i(k.side==='view'?'remote':'keys')}　${shareTitle(k)}${broadcasting?' · '+esc(m.link.peer):''}${k.phase==='receiving'?' · Esc 停止':''}</span>${btn('stop','停止','stop','white tiny',k.id)}</div>`:'';
  const lease=m.unattended_seconds?`<div class="activebar space broadcasting"><span>${i('lock')}　临时无人值守 · ${esc(m.link.peer)} · 剩余约 ${Math.ceil(m.unattended_seconds/60)} 分钟</span>${btn('unattendedOff','立即撤销','stop','white tiny')}</div>`:'';
- put('control',bar+lease);
+ const trustHint=!k&&!lease&&m.link.encrypted&&ready()&&trustHintSid===m.sid?`<div class="space trustHint"><span><b>允许这台设备下次免确认一次？</b><small>仅当前加密连接，最长 15 分钟。默认关闭。</small></span><div class="buttons">${btn('trustHintSkip','不用','','text tiny')}${btn('unattendedAsk','查看并确认','lock','white tiny')}</div></div>`:'';
+ put('control',bar+lease+trustHint);
  put('hero',(warn?`<div class="alert">${esc(warn)}</div>`:'')+connectionFailure()+(tab==='files'?hero():''));
  const activeEl=document.activeElement;
  const keepFocus=activeEl&&['chatInput','directText','bookSearch','bookGroup'].includes(activeEl.id)?{id:activeEl.id,start:activeEl.selectionStart,end:activeEl.selectionEnd,dir:activeEl.selectionDirection}:null;
@@ -954,12 +983,28 @@ function modal(){
     <label>STUN 公网 IPv4:端口<input id="udpStun" maxlength="21" value="${esc(m.udp_stun||'')}" placeholder="公网 IPv4:3478" autocomplete="off" spellcheck="false"></label><small>只在本次运行生效。请勿使用陌生服务。</small>`;
    actions=btn('close','取消')+btn('udpSet','启用尝试','wifi','primary')
  }else if(panel==='repair'&&!l.phase){
-   title='局域网连接修复';key=JSON.stringify(['repair',m.sid,m.net_busy,m.net_report,m.nics,m.listen_error,m.discovery_error,m.config.visible]);
+   const networks=m.net_candidates||[];
+   title='局域网连接修复';key=JSON.stringify(['repair',m.sid,m.net_busy,m.net_report,m.nics,networks,m.listen_error,m.discovery_error,m.config.visible]);
    body=`<p>能看到对方，连接却失败？设备发现用 UDP，实际连接用 TCP。请在两台电脑上分别运行诊断。</p>
      ${networkSummary()}
-     <p><b>一键修复需 Windows PowerShell 管理员授权。</b>仅为当前程序添加「专用」网络、本地子网的 TCP / UDP 47830 入站规则，完成后自动复查。不关闭防火墙，不覆盖阻止规则或组织策略。</p>
+     ${networks.length?`<div class="fixbox trustNetwork"><b>发现可设置的公用网络</b><label>选择手机所在的网络<select id="repairNetwork">${networks.map(n=>`<option value="${n.index}">${esc(n.name+' · '+n.alias+' · '+n.addresses.join(', '))}</option>`).join('')}</select></label>
+      ${btn('trustNetworkOpen','设为专用并修复','wifi','white',0,m.net_busy||!m.config.visible)}</div>`:''}
+     <p><b>放行需 Windows 管理员确认。</b>仅为当前程序添加专用网络、本地子网的 TCP / UDP 47830 入站规则；不关闭防火墙，不覆盖组织策略。</p>
      <p>移动或卸载连屿前可撤销所加规则。仍连不上时，请检查设备隔离、两端加密开关及对端设置，或使用自建中继。</p>`;
-   actions=btn('undoRepair','撤销规则','','white',0,m.net_busy)+btn('applyRepair','一键修复','wifi','primary',0,m.net_busy||!m.config.visible||!m.nics.length)
+   actions=btn('undoRepair','撤销规则','','white',0,m.net_busy)+btn('applyRepair','仅放行连屿','wifi','primary',0,m.net_busy||!m.config.visible||!m.nics.length)
+ }else if(panel==='trustNetwork'&&networkTarget&&!l.phase&&!m.net_busy){
+   title='把这个网络设为专用？';key='trustNetwork'+networkTarget.fingerprint;
+   body=`<p><b>${esc(networkTarget.name)}</b> · ${esc(networkTarget.alias)}<br>${esc(networkTarget.addresses.join(', '))}</p>
+     <div class="risk"><b>仅在你信任的家庭或办公网络使用。</b><p>设为专用会套用 Windows 的专用网络规则，也可能让其他专用网络服务对同网设备可见。不要在酒店、访客或公共 Wi-Fi 上继续。</p></div>
+     <p>确认后仅更改这一个网络，再为当前连屿放行本地子网。系统会要求管理员授权。撤销连屿规则不会把网络自动设回公用。</p>`;
+   actions=btn('repairBack','返回','','white')+btn('trustNetwork','信任此网络并修复','wifi','riskButton')
+ }else if(panel==='usbPhone'&&!l.phase){
+   title='USB 控制手机';key='usbPhone';
+   body=`<p>用数据线连接自己的安卓手机，开启 USB 调试，并在手机上确认信任这台电脑。此模式不需要连屿无障碍服务。</p>
+     <p>选你从 <b>Genymobile/scrcpy</b> 官方下载并解压出的 <span class="selectable">scrcpy.exe</span>。它会打开独立控制窗口，只选择 USB 设备，不开启无线 ADB、不自动同步剪贴板。</p>
+     <p class="selectable">https://github.com/Genymobile/scrcpy/releases</p>
+     <small>仅连接一台 USB 手机；用完可关闭窗口和手机的 USB 调试。</small>`;
+   actions=btn('close','取消')+btn('usbLaunch','选择 scrcpy 并开始','phone','primary')
  }else if(['manual','relay','legacy'].includes(panel)&&!l.phase){
    title=panel==='manual'?'手动连接':'自建中继';key=panel;
    body=`<div class="switch">${btn('manual','IP 直连','',panel==='manual'?'on':'')}${btn('relay','ID 连接','',panel==='relay'?'on':'')}${btn('legacy','兼容模式','',panel==='legacy'?'on':'')}</div>`;
@@ -1101,8 +1146,9 @@ function act(op,id){
   }
   case 'udpOff':if(!m.link.phase)send('udpStun',{value:''});return;
   case 'unattendedAsk':if(ready()&&m.link.encrypted&&!m.sharing)panel='unattendedAsk';break;
+  case 'trustHintSkip':trustHintSid=-1;break;
   case 'unattendedOn':
-    if(panel==='unattendedAsk'&&ready()&&m.link.encrypted&&!m.sharing)send('unattended',{ok:true});
+    if(panel==='unattendedAsk'&&ready()&&m.link.encrypted&&!m.sharing){trustHintSid=-1;send('unattended',{ok:true})}
     panel='';break;
   case 'unattendedOff':send('unattended',{ok:false});panel='';break;
   case 'back':return go(beforeGuide);
@@ -1110,7 +1156,25 @@ function act(op,id){
   case 'toggleClip':if(ready()){if(m.clip?.local)send('clip',{ok:false});else panel='clipboard'}break;
   case 'allowClip':if(panel==='clipboard'&&ready())send('clip',{ok:true});panel='';break;
   case 'close':panel='';bookDraft=bookPreset=null;break;
-  case 'manual':case 'near':case 'relay':case 'legacy':case 'rename':case 'repair':bookPreset=null;panel=op;break;
+  case 'manual':case 'near':case 'relay':case 'legacy':case 'rename':bookPreset=null;panel=op;break;
+  case 'repair':
+    bookPreset=networkTarget=null;panel='repair';
+    if(!m.link.phase&&!m.net_busy)send('diagnose');
+    break;
+  case 'repairBack':networkTarget=null;panel='repair';break;
+  case 'trustNetworkOpen':{
+    if(panel!=='repair'||m.link.phase||m.net_busy||!m.config.visible)return;
+    const selected=Number($('repairNetwork')?.value);
+    networkTarget=m.net_candidates?.find(n=>n.index===selected);
+    if(networkTarget)panel='trustNetwork';
+    break
+  }
+  case 'trustNetwork':
+    if(panel==='trustNetwork'&&networkTarget&&!m.link.phase&&!m.net_busy&&m.config.visible)
+      send('trustNetwork',{id:networkTarget.index,value:networkTarget.fingerprint});
+    networkTarget=null;panel='repair';break;
+  case 'usbPhone':if(!m.link.phase)panel='usbPhone';break;
+  case 'usbLaunch':if(panel==='usbPhone'&&!m.link.phase){panel='';send('usbPhone')}break;
   case 'reverse':bookPreset=null;panel='manual';break;
   case 'diagnose':if(!m.link.phase&&!m.net_busy)send('diagnose');return;
   case 'clearError':send('clearError');return;

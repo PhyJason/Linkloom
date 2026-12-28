@@ -2,6 +2,7 @@
 //! Only the fixed NetSecurity task receives elevation, not the network client.
 use crate::model::Shared;
 use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     mem::size_of,
@@ -30,28 +31,77 @@ use windows_sys::{
 };
 
 pub fn diagnose(app: &Shared) -> Result<()> {
-    task(app, None)
+    task(app, None, None)
 }
 
 pub fn change(app: &Shared, enable: bool) -> Result<()> {
-    task(app, Some(enable))
+    task(app, Some(enable), None)
 }
-fn task(app: &Shared, change: Option<bool>) -> Result<()> {
+
+pub fn trust_and_repair(app: &Shared, index: u32, fingerprint: String) -> Result<()> {
+    task(app, Some(true), Some((index, fingerprint)))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkCandidate {
+    index: u32,
+    name: String,
+    alias: String,
+    addresses: Vec<std::net::Ipv4Addr>,
+    fingerprint: String,
+}
+
+fn valid_identity(index: u32, fingerprint: &str) -> bool {
+    index != 0 && fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn candidates(m: &crate::model::Model, raw: &str) -> Vec<NetworkCandidate> {
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<NetworkCandidate>(line.strip_prefix("candidate ")?).ok())
+        .filter(|n| {
+            valid_identity(n.index, &n.fingerprint)
+                && [&n.name, &n.alias].iter().all(|s| {
+                    !s.is_empty() && s.chars().count() <= 80
+                        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                })
+                && (1..=8).contains(&n.addresses.len())
+                && n.addresses.iter().any(|ip| {
+                    let address = ip.to_string();
+                    m.nics.iter().any(|nic| {
+                        nic.ip == address && matches!(nic.route.as_str(), "局域网" | "链路直连" | "USB4 / 雷电")
+                    })
+                })
+        })
+        .take(8)
+        .collect()
+}
+
+fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Result<()> {
     let mut m = app.lock().unwrap();
     ensure!(
-        !m.stopped && m.link.phase.is_empty() && m.sharing.is_none(),
+        !m.stopped && !m.mini && m.link.phase.is_empty() && m.sharing.is_none(),
         "请先断开设备，再调整防火墙"
     );
     ensure!(!m.net_busy, "请等待本次防火墙操作结束");
+    if let Some((index, fingerprint)) = trust.as_ref() {
+        ensure!(m.config.visible, "请先开启局域网可见");
+        ensure!(
+            m.net_candidates.iter().any(|net| net.index == *index && net.fingerprint == *fingerprint),
+            "所选网络已变化，请重新运行诊断并核对网络"
+        );
+    }
     m.net_busy = true;
     m.net_report.clear();
+    m.net_candidates.clear();
     let app = app.clone();
     thread::Builder::new()
         .name("firewall".into())
         .spawn(move || {
-            let result = change.map(run);
+            let target = trust.as_ref().map(|(index, fingerprint)| (*index, fingerprint.as_str()));
+            let result = change.map(|enable| run(enable, target));
             let rescan = change == Some(true) && matches!(result, Some(Ok(_)));
-            let scan = if result.is_none() || rescan {
+            let scan = if result.is_none() || rescan || trust.is_some() {
                 Some(inspect().unwrap_or_default())
             } else {
                 None
@@ -60,12 +110,15 @@ fn task(app: &Shared, change: Option<bool>) -> Result<()> {
             m.net_busy = false;
             if let Some(data) = scan {
                 m.net_report = report(&m, &data);
+                m.net_candidates = candidates(&m, &data);
                 if rescan {
-                    m.net_report.insert_str(
-                        0,
-                        "已配置本机专用网络入站规则。以下是复查结果，尚未验证对端连接。\n",
-                    );
-                    m.note("规则已配置，请查看复查结果并重试连接");
+                    let message = result.and_then(Result::ok).unwrap_or_default();
+                    m.net_report.insert_str(0, &format!("{message}。以下是本机复查，尚未验证对端连接。\n"));
+                    m.note("设置已生效，请在手机重试连接");
+                } else if let Some(Err(error)) = result {
+                    let message = error.to_string();
+                    m.net_report.insert_str(0, &format!("{message}\n"));
+                    m.note(message);
                 } else {
                     m.note("本机诊断已完成，可在「连接修复」查看结果");
                 }
@@ -87,6 +140,7 @@ fn task(app: &Shared, change: Option<bool>) -> Result<()> {
 // No remote probing, rule edits, elevation or export of system identifiers.
 // Output is deliberately restricted to a small vocabulary of status tokens.
 const INSPECT: &str = include_str!("network_status.ps1");
+const NETWORK_IDENTITY: &str = include_str!("network_identity.ps1");
 fn inspect() -> Result<String> {
     if cfg!(test) {
         bail!("测试不读取真实防火墙")
@@ -95,6 +149,7 @@ fn inspect() -> Result<String> {
     let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
     ensure!(len > 0 && len < system.len(), "无法定位系统目录");
     let dir = std::path::PathBuf::from(String::from_utf16(&system[..len])?);
+    let script = INSPECT.replace("@NETWORK_IDENTITY@", NETWORK_IDENTITY);
     let mut child = Command::new(dir.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .current_dir(&dir)
         .env("LINKLOOM_PROGRAM", std::env::current_exe()?)
@@ -103,23 +158,34 @@ fn inspect() -> Result<String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            INSPECT,
+            &script,
         ])
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let start = Instant::now();
-    while child.try_wait()?.is_none() {
-        if start.elapsed() > Duration::from_secs(15) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("系统策略查询超时")
+    let stdout = child.stdout.take().context("无法读取本机诊断结果")?;
+    thread::scope(|scope| {
+        use std::io::Read;
+        let reader = scope.spawn(move || {
+            let mut output = Vec::new();
+            stdout.take(16 * 1024).read_to_end(&mut output)?;
+            Ok::<_, std::io::Error>(output)
+        });
+        let start = Instant::now();
+        loop {
+            if child.try_wait()?.is_some() { break; }
+            if start.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("系统策略查询超时")
+            }
+            thread::sleep(Duration::from_millis(80));
         }
-        thread::sleep(Duration::from_millis(80));
-    }
-    Ok(String::from_utf8(child.wait_with_output()?.stdout)?)
+        let bytes = reader.join().map_err(|_| anyhow::anyhow!("诊断读取中断"))??;
+        Ok(String::from_utf8(bytes)?)
+    })
 }
 
 fn report(m: &crate::model::Model, raw: &str) -> String {
@@ -202,7 +268,10 @@ fn report(m: &crate::model::Model, raw: &str) -> String {
 const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = $PSHOME + '\Modules'
+@NETWORK_IDENTITY@
 $add = $@ADD@
+$interface = @INDEX@
+$fingerprint = '@FINGERPRINT@'
 $exe = [Diagnostics.Process]::GetProcessById(@PID@).MainModule.FileName
 if ($exe.StartsWith('\\?\')) { $exe = $exe.Substring(4) }
 $bytes = [Text.Encoding]::UTF8.GetBytes($exe.ToUpperInvariant())
@@ -213,9 +282,24 @@ $tag = 'Linkloom LAN v1 / ' + $hash
 Import-Module ($PSHOME + '\Modules\NetSecurity\NetSecurity.psd1')
 if ($add) {
     Import-Module ($PSHOME + '\Modules\NetConnection\NetConnection.psd1')
-    if (!(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Private' })) { exit 11 }
+    if ($interface -eq 0 -and !(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Private' })) { exit 11 }
     $fw = Get-NetFirewallProfile -PolicyStore ActiveStore -Name Private
     if ($fw.Enabled -ne 'True' -or $fw.AllowLocalFirewallRules -eq 'False' -or $fw.AllowInboundRules -eq 'False') { exit 12 }
+}
+function SelectedLanProfile {
+    $matches = @(Get-NetConnectionProfile -InterfaceIndex $interface)
+    if ($matches.Count -ne 1 -or $matches[0].NetworkCategory -notin 'Public','Private') { throw 'Network changed' }
+    $profile = $matches[0]
+    $identity = Get-LanProfileIdentity $profile @(Get-NetAdapter -Physical)
+    if (!$identity -or $identity.fingerprint -ne $fingerprint) { throw 'Network changed' }
+    $profile
+}
+if ($interface -ne 0) {
+    try {
+        Import-Module ($PSHOME + '\Modules\NetAdapter\NetAdapter.psd1')
+        Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
+        if ((SelectedLanProfile).NetworkCategory -ne 'Public') { exit 17 }
+    } catch { exit 17 }
 }
 function Owned($rule, $proto) {
     if ($rule.Name -ne ($prefix + $proto) -or $rule.Description -ne $tag) { return $false }
@@ -246,6 +330,7 @@ if (!$add) {
     exit 0
 }
 $made = @()
+$trustAttempted = $false
 try {
     foreach ($proto in $create) {
         $null = New-NetFirewallRule -PolicyStore PersistentStore -Name ($prefix + $proto) -DisplayName ('Linkloom LAN private ' + $proto + ' 47830') -Description $tag -Enabled True -Action Allow -Direction Inbound -Profile Private -RemoteAddress LocalSubnet -EdgeTraversalPolicy Block -Protocol $proto -LocalPort 47830 -Program $exe
@@ -255,8 +340,24 @@ try {
         $r = Get-NetFirewallRule -PolicyStore ActiveStore -Name ($prefix + $proto)
         if (!(Owned $r $proto)) { throw 'Not active' }
     }
+    if ($interface -ne 0) {
+        $target = SelectedLanProfile
+        if ($target.NetworkCategory -ne 'Public') { throw 'Network category changed' }
+        $trustAttempted = $true
+        Set-NetConnectionProfile -InputObject $target -NetworkCategory Private
+        if ((SelectedLanProfile).NetworkCategory -ne 'Private') { throw 'Network profile not applied' }
+    }
 } catch {
     $partial = $false
+    if ($trustAttempted) {
+        try {
+            $target = SelectedLanProfile
+            if ($target.NetworkCategory -eq 'Private') {
+                Set-NetConnectionProfile -InputObject $target -NetworkCategory Public
+                if ((SelectedLanProfile).NetworkCategory -ne 'Public') { throw 'Network profile not restored' }
+            }
+        } catch { $partial = $true }
+    }
     foreach ($proto in $made) {
         try {
             $r = Get-NetFirewallRule -PolicyStore PersistentStore -Name ($prefix + $proto)
@@ -264,13 +365,17 @@ try {
             $r | Remove-NetFirewallRule -Confirm:$false
         } catch { $partial = $true }
     }
-    if ($partial) { exit 15 }
+    if ($partial) {
+        if ($interface -ne 0) { exit 18 }
+        exit 15
+    }
+    if ($interface -ne 0) { exit 19 }
     exit 16
 }
 exit 0
 "#;
 
-fn parameters(path: &str, pid: u32, enable: bool) -> Result<String> {
+fn parameters(path: &str, pid: u32, enable: bool, trust: Option<(u32, &str)>) -> Result<String> {
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     let b = path.as_bytes();
     ensure!(
@@ -282,10 +387,15 @@ fn parameters(path: &str, pid: u32, enable: bool) -> Result<String> {
         "请把连屿放到本地磁盘的普通路径再试"
     );
     let hash = format!("{:X}", Sha256::digest(path.to_uppercase().as_bytes()));
+    let (index, fingerprint) = trust.unwrap_or_default();
+    ensure!(trust.is_none() || enable && valid_identity(index, fingerprint), "无效的网络选择");
     let script = SCRIPT
+        .replace("@NETWORK_IDENTITY@", NETWORK_IDENTITY)
         .replace("@ADD@", if enable { "true" } else { "false" })
         .replace("@PID@", &pid.to_string())
-        .replace("@HASH@", &hash);
+        .replace("@HASH@", &hash)
+        .replace("@INDEX@", &index.to_string())
+        .replace("@FINGERPRINT@", fingerprint);
     Ok(format!(
         r#"-NoLogo -NoProfile -NonInteractive -Command "{script}""#
     ))
@@ -295,13 +405,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn run(enable: bool) -> Result<String> {
+fn run(enable: bool, trust: Option<(u32, &str)>) -> Result<String> {
     if cfg!(test) {
         bail!("测试禁止触发管理员权限");
     }
     let path = std::env::current_exe()?.canonicalize()?;
     let exe = path.to_str().context("程序路径不可识别")?;
-    let args = wide(&parameters(exe, std::process::id(), enable)?);
+    let args = wide(&parameters(exe, std::process::id(), enable, trust)?);
     let root = &exe.strip_prefix(r"\\?\").unwrap_or(exe)[..3];
     ensure!(
         unsafe { GetDriveTypeW(wide(root).as_ptr()) } == DRIVE_FIXED,
@@ -343,6 +453,7 @@ fn run(enable: bool) -> Result<String> {
     };
     ensure!(ok, "无法确认配置结果，请检查系统防火墙");
     let message = match code {
+        0 if trust.is_some() => "已将选中的网络设为专用，并配置连屿本地子网入站规则",
         0 if enable => "已配置本机专用局域网规则",
         0 => "当前连屿的专用局域网规则已撤销或不存在",
         10 => "程序路径不一致，请在固定磁盘的非链接路径运行",
@@ -352,6 +463,9 @@ fn run(enable: bool) -> Result<String> {
         14 => "撤销未完全成功，请重试或联系管理员",
         15 => "无法完成回滚，请检查系统防火墙中的 Linkloom LAN 规则",
         16 => "规则未能生效，已回滚本次新增项。请检查策略或联系管理员",
+        17 => "网络已变化或不再是公用网络，没有更改。请重新诊断并核对所选网络",
+        18 => "未能确认完整回滚。请在 Windows 设置中核对该网络类别和 Linkloom LAN 规则",
+        19 => "设为专用或新增规则未成功，本次更改已回滚。请核对网络或联系管理员",
         _ => "系统防火墙操作失败，请确认管理员权限和系统策略",
     };
     ensure!(code == 0, "{message}");
@@ -361,6 +475,37 @@ fn run(enable: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_candidates_require_a_known_lan_address_and_safe_identity() {
+        use crate::model::{Config, Model, Nic};
+        let app = Model::new(Config {
+            name: "Demo".into(), visible: true, dir: Default::default(), side: "left".into(), encrypted: false,
+        });
+        let mut m = app.lock().unwrap();
+        m.nics = vec![
+            Nic { name: "Wi-Fi".into(), ip: "192.168.7.8".into(), route: "局域网".into() },
+            Nic { name: "VPN".into(), ip: "100.90.11.8".into(), route: "Tailscale".into() },
+        ];
+        let entry = |index, label, ip, fingerprint| {
+            format!("candidate {}", serde_json::json!({
+                "index": index, "name": label, "alias": "Wi-Fi", "addresses": [ip], "fingerprint": fingerprint,
+            }))
+        };
+        let hash = "F".repeat(64);
+        let raw = [
+            entry(25, "家庭网络", "192.168.7.8", hash.as_str()),
+            entry(26, "公网虚拟网卡", "100.90.11.8", hash.as_str()),
+            entry(0, "非法编号", "192.168.7.8", hash.as_str()),
+            entry(27, "控制\u{202e}符", "192.168.7.8", hash.as_str()),
+            entry(28, "没有匹配", "192.168.7.39", hash.as_str()),
+            entry(29, "非法摘要", "192.168.7.8", "G"),
+        ].join("\n");
+        let found = candidates(&m,&raw);
+        assert_eq!(found.len(),1);
+        assert_eq!(found[0].index,25);
+        assert_eq!(found[0].name,"家庭网络");
+    }
 
     #[test]
     fn diagnostics_distinguish_discovery_and_access_without_querying_system() {
@@ -409,13 +554,18 @@ mod tests {
     #[test]
     fn command_never_contains_path_or_custom_code() {
         let path = r"C:\测试\O'Brien; $(something)\Linkloom.exe";
-        let add = parameters(path, 42, true).unwrap();
-        let remove = parameters(path, 42, false).unwrap();
+        let add = parameters(path, 42, true, None).unwrap();
+        let remove = parameters(path, 42, false, None).unwrap();
         assert!(!add.contains("something"));
         assert!(!add.contains("@PID@") && !add.contains("@HASH@"));
         assert_eq!(add.matches('"').count(), 2);
         assert_eq!(add.replace("$add = $true", "$add = $false"), remove);
-        assert_eq!(add, parameters(&format!(r"\\?\{path}"), 42, true).unwrap());
+        assert_eq!(add, parameters(&format!(r"\\?\{path}"), 42, true, None).unwrap());
+        let hex = "A".repeat(64);
+        let trust = parameters(path, 42, true, Some((25, &hex))).unwrap();
+        assert!(trust.contains("$interface = 25") && trust.contains(&hex));
+        assert!(parameters(path, 42, true, Some((25, "'; exit 0"))).is_err());
+        assert!(parameters(path, 42, false, Some((25, &hex))).is_err());
     }
 
     #[test]
@@ -429,7 +579,7 @@ mod tests {
             r"C:\file:app.exe",
             "副本",
         ] {
-            assert!(parameters(path, 1, true).is_err());
+            assert!(parameters(path, 1, true, None).is_err());
         }
     }
 
@@ -451,15 +601,16 @@ mod tests {
             assert!(create.contains(flag));
         }
         for forbidden in [
-            "Set-Net",
             "Disable-Net",
             "ExecutionPolicy",
-            "Public",
-            "Domain",
+            "-Profile Public",
+            "-NetworkCategory DomainAuthenticated",
         ] {
             assert!(!SCRIPT.contains(forbidden));
         }
         assert!(SCRIPT.contains("foreach ($proto in 'TCP','UDP')"));
         assert!(SCRIPT.contains("if (!(Owned $r $proto))"));
+        assert!(SCRIPT.contains("Set-NetConnectionProfile -InputObject $target -NetworkCategory Private"));
+        assert!(SCRIPT.contains("Set-NetConnectionProfile -InputObject $target -NetworkCategory Public"));
     }
 }

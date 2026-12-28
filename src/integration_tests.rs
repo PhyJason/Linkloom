@@ -524,6 +524,11 @@ fn encrypted_file_transfer_over_local_relay() -> Result<()> {
 // over an encrypted loopback wire. No JNI, screen APIs or OS input in tests.
 #[test]
 fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result<()> {
+    mobile_round_trip(false)?;
+    mobile_round_trip(true)
+}
+
+fn mobile_round_trip(upgraded: bool) -> Result<()> {
     use crate::{
         input::InputEvent,
         mobile_kvm::Kvm,
@@ -565,6 +570,16 @@ fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result
     // A v0.6 phone ignores the reserved stale receipt. It must not get
     // Capabilities or any other new variant without probing back.
     assert!(matches!(next()?, Msg::Saved(0)));
+    if upgraded {
+        wire.send(Msg::Saved(0))?;
+        assert!(matches!(next()?, Msg::Capabilities(c) if c.desktop && c.quick_video && c.frame_pulse));
+        let mut caps = crate::features::Capabilities::local(false);
+        caps.desktop = false;
+        wire.send(Msg::Capabilities(caps))?;
+        wait(&pc, "new phone video negotiation", |m| {
+            m.link.quick_video() && m.link.extra.caps.frame_pulse && !m.link.extra.caps.desktop
+        })?;
+    }
     phone.lock().unwrap().link.phase = "ready";
     let mut mobile = Kvm::default();
     mobile.request(&phone, &wire, 1, "view".into(), None)?;
@@ -578,11 +593,19 @@ fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result
     mobile.begin(&phone, &wire, 1)?;
     assert!(mobile.viewing);
     let frame = loop {
-        if let Some(frame) = mobile.decoder.push(next()?)? {
+        let msg = next()?;
+        if matches!(msg, Msg::Displays(1, ..)) {
+            assert!(upgraded);
+            continue;
+        }
+        if let Some(frame) = mobile.decoder.push(msg)? {
             break frame;
         }
     };
     assert_eq!((frame.x, frame.y), (123, 456));
+    if upgraded {
+        assert!(matches!(next()?, Msg::FramePulse { id: 1, x: 123, y: 456, .. }));
+    }
     wire.send(Msg::Event(1, InputEvent::Point { x: 42, y: 74 }))?;
     wire.send(Msg::Event(1, InputEvent::Release))?;
     mobile.stop(&phone, &wire, 1, true)?;
@@ -594,7 +617,7 @@ fn android_and_windows_can_reverse_direction_without_reusing_consent() -> Result
         let id = loop {
             match next()? {
                 Msg::Control(id, side) if side == "phone" => break id,
-                Msg::Picture { id: 1, .. } => continue,
+                Msg::Picture { id: 1, .. } | Msg::FramePulse { id: 1, .. } => continue,
                 msg => anyhow::bail!("unexpected mobile request {msg:?}"),
             }
         };

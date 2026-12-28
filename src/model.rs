@@ -149,6 +149,12 @@ pub struct Link {
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
+
+impl Link {
+    pub fn quick_video(&self) -> bool {
+        self.extra.caps.quick_video && self.route != "中继"
+    }
+}
 #[derive(Debug)]
 pub enum Cmd {
     Confirm,
@@ -296,6 +302,8 @@ pub struct Model {
     #[cfg(windows)]
     pub net_report: String,
     #[cfg(windows)]
+    pub net_candidates: Vec<crate::firewall::NetworkCandidate>,
+    #[cfg(windows)]
     pub net_busy: bool,
     #[cfg(windows)]
     #[serde(skip)]
@@ -359,6 +367,8 @@ impl Model {
             last_error: String::new(),
             #[cfg(windows)]
             net_report: String::new(),
+            #[cfg(windows)]
+            net_candidates: Vec::new(),
             #[cfg(windows)]
             net_busy: false,
             #[cfg(windows)]

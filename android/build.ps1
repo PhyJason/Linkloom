@@ -4,12 +4,15 @@
 # Default is a smaller download (DEFLATE; Android extracts native libraries at install).
 # -UncompressedNative keeps the native libraries directly mappable from the APK.
 # -Preview writes to a separate filename; never replaces a versioned release APK.
+# -PreviewRound distinguishes consecutive builds (for example -Preview -PreviewRound 2).
 param(
     [switch]$SkipRust,
     [ValidateSet('universal','arm64-v8a','armeabi-v7a','x86_64')]
     [string]$Abi = 'universal',
     [switch]$UncompressedNative,
-    [switch]$Preview
+    [switch]$Preview,
+    [ValidateRange(0,9999)]
+    [int]$PreviewRound = 0
 )
 $ErrorActionPreference = 'Stop'
 
@@ -30,8 +33,10 @@ $work = Join-Path $PSScriptRoot ("build\" + [guid]::NewGuid().ToString('N'))
 $dist = "$root\dist"
 $abiSuffix = if ($Abi -eq 'universal') { '' } else { '-' + $Abi.ToLowerInvariant() }
 $packSuffix = if ($UncompressedNative) { '-uncompressed' } else { '' }
-$channelSuffix = if ($Preview) { '-preview' } else { '' }
+if ($PreviewRound -and !$Preview) { throw 'PreviewRound requires Preview.' }
+$channelSuffix = if ($PreviewRound) { "-preview.$PreviewRound" } elseif ($Preview) { '-preview' } else { '' }
 $apk = "$dist\Linkloom-Android-0.7.0$abiSuffix$packSuffix$channelSuffix.apk"
+if ($PreviewRound -and (Test-Path -LiteralPath $apk)) { throw "Preview already exists: $apk" }
 $key = "$root\.qa\android-test.keystore"
 $passwordFile = "$root\.qa\android-test.dpapi"
 $targets = [ordered]@{
