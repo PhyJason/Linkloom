@@ -291,6 +291,7 @@ pub struct Model {
     #[serde(skip)]
     pub last_wake: Option<Instant>,
     pub udp_stun: Option<std::net::SocketAddrV4>,
+    pub rtc_enabled: bool,
     #[cfg(windows)]
     pub unattended_seconds: u16,
     #[cfg(windows)]
@@ -357,6 +358,7 @@ impl Model {
             #[cfg(windows)]
             last_wake: None,
             udp_stun: None,
+            rtc_enabled: false,
             #[cfg(windows)]
             unattended_seconds: 0,
             #[cfg(windows)]

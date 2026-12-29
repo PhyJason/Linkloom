@@ -248,7 +248,7 @@ pub(crate) fn run_session(
     dial: bool,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let (name, encrypted, udp) = {
+    let (name, encrypted, udp, rtc) = {
         let m = app.lock().unwrap();
         (
             m.config.name.clone(),
@@ -258,6 +258,7 @@ pub(crate) fn run_session(
             } else {
                 None
             },
+            crate::rtc_session::candidate(&m, &wire),
         )
     };
     wire.send(Msg::Hello(name, encrypted, cfg!(target_os = "android")))?;
@@ -266,7 +267,7 @@ pub(crate) fn run_session(
     let mut ready = false;
     let mut local_ok = false;
     let mut peer_ok = false;
-    let mut peer_udp = false;
+    let mut peer_upgrade = false;
     let mut probed = false;
     let mut negotiated = false;
     let mut hello = false;
@@ -301,7 +302,9 @@ pub(crate) fn run_session(
                 let action=action.context("会话已关闭")?;
                 if !ready{
                     if hello && matches!(action,Cmd::Confirm) && !local_ok{
-                        wire.send(if udp.is_some(){Msg::ConfirmUdp}else{Msg::Confirm})?;
+                        // Legacy builds only advertise this bit on relay sessions.
+                        // On a direct link, two affirmative bits opt into RTC.
+                        wire.send(if udp.is_some() || rtc.is_some(){Msg::ConfirmUdp}else{Msg::Confirm})?;
                         local_ok=true;
                         app.lock().unwrap().link.confirmed=true;
                     }
@@ -429,7 +432,7 @@ pub(crate) fn run_session(
                     }
                     Msg::Ping if hello=>{},
                     Msg::Confirm if hello && !peer_ok=>peer_ok=true,
-                    Msg::ConfirmUdp if hello && !peer_ok=>{peer_ok=true;peer_udp=true;},
+                    Msg::ConfirmUdp if hello && !peer_ok=>{peer_ok=true;peer_upgrade=true;},
                     _ if !ready=>bail!("未完成双端核验，已断开"),
                     Msg::Saved(0) if !probed=>{
                         probed=true;
@@ -592,7 +595,21 @@ pub(crate) fn run_session(
         }
         if !ready && local_ok && peer_ok {
             let mut checked_udp = false;
-            if let Some(stun) = udp.filter(|_| peer_udp) {
+            let mut checked_rtc = false;
+            if let Some(endpoints) = rtc.filter(|_| peer_upgrade) {
+                {
+                    let mut m = app.lock().unwrap();
+                    m.link.phase = "dial";
+                    m.note("已核验，正在协商 WebRTC 直连；失败时保留局域网 TCP");
+                }
+                if let Some(path) = crate::rtc_session::upgrade(&wire, endpoints, dial, cancel)? {
+                    wire = path;
+                    app.lock().unwrap().link.route = "WebRTC 直连".into();
+                }
+                checked_rtc = true;
+                last = Instant::now();
+                ping = last;
+            } else if let Some(stun) = udp.filter(|_| peer_upgrade) {
                 app.lock()
                     .unwrap()
                     .note("正在尝试双方授权的 UDP 直连；失败时保留中继");
@@ -615,7 +632,13 @@ pub(crate) fn run_session(
             wire.send(Msg::Saved(0))?;
             let mut m = app.lock().unwrap();
             m.link.phase = "ready";
-            let note = if m.link.route == "UDP 直连" {
+            let note = if m.link.route == "WebRTC 直连" {
+                "配对成功，正在使用加密 WebRTC 直连"
+            } else if checked_rtc {
+                "WebRTC 未建立，已保留局域网 TCP"
+            } else if rtc.is_some() {
+                "对端未启用或不支持 WebRTC，正在使用加密局域网 TCP"
+            } else if m.link.route == "UDP 直连" {
                 "配对成功，正在使用加密 UDP 直连"
             } else if checked_udp {
                 "UDP 直连未建立，已保留加密中继"

@@ -16,6 +16,8 @@ mod lan;
 pub(crate) mod mobile_kvm;
 #[path = "../../../src/model.rs"]
 mod model;
+#[path = "../../../src/rtc_session.rs"]
+mod rtc_session;
 #[path = "../../../src/session.rs"]
 mod session;
 #[path = "../../../src/udp_session.rs"]
@@ -253,6 +255,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
     ensure!(m.sid == a.sid, "连接已更换，请重新确认");
     match a.op.as_str() {
         "udpStun" => udp_session::configure(&mut m, a.sid, &a.value)?,
+        "rtcToggle" => rtc_session::configure(&mut m, a.sid, a.ok)?,
         "clearError" => m.last_error.clear(),
         "invite" => {
             drop(m);
@@ -299,6 +302,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
         "encrypt" => {
             ensure!(m.link.phase.is_empty(), "断开后才能更改加密模式");
             m.config.encrypted = a.ok;
+            rtc_session::sync_encryption(&mut m);
         }
         "stage" => m.stage(a.paths)?,
         "clear" => {

@@ -86,6 +86,9 @@ impl Pair {
         Self::modes(root, relay, false, false)
     }
     fn modes(root: &Path, relay: bool, a: bool, b: bool) -> Result<Self> {
+        Self::modes_with_rtc(root, relay, a, b, [false, false])
+    }
+    fn modes_with_rtc(root: &Path, relay: bool, a: bool, b: bool, rtc: [bool; 2]) -> Result<Self> {
         let peer = |name: &str| {
             Model::new(Config {
                 name: name.to_owned(),
@@ -100,6 +103,13 @@ impl Pair {
             b: peer("Beta"),
             stop_relay: Arc::default(),
         };
+        for (app, enabled) in [&pair.a, &pair.b].into_iter().zip(rtc) {
+            if !relay {
+                let mut m = app.lock().unwrap();
+                m.rtc_enabled = enabled;
+                m.link.route = "局域网".into();
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         if relay {
@@ -160,6 +170,47 @@ impl Pair {
         }
         Ok(())
     }
+}
+
+#[test]
+fn rtc_needs_two_opt_ins_and_preserves_file_and_screen_permissions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for peer_opted_in in [false, true] {
+        let root = tmp.path().join(if peer_opted_in { "rtc" } else { "tcp" });
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_rtc(&root, false, true, true, [true, peer_opted_in])?;
+        cmd(&p.a, Cmd::Confirm)?;
+        wait(&p.a, "local confirmation without remote proof", |m| m.link.confirmed)?;
+        assert_eq!(p.a.lock().unwrap().link.phase, "verify");
+        cmd(&p.b, Cmd::Confirm)?;
+        for app in [&p.a, &p.b] {
+            let route = if peer_opted_in { "WebRTC 直连" } else { "局域网" };
+            wait(app, route, |m| m.link.phase == "ready" && m.link.route == route)?;
+        }
+
+        let sample = vec![91u8; 192 * 1024 + 17];
+        let file = root.join("wire-sample.bin");
+        fs::write(&file, &sample)?;
+        p.a.lock().unwrap().stage(vec![file])?;
+        cmd(&p.a, Cmd::Send)?;
+        let id = offer(&p.b)?;
+        assert!(!root.join("Beta/wire-sample.bin").exists());
+        cmd(&p.b, Cmd::Reply(id, true))?;
+        p.completed(1)?;
+        assert_eq!(fs::read(root.join("Beta/wire-sample.bin"))?, sample);
+
+        cmd(&p.a, Cmd::Request("view".into()))?;
+        wait(&p.b, "screen still needs its own permission", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer")
+        })?;
+        assert!(p.a.lock().unwrap().frame.is_none());
+        let id = p.b.lock().unwrap().sharing.as_ref().unwrap().id;
+        cmd(&p.b, Cmd::Permit(id, true))?;
+        wait(&p.a, "approved screen across the chosen path", |m| m.frame.is_some())?;
+        cmd(&p.b, Cmd::Stop(id))?;
+        wait(&p.a, "screen stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
+    }
+    Ok(())
 }
 
 impl Drop for Pair {

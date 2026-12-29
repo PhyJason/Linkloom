@@ -2,7 +2,11 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(any(unix, test))]
+use std::fs::OpenOptions;
 use std::fs::{self, File};
+#[cfg(any(unix, test))]
+use std::io::{self, Seek, SeekFrom};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -166,6 +170,24 @@ pub struct Sink {
     hash: Sha256,
 }
 
+#[cfg(any(unix, test))]
+fn copy_noclobber(temp: &mut NamedTempFile, target: &Path) -> io::Result<()> {
+    // O_CREAT | O_EXCL atomically claims the name and refuses symlinks (POSIX),
+    // without relying on link(2), which returns EPERM on Android sdcardfs / FAT.
+    let mut dst = OpenOptions::new().write(true).create_new(true).open(target)?;
+    let result = (|| -> io::Result<()> {
+        let src = temp.as_file_mut();
+        src.seek(SeekFrom::Start(0))?;
+        io::copy(src, &mut dst)?;
+        dst.sync_all()
+    })();
+    drop(dst);
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
+}
+
 impl Sink {
     pub fn new(dir: &Path, item: &Item) -> Result<Self> {
         check_name(&item.name)?;
@@ -250,6 +272,22 @@ impl Sink {
                             || target.symlink_metadata().is_ok() =>
                     {
                         self.temp = e.file;
+                    }
+                    #[cfg(unix)]
+                    Err(e)
+                        if matches!(
+                            e.error.kind(),
+                            ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                        ) || e.error.raw_os_error() == Some(18) =>
+                    {
+                        self.temp = e.file;
+                        match copy_noclobber(&mut self.temp, &target) {
+                            Ok(()) => return Ok(target),
+                            Err(err)
+                                if err.kind() == ErrorKind::AlreadyExists
+                                    || target.symlink_metadata().is_ok() => {}
+                            Err(err) => return Err(err).context("无法保存接收到的文件"),
+                        }
                     }
                     Err(e) => return Err(e.error).context("无法保存接收到的文件"),
                 }
@@ -445,6 +483,51 @@ mod tests {
         }
         assert_eq!(fs::read(original)?, b"original");
         assert_eq!(fs::read_dir(dir.path())?.count(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_noclobber_preserves_contents_and_never_overwrites() -> Result<()> {
+        let dir = tempdir()?;
+        let existing = dir.path().join("keep.bin");
+        fs::write(&existing, b"original")?;
+        let mut temp = NamedTempFile::new_in(dir.path())?;
+        temp.write_all(b"replacement")?;
+        assert_eq!(
+            copy_noclobber(&mut temp, &existing).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&existing)?, b"original");
+
+        let fresh = dir.path().join("fresh.bin");
+        copy_noclobber(&mut temp, &fresh)?;
+        assert_eq!(fs::read(&fresh)?, b"replacement");
+
+        let race = dir.path().join("race.bin");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = vec![];
+        for i in 1..=4u8 {
+            let mut t = NamedTempFile::new_in(dir.path())?;
+            t.write_all(&vec![i; 4096])?;
+            let path = race.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                copy_noclobber(&mut t, &path).map(|()| i)
+            }));
+        }
+        let mut winners = vec![];
+        let mut exists = 0;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(i) => winners.push(i),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => exists += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(exists, 3);
+        assert_eq!(fs::read(&race)?, vec![winners[0]; 4096]);
         Ok(())
     }
 

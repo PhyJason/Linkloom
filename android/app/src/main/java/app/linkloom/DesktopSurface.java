@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -31,9 +32,11 @@ final class DesktopSurface extends View {
     private final int slop;
     private Bitmap frame;
     private byte[] displayedJpeg;
-    private long sid,id,ticket,lastFrame,nextDecode,rateAt;
-    private int cursorX,cursorY,newFrames;
-    private boolean closed,reading;
+    private long sid,id,ticket,lastFrame,nextDecode;
+    private int cursorX,cursorY;
+    private boolean closed,reading,pixelMode;
+    private final RemoteFrameMeter meter=new RemoteFrameMeter();
+    private RemoteFrameMeter.Sample sample;
     private final Runnable receive=this::read;
     private final Runnable expire=()->expired();
 
@@ -61,7 +64,7 @@ final class DesktopSurface extends View {
     void stop(){
         resetTouch();
         long previous=ticket;
-        ticket=0;sid=0;id=0;lastFrame=0;nextDecode=0;rateAt=0;newFrames=0;
+        ticket=0;sid=0;id=0;lastFrame=0;nextDecode=0;pixelMode=false;meter.reset();sample=null;
         main.removeCallbacks(receive);main.removeCallbacks(expire);
         BridgeService.endFrameWait(previous);
         // Never recycle an already displayed bitmap: RenderThread may still reference it.
@@ -135,22 +138,21 @@ final class DesktopSurface extends View {
                 if(payload!=null){nextDecode=next;schedule();}
                 if(!valid){
                     if(payload!=null&&payload.length>4){
-                        resetTouch();displayedJpeg=null;
+                        resetTouch();displayedJpeg=null;meter.reset();sample=null;
                         output.rate("等待有效画面");
                     }
                     return;
                 }
                 boolean changed=!reuse&&(frame==null||frame.getWidth()!=decoded.getWidth()||frame.getHeight()!=decoded.getHeight());
                 boolean draw=!reuse||cursorX!=x||cursorY!=y;
-                if(changed)resetTouch();
-                if(!reuse){frame=decoded;displayedJpeg=payload;newFrames++;}
+                if(changed){resetTouch();meter.reset();sample=null;}
+                if(!reuse){frame=decoded;displayedJpeg=payload;}
                 cursorX=x;cursorY=y;lastFrame=SystemClock.elapsedRealtime();
-                if(rateAt==0){
-                    rateAt=lastFrame;newFrames=0;output.rate("画面已连接");
-                }else if(lastFrame-rateAt>=1000){
-                    int fps=Math.round(newFrames*1000f/(lastFrame-rateAt));
-                    output.rate(newFrames==0?"画面无变化":Math.max(1,fps)+" fps · 新画面");
-                    rateAt=lastFrame;newFrames=0;
+                RemoteFrameMeter.Sample observed=meter.observe(lastFrame,reuse?0:payload.length-4);
+                if(changed)output.rate("画面已连接");
+                if(observed!=null){
+                    sample=observed;
+                    output.rate(sample.fps==0?"画面无变化":String.format(Locale.ROOT,"%.1f fps · 解码更新",sample.fps));
                 }
                 main.removeCallbacks(expire);main.postDelayed(expire,5000);
                 if(changed){fit();requestLayout();}
@@ -169,13 +171,22 @@ final class DesktopSurface extends View {
     }
     private void fit(){
         viewport.fit(getWidth(),getHeight(),frame==null?0:frame.getWidth(),frame==null?0:frame.getHeight());
+        if(pixelMode)viewport.nativePixels();
         imageBounds();
     }
     private void imageBounds(){
         image.set(viewport.left,viewport.top,viewport.left+viewport.width,viewport.top+viewport.height);
     }
     void resetZoom(){
-        resetTouch();viewport.reset();imageBounds();invalidate();
+        resetTouch();pixelMode=false;viewport.reset();imageBounds();invalidate();
+    }
+    void showNativePixels(){
+        resetTouch();pixelMode=true;viewport.nativePixels();imageBounds();invalidate();
+    }
+    String metricsText(){
+        if(frame==null||displayedJpeg==null)return "等待有效画面";
+        return frame.getWidth()+"×"+frame.getHeight()+" · "+(sample==null?"JPEG 采样中":
+                String.format(Locale.ROOT,"%.1f KiB/s JPEG",sample.kib));
     }
     boolean mouseMode(){return mouseMode;}
     void setMouseMode(boolean mouse){

@@ -14,6 +14,7 @@ crossbeam-channel = "0.5"
 linkloom-relay = { path = "relay" }
 linkloom-accounts = { path = "accounts", default-features = false, features = ["client"] }
 linkloom-nat = { path = "nat" }
+linkloom-rtc = { path = "rtc" }
 zeroize = "1"
 dirs = "5"
 if-addrs = "0.16"

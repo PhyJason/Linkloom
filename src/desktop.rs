@@ -190,6 +190,9 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "udpStun" => {
             crate::udp_session::configure(&mut app.lock().unwrap(), a.sid, &a.value)?;
         }
+        "rtcToggle" => {
+            crate::rtc_session::configure(&mut app.lock().unwrap(), a.sid, a.ok)?;
+        }
         "screenSelect" => {
             let mut m = app.lock().unwrap();
             ensure!(!m.stopped && !m.mini && m.sid == a.sid && m.sharing.is_none() &&
@@ -227,6 +230,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             let mut m = app.lock().unwrap();
             ensure!(m.link.phase.is_empty(), "请先断开连接再更改文件加密模式");
             m.config.encrypted = a.ok;
+            crate::rtc_session::sync_encryption(&mut m);
             m.config.save()?;
             m.note(if a.ok {
                 "直连文件将加密传输"

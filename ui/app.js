@@ -426,8 +426,9 @@ function remotePage(){
  if(live(k))return `<section class="remote" id="viewer" data-session="${m.sid}-${k.id}">
  <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}${!phone&&caps.frame_pulse?'<span class="badge smartVideo" title="画面不变时优先传光标和心跳，保持原画质量">智能省流</span>':''}<small id="frameState">等待首帧</small></div><div id="viewerRate"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
- <div class="viewport"><p>等待对方共享画面…</p><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div>
- <div class="row remoteHint">${i(phone?'phone':'keys')}<span>${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span></div></section>`;
+ <div class="viewport"><p>等待对方共享画面…</p><div class="frameStage"><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div></div>
+ <div id="viewerStats" class="viewerStats" aria-label="接收统计" title="统计本端解码更新与对应 JPEG 负载，不含心跳、协议开销或往返延迟。" hidden></div>
+ <div class="row remoteHint">${i(phone?'phone':'keys')}<span class="grow">${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'单击画面聚焦；移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span><div class="viewerLocalActions" role="group" aria-label="本地观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false" title="按原始像素显示，超出窗口可用滚动条查看">1:1</button>${phone?'':'<button class="white tiny" data-op="viewTools" aria-pressed="false">收起工具</button>'}<button class="white tiny" data-op="viewStats" aria-pressed="false">接收统计</button></div></div></section>`;
  const ask=remotePending(k)&&k.phase==='asking',receiving=k?.side==='view'&&k.phase==='receiving';
  const main=ask?btn('stop','取消请求','stop','white',k.id):receiving?btn('stop','停止共享','stop','danger',k.id):!ready()?btn('connect','连接设备','link','primary',0,!!l.phase):btn('viewRequest',l.mobile?'查看手机':'请求远程控制',l.mobile?'phone':'remote','primary',0,!!k);
  const title=ask?'等待对方允许':receiving?'正在共享选定的屏幕':ready()?'远程操作 '+l.peer:'查看并操作其他设备';
@@ -443,6 +444,36 @@ function remotePage(){
  ${screenOption()}`}</section></div>`
 }
 let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,queuedFrame=null,leaving=false;
+let statsTimer=0;
+// BEGIN VIEWER MEASUREMENT
+class ViewerMeter {
+ reset(now){this.since=now;this.frames=0;this.bytes=0}
+ record(bytes){this.frames++;this.bytes+=bytes}
+ sample(now){
+   const elapsed=now-this.since;
+   if(!Number.isFinite(elapsed)||elapsed<=0)return null;
+   const result={fps:this.frames*1000/elapsed,kib:this.bytes*1000/(1024*elapsed)};
+   this.reset(now);
+   return result;
+ }
+}
+function nativeFrameWidth(width,dpr){return width/(dpr>0&&Number.isFinite(dpr)?dpr:1)}
+// END VIEWER MEASUREMENT
+function viewGeometry(img){
+ if(!img?.naturalHeight)return;
+ const ratio=img.naturalWidth/img.naturalHeight,width=nativeFrameWidth(img.naturalWidth,window.devicePixelRatio);
+ if(img.ratio!==ratio){img.ratio=ratio;img.parentElement.style.setProperty('--ratio',ratio)}
+ if(img.pixelWidth!==width){img.pixelWidth=width;img.parentElement.style.setProperty('--pixel-width',width+'px')}
+}
+function paintViewerStats(now=performance.now()){
+ const stats=$('viewerStats'),img=$('displayFrame');
+ if(!stats||stats.hidden||!img?.meter)return;
+ const route=m?.link?.route||'当前连接';
+ const sampled=img.meter.sample(now);
+ stats.textContent=$('viewer')?.classList.contains('loaded')&&img.naturalHeight
+   ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s JPEG':'采样中'].join(' · ')
+   :route+' · 等待有效画面';
+}
 const pointQueue=[];
 const focusLive=()=>live(m?.sharing)&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
 const viewerReady=()=>!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
@@ -462,6 +493,7 @@ function resetView(){
  queuedFrame=null;
  clearTimeout(scheduled);scheduled=0;pointQueue.length=0;
  clearTimeout(frameTimer);
+  clearInterval(statsTimer);statsTimer=0;
  const img=$('displayFrame');
  if(frameLoad){frameLoad.abort.abort();finishFrame(frameLoad)}
  if(img){img.onblur=img.onerror=img.onload=null;img.removeAttribute('src')}
@@ -505,6 +537,7 @@ function bindViewer(){
  const img=$('displayFrame'),viewer=$('viewer');
  if(!img||img.bound)return;
  img.bound=true;lastPoint=-Infinity;
+  img.meter=new ViewerMeter();img.meter.reset(performance.now());
  const phone=m.sharing.side==='phone';
  syncViewerControls(m.sharing);
  const state=()=>$('frameState').textContent=phone?(m.sharing.touch?'手机触控':'仅查看'):focusLive()?'正在控制':'单击画面控制';
@@ -514,13 +547,13 @@ function bindViewer(){
    img.blur();viewer.classList.remove('loaded');
    viewer.querySelectorAll('[data-op=phoneNav],[data-op=remoteKey],[data-op=sendDirect]').forEach(b=>b.disabled=true);
    $('frameState').textContent='输入已暂停';
+   img.meter.reset(performance.now());paintViewerStats();
    viewer.querySelector('.viewport p').textContent='画面中断，正在等待恢复…'
  };
  img.onerror=()=>{finishFrame(frameLoad);stale()};
  img.frameSeen=(x,y)=>{
    clearTimeout(frameTimer);frameTimer=setTimeout(stale,5000);
-   const ratio=img.naturalWidth/img.naturalHeight;
-   if(img.ratio!==ratio){img.ratio=ratio;img.parentElement.style.setProperty('--ratio',ratio)}
+   viewGeometry(img);
    if(!phone){const pointer=$('cursor');pointer.style.left=(x*100/65535)+'%';pointer.style.top=(y*100/65535)+'%'}
    if(viewer.classList.contains('loaded'))return;
    viewer.classList.add('loaded');state();
@@ -531,7 +564,9 @@ function bindViewer(){
    const load=frameLoad;
    if(load?.img!==img||load.url!==img.src||!img.isConnected||!img.naturalHeight)return;
    finishFrame(load);
-   img.jpegTag=load.tag;img.frameSeen(load.x,load.y)
+   img.jpegTag=load.tag;
+   if(statsTimer)img.meter.record(load.bytes);
+   img.frameSeen(load.x,load.y)
  };
  img.onfocus=state;img.onblur=()=>{releaseView();if(img.isConnected)state()};
  img.oncontextmenu=e=>e.preventDefault();
@@ -643,10 +678,11 @@ window.frame=async(sid,id)=>{
    if(!response.ok)throw new Error('Frame unavailable');
    const blob=await response.blob();
    if(frameLoad!==load||!img.isConnected||!wantsFrame(sid,id)){finishFrame(load);return}
-   load.url=URL.createObjectURL(blob);img.src=load.url;
+   load.bytes=blob.size;load.url=URL.createObjectURL(blob);img.src=load.url;
  }catch{if(frameLoad===load)img.onerror?.()}
 };
 window.addEventListener('blur',()=>{if(live(m?.sharing))$('displayFrame')?.blur()});
+window.addEventListener('resize',()=>{if(live(m?.sharing))viewGeometry($('displayFrame'))});
 document.addEventListener('visibilitychange',()=>{
  if(!document.hidden)return;
  cancelMotion();if(live(m?.sharing))$('displayFrame')?.blur()
@@ -701,6 +737,7 @@ function settings(){
  ${networkSummary()}
  </section><section class="sheet">
  ${line('直连 · TCP / UDP 47830','已配置虚拟网卡时，可填 ZeroTier 等虚拟网络地址。',btn('manual','手动连接','link','white',0,locked))}
+ ${typeof m.rtc_enabled==='boolean'?line('WebRTC 局域网直连 · 实验性','仅本次运行。两端都要开启本选项和直连文件加密；不使用公网 STUN/TURN。无法建立时保留原连接。',btn('rtcToggle',m.rtc_enabled?'已启用 · 关闭':'尝试 WebRTC','wifi',m.rtc_enabled?'primary':'white',0,locked||(!m.rtc_enabled&&!c.encrypted))):''}
  ${line('自建中继 · TCP 47831','网络无法直接互访时，用同一服务器和实例密钥，按设备 ID 邀请。',btn('relay','自建中继','relay','white',0,locked))}
  ${line('UDP 直连尝试',m.udp_stun?'本次运行已设置 STUN：'+m.udp_stun:'默认关闭。双方核验后才尝试，以加密 QUIC 连接；准备失败时保留 TCP 中继。',btn('udpOpen',m.udp_stun?'修改 STUN':'配置 STUN','wifi','white',0,locked)+(m.udp_stun?btn('udpOff','关闭','','white',0,locked):''))}
  </section>`;
@@ -1154,6 +1191,10 @@ function act(op,id){
     send('udpStun',{value});panel='';break
   }
   case 'udpOff':if(!m.link.phase)send('udpStun',{value:''});return;
+  case 'rtcToggle':
+   if(!m.link.phase&&typeof m.rtc_enabled==='boolean'&&(m.rtc_enabled||m.config.encrypted)){
+     send('rtcToggle',{ok:!m.rtc_enabled});
+   }return;
   case 'unattendedAsk':if(ready()&&m.link.encrypted&&!m.sharing)panel='unattendedAsk';break;
   case 'trustHintSkip':trustHintSid=-1;break;
   case 'unattendedOn':
@@ -1226,6 +1267,34 @@ function act(op,id){
    const b=viewer.querySelector('[data-op=fullscreen]');
    b.innerHTML=i(full?'mini':'restore')+(full?'还原画面':'放大画面');b.title=b.ariaLabel=full?'还原画面':'放大画面';
    break
+  }
+  case 'viewScale':case 'viewTools':case 'viewStats':{
+   const viewer=$('viewer'),img=$('displayFrame');
+   if(!viewer||!img||!live(m?.sharing)||tab!=='remote'||leaving)return;
+   const button=viewer.querySelector('[data-op='+op+']');
+   if(!button)return;
+   if(op==='viewScale'){
+     img.blur();
+     viewGeometry(img);
+     const native=viewer.classList.toggle('nativePixels');
+     button.textContent=native?'适应窗口':'1:1';
+     button.setAttribute('aria-pressed',String(native));
+   }else if(op==='viewTools'){
+     const folded=viewer.classList.toggle('foldTools');
+     button.textContent=folded?'展开工具':'收起工具';
+     button.setAttribute('aria-pressed',String(folded));
+   }else{
+     const stats=$('viewerStats');
+     stats.hidden=!stats.hidden;
+     button.setAttribute('aria-pressed',String(!stats.hidden));
+     clearInterval(statsTimer);statsTimer=0;
+     if(!stats.hidden){
+       const now=performance.now();
+       img.meter.reset(now);paintViewerStats(now);
+       statsTimer=setInterval(paintViewerStats,1000);
+     }
+   }
+   return
   }
   case 'request':send('request',{value:side});break;
   case 'edge':if(ready()&&!m.sharing)send('request',{value:'edge-'+side});break;

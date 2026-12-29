@@ -68,6 +68,7 @@ public final class MainActivity extends Activity {
     private boolean chatExpanded;
     private TextView bookStatus, bookOpen;
     private TextView accountStatus, accountAction, accountCheck, udpStatus, udpAction, udpOff;
+    private TextView rtcStatus, rtcToggle;
     private TextView encrypt, pill, local, address, heroTitle, heroNote, warnings, connectedActions,
             deviceAction, queue, clear, pick, send, upload, download, history, endUpload, endDownload,
             clipLabel, clipAction, received, copyIn, fromPhone, sendText, remoteHint, request, mode, shift;
@@ -76,10 +77,10 @@ public final class MainActivity extends Activity {
     private LinearLayout relayPanel;
     private TextView relayToggle, deviceId, invitation;
     private TextView viewMode, padMode, expandButton, hostStop, hostAccess, largeTitle,
-            rateLabel, touchModeButton, typeButton, padTitle;
+            rateLabel, videoStats, touchModeButton, typeButton, padTitle;
     private LinearLayout padTools, padDock, padHome, padWorkspace, padLargeSlot;
     private DesktopSurface desktop;
-    private boolean showVideo=true, expanded, padWide;
+    private boolean showVideo=true, expanded, padWide, videoStatsShown;
     private int padReturnOrientation;
     private Trackpad pad;
     private final TextView[] padButtons=new TextView[3];
@@ -245,7 +246,7 @@ public final class MainActivity extends Activity {
         EditText field=field(p,hint,false);
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 |android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        if(Build.VERSION.SDK_INT>=29)field.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO);
+        if(Build.VERSION.SDK_INT>=30)field.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO);
         return field;
     }
     private void show(View v, boolean on){
@@ -384,6 +385,10 @@ public final class MainActivity extends Activity {
         TextView leave=button("停止",true,this::stopRemote);leave.setBackground(panel(RED,12,0));
         leave.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams end=lp(dp(54),dp(44));end.leftMargin=dp(7);toolbar.addView(leave,end);
+        videoStats=title("",12,0xffb9d8df,false);
+        videoStats.setPadding(dp(9),dp(2),dp(9),dp(5));
+        videoStats.setSingleLine();videoStats.setEllipsize(TextUtils.TruncateAt.END);
+        theater.addView(videoStats,lp(FULL,WRAP));show(videoStats,false);
         theaterScreen=stack(false);
         theater.addView(theaterScreen,new LinearLayout.LayoutParams(FULL,0,1));
 
@@ -598,6 +603,12 @@ public final class MainActivity extends Activity {
         ip.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
         ip.setOnEditorActionListener((v,action,event)->{dial(ip.getText().toString());return true;});
         action(manual,"连接电脑",true,()->dial(ip.getText().toString()));
+        rtcStatus=line(manual,"双方开启 WebRTC 和直连文件加密后才尝试，仅本次运行；不用公网 STUN/TURN，无法建立时保留原连接。",9);
+        rtcToggle=action(manual,"尝试 WebRTC 局域网直连",false,()->{
+            if(!phase().isEmpty()||!model.has("rtc_enabled"))return;
+            boolean current=model.optBoolean("rtc_enabled");
+            if(current||obj(model,"config").optBoolean("encrypted"))emit("rtcToggle",0,"",!current);
+        });
         relayToggle=action(manual,"使用自建中继",false,()->{
             boolean open=relayPanel.getVisibility()!=View.VISIBLE;
             show(relayPanel,open);
@@ -946,7 +957,7 @@ public final class MainActivity extends Activity {
         publish=action(shelfCard,"共享待发清单",false,this::togglePublish);
         browse=action(shelfCard,"浏览对方共享",true,this::browseFiles);
         chatCard=card(p);heading(chatCard,"会话聊天");
-        if(Build.VERSION.SDK_INT>=29)chatCard.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        if(Build.VERSION.SDK_INT>=30)chatCard.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         line(chatCard,"最近 32 条，仅本次连接可见，不写入剪贴板。",6);
         chatPreview=label(chatCard,"",15,INK,10);
         chatPreview.setBackground(panel(MINT,12,0));chatPreview.setPadding(dp(12),dp(10),dp(12),dp(10));
@@ -1210,6 +1221,8 @@ public final class MainActivity extends Activity {
         setShift(false);
         if(directText!=null)directText.getText().clear();
         if(rateLabel!=null)set(rateLabel,"等待首帧");
+        videoStatsShown=false;
+        if(videoStats!=null){show(videoStats,false);set(videoStats,"");}
         if(keyboard!=null)show(keyboard,false);
         if(mode!=null)set(mode,"展开键盘");
         if(controls!=null)show(controls,false);
@@ -1331,6 +1344,8 @@ public final class MainActivity extends Activity {
         ArrayList<CharSequence> labels=new ArrayList<>();
         ArrayList<Runnable> actions=new ArrayList<>();
         labels.add("画面适应屏幕");actions.add(desktop::resetZoom);
+        labels.add("按原始像素显示 · 双指拖动画面");actions.add(desktop::showNativePixels);
+        labels.add(videoStatsShown?"隐藏接收统计":"显示接收统计");actions.add(this::toggleVideoStats);
         labels.add("快捷键");actions.add(this::shortcuts);
         if(supports("frame_rate")){
             labels.add("帧率上限 · "+FRAME_RATE_LABELS[frameRateIndex()]);actions.add(this::chooseFrameRate);
@@ -1346,6 +1361,17 @@ public final class MainActivity extends Activity {
                             handler.post(()->{if(seenSid==connection&&videoSession(session))actions.get(idx).run();});
                         }).setNegativeButton("关闭",null),()->videoSession(session)&&seenSid==connection);
         if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+    }
+    private void toggleVideoStats(){
+        if(!videoSession(controlId))return;
+        videoStatsShown=!videoStatsShown;
+        show(videoStats,videoStatsShown);
+        refreshVideoStats();
+    }
+    private void refreshVideoStats(){
+        if(!videoStatsShown||videoStats==null||desktop==null)return;
+        String route=link.optString("route");
+        set(videoStats,(route.isEmpty()?"当前连接":route)+" · "+desktop.metricsText());
     }
     private void chooseDisplay(){
         if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;
@@ -1493,7 +1519,7 @@ public final class MainActivity extends Activity {
             public void point(int x,int y){event("{\"point\":{\"x\":"+x+",\"y\":"+y+"}}");}
             public void button(String which,boolean down){mouse(which,down);}
             public void wheel(int delta){event("{\"wheel\":{\"delta\":"+delta+",\"horizontal\":false}}");}
-            public void rate(String status){if(rateLabel!=null)set(rateLabel,status);}
+            public void rate(String status){if(rateLabel!=null)set(rateLabel,status);refreshVideoStats();}
             public void lost(){
                 stopRemote();toast("未收到有效的电脑画面，已停止遥控");
             }
@@ -1688,6 +1714,10 @@ public final class MainActivity extends Activity {
             }
         }
         boolean encrypted=cfg.optBoolean("encrypted",false);
+        boolean hasRtc=model.has("rtc_enabled"),rtc=model.optBoolean("rtc_enabled");
+        show(rtcStatus,hasRtc);show(rtcToggle,hasRtc);
+        set(rtcToggle,rtc?"WebRTC 直连：已开启 · 关闭":encrypted?"尝试 WebRTC 局域网直连":"WebRTC：请先开启直连文件加密");
+        enable(rtcToggle,idle&&(rtc||encrypted));
         if(!idle&&relayPanel.getVisibility()==View.VISIBLE){
             show(relayPanel,false);set(relayToggle,"使用自建中继");clearCredentials();
         }

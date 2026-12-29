@@ -26,7 +26,15 @@ final class RemoteViewportTest {
         v.fit(720,360,720,1280);
         check(v.contains(360,180)&&!v.contains(12,180));
         eq(0,v.pointY(0),0);eq(65535,v.pointY(360),0);
-        v.fit(0,0,0,0);check(v.empty()&&!v.contains(0,0));
-        System.out.println("RemoteViewport: fit, anchor, pan, clamp, zoom limit and rotation passed");
+        v.fit(360,720,1280,720);v.nativePixels();
+        check(v.zoomed());eq(1280,Math.round(v.width),0);eq(720,Math.round(v.height),0);
+        eq(32768,v.pointX(180),1);eq(32768,v.pointY(360),1);
+        v.transform(180,360,9999,360,1);
+        eq(0,v.pointX(0),0);
+        v.fit(720,360,320,200);v.nativePixels();
+        check(!v.zoomed());eq(320,Math.round(v.width),0);eq(200,Math.round(v.left),0);
+        v.reset();eq(576,Math.round(v.width),0);
+        v.fit(0,0,0,0);v.nativePixels();check(v.empty()&&!v.contains(0,0));
+        System.out.println("RemoteViewport: fit, anchor, pan, clamp, zoom limit, 1:1 and rotation passed");
     }
 }

@@ -18,6 +18,7 @@ mod lan;
 #[path = "../android/native/src/mobile_kvm.rs"]
 mod mobile_kvm;
 mod model;
+mod rtc_session;
 mod screen;
 mod session;
 mod udp_session;

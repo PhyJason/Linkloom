@@ -6,7 +6,7 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
-    net::{Shutdown, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -55,6 +55,9 @@ pub enum Msg {
     ConfirmUdp,
     UdpOffer(Option<linkloom_nat::Offer>, Option<[u8; 32]>),
     UdpReady(bool),
+    RtcOffer(Option<String>),
+    RtcAnswer(Option<String>),
+    RtcReady(bool),
     #[serde(skip)]
     Flush(Sender<()>),
     Clip(bool),
@@ -97,7 +100,7 @@ pub enum Msg {
 }
 
 fn has_pairing_secret(msg: &Msg) -> bool {
-    matches!(msg, Msg::Invite(..) | Msg::UdpOffer(..))
+    matches!(msg, Msg::Invite(..) | Msg::UdpOffer(..) | Msg::RtcOffer(..) | Msg::RtcAnswer(..))
 }
 
 fn encode(msg: &Msg, mut dst: &mut [u8]) -> Result<usize> {
@@ -193,6 +196,7 @@ pub struct Wire {
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub(crate) video: video::MediaTx,
+    pub(crate) tcp_ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
     control: Sender<Msg>,
     close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -285,9 +289,13 @@ impl Wire {
         }
         socket.set_read_timeout(Some(Duration::from_secs(6)))?;
         socket.set_write_timeout(Some(Duration::from_secs(6)))?;
+        let endpoints = match (socket.local_addr(), socket.peer_addr()) {
+            (Ok(SocketAddr::V4(local)), Ok(SocketAddr::V4(peer))) => Some((*local.ip(), *peer.ip())),
+            _ => None,
+        };
         let rd = socket.try_clone()?;
         let wr = socket.try_clone()?;
-        Self::established(
+        let mut wire = Self::established(
             noise,
             rd,
             wr,
@@ -295,13 +303,28 @@ impl Wire {
                 let _ = socket.shutdown(Shutdown::Both);
             }),
             encrypted,
-        )
+        )?;
+        wire.tcp_ipv4 = endpoints;
+        Ok(wire)
     }
     pub fn udp(path: linkloom_nat::Path, dial: bool) -> Result<Self> {
-        let (mut rd, mut wr, close) = path.split();
-        let mut noise = handshake(dial, b"linkloom/udp/v1")?;
+        let (rd, wr, close) = path.split();
+        Self::upgrade(rd, wr, Arc::new(move || close.close()), dial, b"linkloom/udp/v1")
+    }
+    pub fn rtc(path: linkloom_rtc::Path, dial: bool) -> Result<Self> {
+        let (rd, wr, close) = path.split();
+        Self::upgrade(rd, wr, Arc::new(move || close.close()), dial, b"linkloom/rtc/v1")
+    }
+    fn upgrade(
+        mut rd: impl Read + Send + 'static,
+        mut wr: impl Write + Send + 'static,
+        close: Arc<dyn Fn() + Send + Sync>,
+        dial: bool,
+        prologue: &[u8],
+    ) -> Result<Self> {
         let mut b = [0; 258];
-        let result = (|| {
+        let result = (|| -> Result<_> {
+            let mut noise = handshake(dial, prologue)?;
             for step in 0..3 {
                 if (step % 2 == 0) == dial {
                     let n = noise.write_message(&[], &mut b[2..])?;
@@ -311,13 +334,15 @@ impl Wire {
                     ensure!(noise.read_message(&b[..n], &mut [])? == 0, "意外握手数据");
                 }
             }
-            Ok(())
+            Ok(noise)
         })();
-        if let Err(e) = result {
-            close.close();
-            return Err(e);
+        match result {
+            Ok(noise) => Self::established(noise, rd, wr, close, true),
+            Err(e) => {
+                close();
+                Err(e)
+            }
         }
-        Self::established(noise, rd, wr, Arc::new(move || close.close()), true)
     }
     fn established(
         noise: snow::HandshakeState,
@@ -417,6 +442,7 @@ impl Wire {
             tx,
             rx,
             video,
+            tcp_ipv4: None,
             close,
             control,
         })
