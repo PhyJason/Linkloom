@@ -58,6 +58,7 @@ pub enum Msg {
     RtcOffer(Option<String>),
     RtcAnswer(Option<String>),
     RtcReady(bool),
+    LanAutoDirect,
     #[serde(skip)]
     Flush(Sender<()>),
     Clip(bool),

@@ -193,6 +193,9 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "rtcToggle" => {
             crate::rtc_session::configure(&mut app.lock().unwrap(), a.sid, a.ok)?;
         }
+        "lanAutoToggle" => {
+            crate::session::configure_lan_auto(&mut app.lock().unwrap(), a.sid, a.ok)?;
+        }
         "screenSelect" => {
             let mut m = app.lock().unwrap();
             ensure!(!m.stopped && !m.mini && m.sid == a.sid && m.sharing.is_none() &&
@@ -298,6 +301,9 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "visible" => {
             let mut m = app.lock().unwrap();
             m.config.visible = a.ok;
+            if !a.ok {
+                m.lan_auto_direct = false;
+            }
             m.config.save()?;
         }
         "erase" => {
@@ -335,12 +341,15 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             )?
         }
         _ => {
-            let m = app.lock().unwrap();
+            let mut m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
                 "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "switchDisplay" =>
                     crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
-                "quit" => m.link.cancel.store(true, Ordering::Release),
+                "quit" => {
+                    m.lan_auto_direct = false;
+                    m.link.cancel.store(true, Ordering::Release);
+                }
                 "confirm" => m.command(Cmd::Confirm)?,
                 "send" => m.command(Cmd::Send)?,
                 "clip" => m.command(Cmd::Clip(a.ok))?,

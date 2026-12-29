@@ -76,6 +76,40 @@ fn direct_error(ip: Ipv4Addr, e: std::io::Error) -> anyhow::Error {
     anyhow::anyhow!("TCP {ip}:{} · {hint}（系统：{e}）", lan::PORT)
 }
 
+pub fn configure_lan_auto(m: &mut Model, sid: u32, enabled: bool) -> Result<()> {
+    ensure!(
+        m.sid == sid && !m.mini && !m.stopped && m.link.phase.is_empty(),
+        "请先断开当前连接再更改同局域网直连试验开关"
+    );
+    ensure!(
+        !enabled || m.config.visible,
+        "请先开启局域网可见，再启用同局域网直连试验"
+    );
+    m.lan_auto_direct = enabled;
+    if enabled {
+        m.lan_auto_cooldown.clear();
+        m.lan_auto_epoch = m.lan_auto_epoch.wrapping_add(1);
+    }
+    m.note(if enabled {
+        "已开启同局域网自动直连（登录前试验）；两端同时开启且加密设置一致时，发现彼此即自动直连并跳过验证码"
+    } else {
+        "已关闭同局域网自动直连试验"
+    });
+    Ok(())
+}
+
+pub fn lan_auto_eligible(m: &Model, wire: &Wire) -> bool {
+    let local = |ip: Ipv4Addr| {
+        ip.is_private() || ip.is_link_local() || (cfg!(test) && ip.is_loopback())
+    };
+    m.lan_auto_direct
+        && wire.tcp_ipv4.is_some_and(|(a, b)| local(a) && local(b))
+        && matches!(
+            m.link.route.as_str(),
+            "局域网" | "链路直连" | "USB4 / 雷电" | "直连"
+        )
+}
+
 pub fn connect(app: &Shared, target: Target) -> Result<()> {
     let dial = !matches!(
         target,
@@ -83,6 +117,14 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
             | Target::Relay { dial: false, .. }
             | Target::Invite { dial: false, .. }
     );
+    let peer_ipv4 = match &target {
+        Target::Direct(ip) => Some(*ip),
+        Target::Incoming(s) => s.peer_addr().ok().and_then(|a| match a {
+            std::net::SocketAddr::V4(v) => Some(*v.ip()),
+            _ => None,
+        }),
+        _ => None,
+    };
     let mut room_id = String::new();
     let mut password = String::new();
     let (addr, route) = match &target {
@@ -230,6 +272,9 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
         m.clip_epoch = m.clip_epoch.wrapping_add(1);
         let failed_to_connect = m.link.phase != "ready" && !incoming;
         m.link = Link::default();
+        if let Some(ip) = peer_ipv4 {
+            m.note_lan_auto_cooldown(ip, Duration::from_secs(15));
+        }
         if cancel.load(Ordering::Relaxed) {
             m.note("已断开连接");
         } else if let Err(e) = result {
@@ -248,7 +293,7 @@ pub(crate) fn run_session(
     dial: bool,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let (name, encrypted, udp, rtc) = {
+    let (name, encrypted, udp, rtc, local_auto) = {
         let m = app.lock().unwrap();
         (
             m.config.name.clone(),
@@ -259,6 +304,7 @@ pub(crate) fn run_session(
                 None
             },
             crate::rtc_session::candidate(&m, &wire),
+            lan_auto_eligible(&m, &wire),
         )
     };
     wire.send(Msg::Hello(name, encrypted, cfg!(target_os = "android")))?;
@@ -267,6 +313,8 @@ pub(crate) fn run_session(
     let mut ready = false;
     let mut local_ok = false;
     let mut peer_ok = false;
+    let mut peer_auto = false;
+    let mut auto_paired = false;
     let mut peer_upgrade = false;
     let mut probed = false;
     let mut negotiated = false;
@@ -423,14 +471,20 @@ pub(crate) fn run_session(
                 match msg{
                     Msg::Hello(name,mode,mobile) if !hello && valid_name(&name)=>{
                         ensure!(mode==encrypted,"直连文件加密设置不一致，请在两台设备选择相同模式后重连");
-                        let mut m=app.lock().unwrap();
-                        m.link.mobile=mobile;
-                        m.link.peer=name;
-                        m.link.code=wire.code.clone();
-                        m.link.phase="verify";
+                        {
+                            let mut m=app.lock().unwrap();
+                            m.link.mobile=mobile;
+                            m.link.peer=name;
+                            m.link.code=wire.code.clone();
+                            m.link.phase="verify";
+                        }
                         hello=true;
+                        if local_auto {
+                            wire.send(Msg::LanAutoDirect)?;
+                        }
                     }
                     Msg::Ping if hello=>{},
+                    Msg::LanAutoDirect if hello && !ready=>peer_auto=true,
                     Msg::Confirm if hello && !peer_ok=>peer_ok=true,
                     Msg::ConfirmUdp if hello && !peer_ok=>{peer_ok=true;peer_upgrade=true;},
                     _ if !ready=>bail!("未完成双端核验，已断开"),
@@ -593,6 +647,16 @@ pub(crate) fn run_session(
                 }
             }
         }
+        if !ready && hello && local_auto && peer_auto && !local_ok {
+            wire.send(if udp.is_some() || rtc.is_some() {
+                Msg::ConfirmUdp
+            } else {
+                Msg::Confirm
+            })?;
+            local_ok = true;
+            auto_paired = true;
+            app.lock().unwrap().link.confirmed = true;
+        }
         if !ready && local_ok && peer_ok {
             let mut checked_udp = false;
             let mut checked_rtc = false;
@@ -632,7 +696,13 @@ pub(crate) fn run_session(
             wire.send(Msg::Saved(0))?;
             let mut m = app.lock().unwrap();
             m.link.phase = "ready";
-            let note = if m.link.route == "WebRTC 直连" {
+            let note = if auto_paired && m.link.route == "WebRTC 直连" {
+                "双方已开启同网直连试验，已自动建立加密 WebRTC 直连（远控和传文件仍各自确认）"
+            } else if auto_paired && checked_rtc {
+                "WebRTC 未建立，已通过同网直连试验自动保留局域网 TCP（远控和传文件仍各自确认）"
+            } else if auto_paired {
+                "双方已开启同网直连试验，已自动建立连接（远控和传文件仍各自确认）"
+            } else if m.link.route == "WebRTC 直连" {
                 "配对成功，正在使用加密 WebRTC 直连"
             } else if checked_rtc {
                 "WebRTC 未建立，已保留局域网 TCP"

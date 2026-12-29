@@ -122,6 +122,16 @@ pub struct Peer {
     pub name: String,
     pub ip: String,
     pub route: String,
+    #[serde(default)]
+    pub auto_direct: bool,
+    #[serde(skip)]
+    pub auto_encrypted: bool,
+    #[serde(skip)]
+    pub auto_seen: Option<Instant>,
+    #[serde(skip)]
+    pub first_auto: Option<Instant>,
+    #[serde(skip)]
+    pub local_ip: Option<std::net::Ipv4Addr>,
     #[serde(skip)]
     pub seen: Instant,
 }
@@ -292,6 +302,11 @@ pub struct Model {
     pub last_wake: Option<Instant>,
     pub udp_stun: Option<std::net::SocketAddrV4>,
     pub rtc_enabled: bool,
+    pub lan_auto_direct: bool,
+    #[serde(skip)]
+    pub lan_auto_epoch: u64,
+    #[serde(skip)]
+    pub lan_auto_cooldown: Vec<(std::net::Ipv4Addr, Instant)>,
     #[cfg(windows)]
     pub unattended_seconds: u16,
     #[cfg(windows)]
@@ -359,6 +374,9 @@ impl Model {
             last_wake: None,
             udp_stun: None,
             rtc_enabled: false,
+            lan_auto_direct: false,
+            lan_auto_epoch: 0,
+            lan_auto_cooldown: Vec::new(),
             #[cfg(windows)]
             unattended_seconds: 0,
             #[cfg(windows)]
@@ -403,6 +421,15 @@ impl Model {
     }
     pub fn note(&mut self, s: impl Into<String>) {
         self.note = (self.note.0 + 1, s.into());
+    }
+    pub fn note_lan_auto_cooldown(&mut self, ip: std::net::Ipv4Addr, duration: std::time::Duration) {
+        let now = Instant::now();
+        let until = now + duration;
+        self.lan_auto_cooldown.retain(|(addr, exp)| *addr != ip && *exp > now);
+        if self.lan_auto_cooldown.len() >= 32 {
+            self.lan_auto_cooldown.remove(0);
+        }
+        self.lan_auto_cooldown.push((ip, until));
     }
     pub fn stage(&mut self, paths: Vec<PathBuf>) -> Result<()> {
         ensure!(self.outgoing.is_none(), "请先完成正在发送的任务");

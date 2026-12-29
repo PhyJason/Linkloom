@@ -220,8 +220,13 @@ function hero(){
  }else if(!visible){
    tag='发现已暂停';title='仅主动连接';desc='开启可见性后，其他设备可以找到你。';act=btn('show','开启发现','wifi','primary')+btn('manual','手动连接','','white');mode='off'
  }else if(n){
-   tag='发现 '+n+' 台设备';title=n===1?p.name:'选择附近的设备';desc=n===1?esc(p.route+'  ·  '+p.ip):esc(m.peers.slice(0,3).map(x=>x.name).join('、'));
+   tag=m.lan_auto_direct?'同网直连试验中':'发现 '+n+' 台设备';title=n===1?p.name:'选择附近的设备';desc=n===1?esc(p.route+'  ·  '+p.ip+(p.auto_direct?' · 同网直连试验':'')):esc(m.peers.slice(0,3).map(x=>x.name).join('、'));
    act=(n===1?btn('direct','连接设备','link','primary',p.ip):btn('near','查看设备','pc','primary'))+btn('manual','手动连接','','white');mode=''
+ }else if(m.lan_auto_direct){
+   tag='同网直连试验中';desc='等待同局域网设备也开启此开关，发现彼此即自动直连并跳过验证码（远控和传文件仍各自确认）。';
+ }
+ if(!l.phase&&visible&&typeof m.lan_auto_direct==='boolean'){
+   act+=btn('lanAutoToggle',m.lan_auto_direct?'同网自动直连：开':'同网自动直连','wifi',m.lan_auto_direct?'primary':'white');
  }
  return `<div class="hub"><div class="hero"><div class="intro"><div class="tag ${mode}"><span class="dot"></span>${esc(tag)}</div><h2>${text(title)}</h2><p class="ell selectable">${desc}</p><div class="buttons">${act}</div></div><div class="art">${art}</div></div>${quickActions()}</div>${protection()}`
 }
@@ -737,6 +742,7 @@ function settings(){
  ${networkSummary()}
  </section><section class="sheet">
  ${line('直连 · TCP / UDP 47830','已配置虚拟网卡时，可填 ZeroTier 等虚拟网络地址。',btn('manual','手动连接','link','white',0,locked))}
+ ${typeof m.lan_auto_direct==='boolean'?line('同局域网自动直连 · 登录前试验','仅本次运行，仅限同一局域网。两端同时开启且加密设置一致时，发现彼此即自动直连并跳过验证码；单端开启仍需核对验证码。远控和传文件仍各自确认，断开后自动关闭。',btn('lanAutoToggle',m.lan_auto_direct?'已启用 · 关闭':'开启同网直连','wifi',m.lan_auto_direct?'primary':'white',0,locked||(!m.lan_auto_direct&&!c.visible))):''}
  ${typeof m.rtc_enabled==='boolean'?line('WebRTC 局域网直连 · 实验性','仅本次运行。两端都要开启本选项和直连文件加密；不使用公网 STUN/TURN。无法建立时保留原连接。',btn('rtcToggle',m.rtc_enabled?'已启用 · 关闭':'尝试 WebRTC','wifi',m.rtc_enabled?'primary':'white',0,locked||(!m.rtc_enabled&&!c.encrypted))):''}
  ${line('自建中继 · TCP 47831','网络无法直接互访时，用同一服务器和实例密钥，按设备 ID 邀请。',btn('relay','自建中继','relay','white',0,locked))}
  ${line('UDP 直连尝试',m.udp_stun?'本次运行已设置 STUN：'+m.udp_stun:'默认关闭。双方核验后才尝试，以加密 QUIC 连接；准备失败时保留 TCP 中继。',btn('udpOpen',m.udp_stun?'修改 STUN':'配置 STUN','wifi','white',0,locked)+(m.udp_stun?btn('udpOff','关闭','','white',0,locked):''))}
@@ -1194,6 +1200,10 @@ function act(op,id){
   case 'rtcToggle':
    if(!m.link.phase&&typeof m.rtc_enabled==='boolean'&&(m.rtc_enabled||m.config.encrypted)){
      send('rtcToggle',{ok:!m.rtc_enabled});
+   }return;
+  case 'lanAutoToggle':
+   if(!m.link.phase&&typeof m.lan_auto_direct==='boolean'&&(m.lan_auto_direct||m.config.visible)){
+     send('lanAutoToggle',{ok:!m.lan_auto_direct});
    }return;
   case 'unattendedAsk':if(ready()&&m.link.encrypted&&!m.sharing)panel='unattendedAsk';break;
   case 'trustHintSkip':trustHintSid=-1;break;

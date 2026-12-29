@@ -256,6 +256,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
     match a.op.as_str() {
         "udpStun" => udp_session::configure(&mut m, a.sid, &a.value)?,
         "rtcToggle" => rtc_session::configure(&mut m, a.sid, a.ok)?,
+        "lanAutoToggle" => session::configure_lan_auto(&mut m, a.sid, a.ok)?,
         "clearError" => m.last_error.clear(),
         "invite" => {
             drop(m);
@@ -296,6 +297,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
             );
         }
         "quit" => {
+            m.lan_auto_direct = false;
             m.link.cancel.store(true, Ordering::Release);
             frame_changed();
         }

@@ -69,6 +69,7 @@ public final class MainActivity extends Activity {
     private TextView bookStatus, bookOpen;
     private TextView accountStatus, accountAction, accountCheck, udpStatus, udpAction, udpOff;
     private TextView rtcStatus, rtcToggle;
+    private TextView lanAutoStatus, lanAutoToggle;
     private TextView encrypt, pill, local, address, heroTitle, heroNote, warnings, connectedActions,
             deviceAction, queue, clear, pick, send, upload, download, history, endUpload, endDownload,
             clipLabel, clipAction, received, copyIn, fromPhone, sendText, remoteHint, request, mode, shift;
@@ -591,6 +592,13 @@ public final class MainActivity extends Activity {
         show(invitation,false);
         nearby=stack(false);add(status,nearby,0);
         deviceAction=action(status,"断开连接",false,()->{stopHost();emit("quit");});
+        LinearLayout lanAutoCard=card(p);
+        heading(lanAutoCard,"同局域网自动直连（登录前试验）");
+        lanAutoStatus=line(lanAutoCard,"两端同时开启且加密设置一致时，同网发现即自动直连并跳过验证码；仅本次运行，断开后自动关闭。远控和传文件仍各自确认。",6);
+        lanAutoToggle=action(lanAutoCard,"开启同局域网自动直连",false,()->{
+            if(!phase().isEmpty()||!model.has("lan_auto_direct"))return;
+            emit("lanAutoToggle",0,"",!model.optBoolean("lan_auto_direct"));
+        });
         LinearLayout addressBook=card(p);
         heading(addressBook,"本机设备簿");
         bookStatus=line(addressBook,"收藏常用设备，不保存密钥或一次性密码。",6);
@@ -1706,7 +1714,7 @@ public final class MainActivity extends Activity {
             else for(int k=0;k<peers.length();k++){
                 JSONObject pc=peers.optJSONObject(k);if(pc==null)continue;
                 String dest=pc.optString("ip");LinearLayout r=row(nearby,10);
-                TextView info=title(pc.optString("name")+"\n"+dest,14,INK,false);
+                TextView info=title(pc.optString("name")+"\n"+dest+(pc.optBoolean("auto_direct")?" · 直连试验":""),14,INK,false);
                 r.addView(info,new LinearLayout.LayoutParams(0,WRAP,1));
                 r.addView(button("收藏",false,()->editBook(0,pc.optString("name"),"",dest,"","")),lp(dp(61),dp(46)));
                 LinearLayout.LayoutParams dialSize=lp(dp(61),dp(46));dialSize.leftMargin=dp(8);
@@ -1714,6 +1722,12 @@ public final class MainActivity extends Activity {
             }
         }
         boolean encrypted=cfg.optBoolean("encrypted",false);
+        boolean hasAuto=model.has("lan_auto_direct"),autoDirect=model.optBoolean("lan_auto_direct");
+        show(lanAutoStatus,hasAuto);show(lanAutoToggle,hasAuto);
+        set(lanAutoToggle,autoDirect?"同网自动直连：已开启 · 关闭":"开启同局域网自动直连");
+        lanAutoToggle.setBackground(panel(autoDirect?SEA:MINT,14,0));
+        lanAutoToggle.setTextColor(autoDirect?ON_SEA:SEA);
+        enable(lanAutoToggle,idle);
         boolean hasRtc=model.has("rtc_enabled"),rtc=model.optBoolean("rtc_enabled");
         show(rtcStatus,hasRtc);show(rtcToggle,hasRtc);
         set(rtcToggle,rtc?"WebRTC 直连：已开启 · 关闭":encrypted?"尝试 WebRTC 局域网直连":"WebRTC：请先开启直连文件加密");

@@ -89,6 +89,17 @@ impl Pair {
         Self::modes_with_rtc(root, relay, a, b, [false, false])
     }
     fn modes_with_rtc(root: &Path, relay: bool, a: bool, b: bool, rtc: [bool; 2]) -> Result<Self> {
+        Self::modes_with_opts(root, relay, a, b, rtc, [false, false], false)
+    }
+    fn modes_with_opts(
+        root: &Path,
+        relay: bool,
+        a: bool,
+        b: bool,
+        rtc: [bool; 2],
+        auto_direct: [bool; 2],
+        wait_ready: bool,
+    ) -> Result<Self> {
         let peer = |name: &str| {
             Model::new(Config {
                 name: name.to_owned(),
@@ -103,10 +114,11 @@ impl Pair {
             b: peer("Beta"),
             stop_relay: Arc::default(),
         };
-        for (app, enabled) in [&pair.a, &pair.b].into_iter().zip(rtc) {
+        for ((app, rtc_on), auto_on) in [&pair.a, &pair.b].into_iter().zip(rtc).zip(auto_direct) {
+            let mut m = app.lock().unwrap();
+            m.lan_auto_direct = auto_on;
             if !relay {
-                let mut m = app.lock().unwrap();
-                m.rtc_enabled = enabled;
+                m.rtc_enabled = rtc_on;
                 m.link.route = "局域网".into();
             }
         }
@@ -134,18 +146,24 @@ impl Pair {
             direct(&pair.a, client, true);
             direct(&pair.b, server, false);
         }
-        for (app, other) in [(&pair.a, "Beta"), (&pair.b, "Alpha")] {
-            wait(app, "Noise verification", |m| m.link.phase == "verify")?;
-            let m = app.lock().unwrap();
-            assert_eq!(m.link.peer, other);
-            assert!(!m.link.code.is_empty());
-            if relay {
-                assert_eq!(m.link.route, "中继");
-                assert!(m.link.encrypted);
+        if wait_ready {
+            for app in [&pair.a, &pair.b] {
+                wait(app, "mutual auto direct ready", |m| m.link.phase == "ready")?;
             }
+        } else {
+            for (app, other) in [(&pair.a, "Beta"), (&pair.b, "Alpha")] {
+                wait(app, "Noise verification", |m| m.link.phase == "verify")?;
+                let m = app.lock().unwrap();
+                assert_eq!(m.link.peer, other);
+                assert!(!m.link.code.is_empty());
+                if relay {
+                    assert_eq!(m.link.route, "中继");
+                    assert!(m.link.encrypted);
+                }
+            }
+            let code = pair.a.lock().unwrap().link.code.clone();
+            assert_eq!(code, pair.b.lock().unwrap().link.code);
         }
-        let code = pair.a.lock().unwrap().link.code.clone();
-        assert_eq!(code, pair.b.lock().unwrap().link.code);
         Ok(pair)
     }
 
@@ -170,6 +188,71 @@ impl Pair {
         }
         Ok(())
     }
+}
+
+#[test]
+fn lan_auto_direct_requires_both_opt_ins_and_preserves_consent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // 1. Single opt-in still stops at manual verify.
+    {
+        let root = tmp.path().join("single");
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_opts(&root, false, true, true, [false, false], [true, false], false)?;
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(p.a.lock().unwrap().link.phase, "verify");
+        assert_eq!(p.b.lock().unwrap().link.phase, "verify");
+        p.confirm()?;
+    }
+    // 2. Relay ignores lan_auto_direct even when both sides opted in.
+    {
+        let root = tmp.path().join("relay");
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_opts(&root, true, true, true, [false, false], [true, true], false)?;
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(p.a.lock().unwrap().link.phase, "verify");
+        assert_eq!(p.b.lock().unwrap().link.phase, "verify");
+        p.confirm()?;
+    }
+    // 3. Dual opt-in on LAN skips verify (both TCP and WebRTC), while file & screen consent stay gated.
+    for with_rtc in [false, true] {
+        let root = tmp.path().join(if with_rtc { "dual-rtc" } else { "dual-tcp" });
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_opts(
+            &root,
+            false,
+            true,
+            true,
+            [with_rtc, with_rtc],
+            [true, true],
+            true,
+        )?;
+        let route = if with_rtc { "WebRTC 直连" } else { "局域网" };
+        for app in [&p.a, &p.b] {
+            wait(app, route, |m| m.link.phase == "ready" && m.link.route == route)?;
+        }
+        let sample = vec![42u8; 64 * 1024 + 9];
+        let file = root.join("auto-sample.bin");
+        fs::write(&file, &sample)?;
+        p.a.lock().unwrap().stage(vec![file])?;
+        cmd(&p.a, Cmd::Send)?;
+        let id = offer(&p.b)?;
+        assert!(!root.join("Beta/auto-sample.bin").exists());
+        cmd(&p.b, Cmd::Reply(id, true))?;
+        p.completed(1)?;
+        assert_eq!(fs::read(root.join("Beta/auto-sample.bin"))?, sample);
+
+        cmd(&p.a, Cmd::Request("view".into()))?;
+        wait(&p.b, "screen still requires explicit consent", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer")
+        })?;
+        assert!(p.a.lock().unwrap().frame.is_none());
+        let id = p.b.lock().unwrap().sharing.as_ref().unwrap().id;
+        cmd(&p.b, Cmd::Permit(id, true))?;
+        wait(&p.a, "screen live after consent", |m| m.frame.is_some())?;
+        cmd(&p.b, Cmd::Stop(id))?;
+        wait(&p.a, "screen stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
+    }
+    Ok(())
 }
 
 #[test]
