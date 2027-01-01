@@ -76,7 +76,7 @@ fn stop() {
     }
 }
 
-fn init(name: String, dir: PathBuf, private_files: PathBuf, encrypted: bool) -> Result<()> {
+fn init(name: String, dir: PathBuf, private_files: PathBuf) -> Result<()> {
     ensure!(model::valid_name(&name), "无效设备名称");
     // BridgeService passes getCanonicalFile() for either app-private downloads path.
     ensure!(
@@ -92,8 +92,9 @@ fn init(name: String, dir: PathBuf, private_files: PathBuf, encrypted: bool) -> 
         name,
         dir,
         visible: true,
-        encrypted,
+        encrypted: true,
         side: model::default_side(),
+        password: model::default_password(),
     });
     let private_path = private_files.to_str().is_some_and(|raw| {
         let app_user_dir = |tail: &str| {
@@ -242,6 +243,13 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
         m.device_id = a.value;
         return Ok(());
     }
+    if a.op == "initPassword" {
+        ensure!(m.link.phase.is_empty(), "请先断开连接");
+        if model::usable_password(&a.value) {
+            m.config.password = a.value;
+        }
+        return Ok(());
+    }
     if a.op == "exported" {
         // The original is left untouched even if the next session has started.
         let p = Path::new(&a.value);
@@ -256,7 +264,17 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
     match a.op.as_str() {
         "udpStun" => udp_session::configure(&mut m, a.sid, &a.value)?,
         "rtcToggle" => rtc_session::configure(&mut m, a.sid, a.ok)?,
-        "lanAutoToggle" => session::configure_lan_auto(&mut m, a.sid, a.ok)?,
+        "setPassword" => {
+            let pw = a.value.trim();
+            ensure!(pw.is_empty() || model::usable_password(pw), "请设置非默认密码，或留空使用手动授权");
+            ensure!(m.link.phase.is_empty(), "请先断开连接");
+            m.config.password = pw.into();
+            m.note(if pw.is_empty() {
+                "已关闭密码直连"
+            } else {
+                "连接密码已更新"
+            });
+        }
         "clearError" => m.last_error.clear(),
         "invite" => {
             drop(m);
@@ -272,13 +290,10 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
             );
         }
         "dial" => {
-            let ip = a
-                .value
-                .trim()
-                .parse()
-                .context("请输入对方的局域网 IPv4 地址")?;
+            let ip = lan::parse_direct_ip(&a.value)?;
+            let password = (!a.pin.is_empty()).then_some(a.pin);
             drop(m);
-            return session::connect(app, session::Target::Direct(ip));
+            return session::connect(app, session::Target::Direct { ip, password });
         }
         "relay" => {
             let server = a.value.trim();
@@ -297,14 +312,8 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
             );
         }
         "quit" => {
-            m.lan_auto_direct = false;
             m.link.cancel.store(true, Ordering::Release);
             frame_changed();
-        }
-        "encrypt" => {
-            ensure!(m.link.phase.is_empty(), "断开后才能更改加密模式");
-            m.config.encrypted = a.ok;
-            rtc_session::sync_encryption(&mut m);
         }
         "stage" => m.stage(a.paths)?,
         "clear" => {
@@ -312,7 +321,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
             ensure!(m.link.extra.published == 0, "请先撤回共享文件列表");
             m.clear();
         }
-        "confirm" if m.link.phase == "verify" => m.command(Cmd::Confirm)?,
+        "confirm" if matches!(m.link.phase, "verify" | "approve") => m.command(Cmd::Confirm)?,
         "stop" => {
             if m.link.phase == "ready" && m.command(Cmd::Stop(a.id)).is_err() {
                 // Never let a saturated motion queue defeat an emergency stop.
@@ -326,7 +335,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 "请先完成配对"
             );
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "switchDisplay" =>
                     features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "send" => m.command(Cmd::Send)?,
                 "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
@@ -364,7 +373,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                     let ev: InputEvent = serde_json::from_str(&a.value)?;
                     ensure!(
                         !matches!(ev, InputEvent::Begin)
-                            && !(k.side == "mobile" && matches!(ev, InputEvent::Point { .. }))
+                            && !(k.side == "mobile" && matches!(ev, InputEvent::Point { .. } | InputEvent::Click { .. }))
                             && !(k.side == "view" && matches!(ev, InputEvent::Move { .. })),
                         "无效的键鼠事件"
                     );
@@ -591,7 +600,6 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeInit(
     name: JString,
     receive: JString,
     private_files: JString,
-    encrypted: jboolean,
 ) {
     guarded(env, (), |env| {
         let name: String = env.get_string(&name)?.into();
@@ -601,7 +609,6 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeInit(
             name,
             PathBuf::from(path),
             PathBuf::from(private),
-            encrypted != JNI_FALSE,
         ) {
             // init returns fixed diagnostics only. Do not publish paths,
             // raw action data or arbitrary JNI errors to the Activity.

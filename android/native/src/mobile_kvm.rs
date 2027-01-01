@@ -139,7 +139,7 @@ impl Kvm {
             return;
         }
         let mut m = app.lock().unwrap();
-        if crate::features::frame_rate_host(&m, id, "phone") {
+        if crate::features::frame_rate_host(&m, id, "phone", rate) {
             m.link.extra.view.frame_rate = rate;
         }
     }

@@ -120,7 +120,8 @@ public final class PhoneHost extends Service {
         return n.areNotificationsEnabled()&&channel!=null&&channel.getImportance()!=NotificationManager.IMPORTANCE_NONE;
     }
 
-    /** Called only from the phone user's approval button, never a network callback. */
+    /** Called on the foreground Activity after local approval or for an approved connection.
+     *  Android always asks for a new projection grant; touch requires a local app scope. */
     public static void request(Activity a,long sid,long id,boolean control){
         if(current!=null || !BridgeService.hostPhase(sid,id,"offer"))return;
         Request q=new Request(sid,id);

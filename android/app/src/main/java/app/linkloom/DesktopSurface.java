@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 final class DesktopSurface extends View {
     interface Output {
         void point(int x,int y);
+        void click(int x,int y,String button);
         void button(String which,boolean down);
         void wheel(int delta);
         void rate(String status);
@@ -188,7 +189,13 @@ final class DesktopSurface extends View {
         return frame.getWidth()+"×"+frame.getHeight()+" · "+(sample==null?"JPEG 采样中":
                 String.format(Locale.ROOT,"%.1f KiB/s JPEG",sample.kib));
     }
+    private boolean snapshot;
     boolean mouseMode(){return mouseMode;}
+    void setSnapshot(boolean value){
+        if(snapshot==value)return;
+        resetTouch();snapshot=value;invalidate();
+        setContentDescription(snapshot?"截图模式：轻点发送点击，拖动不控制鼠标。":"远程桌面流式传输。");
+    }
     void setMouseMode(boolean mouse){
         resetTouch();mouseMode=mouse;
         setContentDescription(mouse
@@ -203,6 +210,7 @@ final class DesktopSurface extends View {
             c.drawText("等待远程画面…",getWidth()/2f,getHeight()/2f,paint);return;
         }
         c.drawBitmap(frame,null,image,paint);
+        if(snapshot)return;
         boolean localPointer=mouseMode&&touching&&!two;
         float px=image.left+image.width()*(localPointer?mouseX:cursorX/65535f);
         float py=image.top+image.height()*(localPointer?mouseY:cursorY/65535f);
@@ -222,7 +230,7 @@ final class DesktopSurface extends View {
     private long sentAt,twoAt;
     private final Runnable hold=this::startDrag;
     private void startDrag(){
-        if(!touching||moved||two||!online()||!hasWindowFocus())return;
+        if(snapshot||!touching||moved||two||!online()||!hasWindowFocus())return;
         sendPoint(true);drag=true;output.button("left",true);
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);invalidate();
     }
@@ -243,7 +251,8 @@ final class DesktopSurface extends View {
     @Override public boolean performClick(){
         super.performClick();
         if(touching&&online()&&hasWindowFocus()){
-            sendPoint(true);output.button("left",true);output.button("left",false);
+            if(snapshot)output.click(viewport.pointX(x),viewport.pointY(y),"left");
+            else{sendPoint(true);output.button("left",true);output.button("left",false);}
         }
         return true;
     }
@@ -252,12 +261,12 @@ final class DesktopSurface extends View {
         int action=e.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
             resetTouch();
-            if(!mouseMode&&!viewport.contains(e.getX(),e.getY()))return false;
+            if((snapshot||!mouseMode)&&!viewport.contains(e.getX(),e.getY()))return false;
             if(viewport.empty()||getParent()==null)return false;
             getParent().requestDisallowInterceptTouchEvent(true);
             x=startX=e.getX();y=startY=e.getY();touching=true;
             mouseX=cursorX/65535f;mouseY=cursorY/65535f;
-            postDelayed(hold,ViewConfiguration.getLongPressTimeout());
+            if(!snapshot)postDelayed(hold,ViewConfiguration.getLongPressTimeout());
         }else if(!touching)return true;
         else if(action==MotionEvent.ACTION_POINTER_DOWN){
             if(e.getPointerCount()!=2){resetTouch();return true;}
@@ -272,7 +281,7 @@ final class DesktopSurface extends View {
             float width=distance(e);
             if(twoAction==WAIT){
                 if(Math.abs(width-firstSpan)>Math.max(6*density,firstSpan*.065f))twoAction=PAN;
-                else if(Math.hypot(cx-firstX,cy-firstY)>slop)twoAction=viewport.zoomed()?PAN:SCROLL;
+                else if(Math.hypot(cx-firstX,cy-firstY)>slop)twoAction=snapshot||viewport.zoomed()?PAN:SCROLL;
                 if(twoAction==WAIT)return true;
             }
             if(twoAction==SCROLL&&!scrolled&&Math.abs(width-firstSpan)>Math.max(6*density,firstSpan*.065f))
@@ -297,16 +306,19 @@ final class DesktopSurface extends View {
                     mouseY=Math.max(0f,Math.min(1f,mouseY+(e.getY()-y)/image.height()));
                 }
                 x=e.getX();y=e.getY();
-                sendPoint(action==MotionEvent.ACTION_UP);
+                if(!snapshot)sendPoint(action==MotionEvent.ACTION_UP);
             }
             if(action==MotionEvent.ACTION_UP){
-                if(!drag&&!moved)performClick();
+                if(!drag&&!moved&&(!snapshot||viewport.contains(e.getX(),e.getY()))){
+                    x=e.getX();y=e.getY();performClick();
+                }
                 resetTouch();
             }
         }else if(action==MotionEvent.ACTION_POINTER_UP||action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_UP){
-            if(action==MotionEvent.ACTION_POINTER_UP&&two&&twoTap&&twoAction==WAIT&&mouseMode
+            if(action==MotionEvent.ACTION_POINTER_UP&&two&&twoTap&&twoAction==WAIT&&(snapshot||mouseMode)
                     &&SystemClock.uptimeMillis()-twoAt<=250){
-                sendPoint(true);output.button("right",true);output.button("right",false);
+                if(snapshot)output.click(viewport.pointX(x),viewport.pointY(y),"right");
+                else{sendPoint(true);output.button("right",true);output.button("right",false);}
             }
             resetTouch();
         }

@@ -193,8 +193,18 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "rtcToggle" => {
             crate::rtc_session::configure(&mut app.lock().unwrap(), a.sid, a.ok)?;
         }
-        "lanAutoToggle" => {
-            crate::session::configure_lan_auto(&mut app.lock().unwrap(), a.sid, a.ok)?;
+        "setPassword" => {
+            let pw = a.value.trim();
+            ensure!(pw.is_empty() || usable_password(pw), "请设置非默认密码，或留空使用手动授权");
+            let mut m = app.lock().unwrap();
+            ensure!(m.link.phase.is_empty(), "请先断开连接");
+            m.config.password = pw.into();
+            m.config.save()?;
+            m.note(if pw.is_empty() {
+                "已关闭密码直连"
+            } else {
+                "连接密码已更新"
+            });
         }
         "screenSelect" => {
             let mut m = app.lock().unwrap();
@@ -228,18 +238,6 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             ensure!(m.sharing.is_none(), "请先停止共享再改变屏幕位置");
             m.config.side = a.value;
             m.config.save()?;
-        }
-        "encrypt" => {
-            let mut m = app.lock().unwrap();
-            ensure!(m.link.phase.is_empty(), "请先断开连接再更改文件加密模式");
-            m.config.encrypted = a.ok;
-            crate::rtc_session::sync_encryption(&mut m);
-            m.config.save()?;
-            m.note(if a.ok {
-                "直连文件将加密传输"
-            } else {
-                "文件内容将以明文传输，请仅在可信局域网内使用"
-            });
         }
         "copyLast" => {
             let mut m = app.lock().unwrap();
@@ -301,9 +299,6 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "visible" => {
             let mut m = app.lock().unwrap();
             m.config.visible = a.ok;
-            if !a.ok {
-                m.lan_auto_direct = false;
-            }
             m.config.save()?;
         }
         "erase" => {
@@ -313,7 +308,10 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         }
         "dial" => session::connect(
             app,
-            Target::Direct(a.value.trim().parse().context("请填写有效的 IPv4 地址")?),
+            Target::Direct {
+                ip: lan::parse_direct_ip(&a.value)?,
+                password: (!a.pin.is_empty()).then_some(a.pin),
+            },
         )?,
         "invite" => session::connect(
             app,
@@ -341,13 +339,12 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             )?
         }
         _ => {
-            let mut m = app.lock().unwrap();
+            let m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "switchDisplay" =>
                     crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "quit" => {
-                    m.lan_auto_direct = false;
                     m.link.cancel.store(true, Ordering::Release);
                 }
                 "confirm" => m.command(Cmd::Confirm)?,
@@ -579,6 +576,7 @@ fn frame_resource_is_private_current_and_consumed_once() -> Result<()> {
         visible: false,
         encrypted: true,
         side: default_side(),
+        password: default_password(),
     });
     let fixture = crate::screen::capture()?;
     let (x, y, jpeg) = (fixture.x, fixture.y, fixture.jpeg.clone());
@@ -681,6 +679,7 @@ fn native_ui_smoke() -> Result<()> {
         visible: false,
         encrypted: false,
         side: default_side(),
+        password: default_password(),
     });
     let view = ui_builder(&mut context, state.clone())
         .with_on_page_load_handler(|_, url| eprintln!("page: {url}"))
@@ -707,6 +706,8 @@ fn native_ui_smoke() -> Result<()> {
             frame_pulse: true,
             quick_video: true,
             frame_rate: true,
+            extended_frame_rate: true,
+            picture_mode: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;
@@ -731,6 +732,7 @@ fn native_ui_smoke() -> Result<()> {
         m.link.extra.view = crate::features::View {
             quality: crate::video::Quality::Balanced,
             frame_rate: crate::video::FrameRate::Auto,
+            picture_mode: crate::video::PictureMode::Snapshot,
             displays: vec!["Display 1".into(), "Display 2".into()],
             current: 0,
             requested: String::new(),
@@ -1033,7 +1035,7 @@ pub fn run() -> Result<()> {
                     }
                 }
                 let mut m = app.lock().unwrap();
-                let notice = m.link.phase == "verify" && !m.link.confirmed
+                let notice = matches!(m.link.phase, "verify" | "approve") && !m.link.confirmed
                     || m.sharing.as_ref().is_some_and(|k| k.phase == "offer")
                     || (m.unattended_seconds > 0
                         && m.sharing

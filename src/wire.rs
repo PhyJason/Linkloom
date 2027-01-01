@@ -41,6 +41,8 @@ pub enum PhoneInput {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Msg {
     Hello(String, bool, bool),
+    RequestAccess(String, bool, bool), // device name, mobile, path upgrade
+    PasswordAccess(String, bool),
     Invite(String, String),
     Granted,
     Capabilities(crate::features::Capabilities),
@@ -52,13 +54,15 @@ pub enum Msg {
     SwitchDisplay(u32, u32, u8),
     Quality(u32, crate::video::Quality),
     FrameRate(u32, crate::video::FrameRate),
+    PictureMode(u32, crate::video::PictureMode),
     ConfirmUdp,
     UdpOffer(Option<linkloom_nat::Offer>, Option<[u8; 32]>),
     UdpReady(bool),
     RtcOffer(Option<String>),
     RtcAnswer(Option<String>),
     RtcReady(bool),
-    LanAutoDirect,
+    AuthPassword(String),
+    AuthResult(bool),
     #[serde(skip)]
     Flush(Sender<()>),
     Clip(bool),
@@ -101,7 +105,14 @@ pub enum Msg {
 }
 
 fn has_pairing_secret(msg: &Msg) -> bool {
-    matches!(msg, Msg::Invite(..) | Msg::UdpOffer(..) | Msg::RtcOffer(..) | Msg::RtcAnswer(..))
+    matches!(
+        msg,
+        Msg::Invite(..)
+            | Msg::AuthPassword(..)
+            | Msg::UdpOffer(..)
+            | Msg::RtcOffer(..)
+            | Msg::RtcAnswer(..)
+    )
 }
 
 fn encode(msg: &Msg, mut dst: &mut [u8]) -> Result<usize> {

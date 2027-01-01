@@ -93,8 +93,13 @@ pub fn permissions(app: &Shared, w: &Wire, local: bool, on: bool) -> Result<bool
     if local {
         w.send(Msg::Clip(on))?;
         m.clip.local = on;
+        m.clip.opted_out = !on;
     } else {
         m.clip.remote = on;
+        if on && m.link.trusted && !m.clip.local && !m.clip.opted_out {
+            w.send(Msg::Clip(true))?;
+            m.clip.local = true;
+        }
     }
     let enabled = m.clip.local && m.clip.remote;
     if enabled != m.clip.enabled {

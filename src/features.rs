@@ -4,7 +4,8 @@
 use crate::{
     files::{self, Item},
     model::{Cmd, Model, Shared},
-    video::{FrameRate, Quality},
+    input::InputEvent,
+    video::{FrameRate, PictureMode, Quality},
     wire::{Msg, Wire},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -21,6 +22,8 @@ pub struct Capabilities {
     pub frame_pulse: bool,
     pub quick_video: bool,
     pub frame_rate: bool,
+    pub extended_frame_rate: bool,
+    pub picture_mode: bool,
 }
 
 impl Capabilities {
@@ -33,6 +36,8 @@ impl Capabilities {
             frame_pulse: true,
             quick_video: true,
             frame_rate: true,
+            extended_frame_rate: true,
+            picture_mode: true,
         }
     }
 }
@@ -53,6 +58,7 @@ pub struct Pick {
 pub struct View {
     pub quality: Quality,
     pub frame_rate: FrameRate,
+    pub picture_mode: PictureMode,
     pub displays: Vec<String>,
     pub current: u8,
     pub requested: String,
@@ -78,6 +84,7 @@ pub enum Action {
     AnswerFetch(u32, bool),
     Quality(u32, Quality),
     FrameRate(u32, FrameRate),
+    PictureMode(u32, PictureMode),
     Switch(u32, u8),
 }
 
@@ -106,6 +113,10 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
             id,
             serde_json::from_value(serde_json::Value::String(value)).context("不支持的帧率")?,
         ),
+        "pictureMode" => Action::PictureMode(
+            id,
+            serde_json::from_value(serde_json::Value::String(value)).context("不支持的画面模式")?,
+        ),
         "switchDisplay" => Action::Switch(id, value.parse()?),
         _ => bail!("不支持的会话操作"),
     };
@@ -123,8 +134,19 @@ fn frame_rate_viewer(m: &Model, id: u32) -> bool {
     })
 }
 
-pub fn frame_rate_host(m: &Model, id: u32, side: &str) -> bool {
+pub fn desktop_input_allowed(m: &Model, event: &InputEvent) -> bool {
+    let snapshot = m.link.extra.caps.picture_mode
+        && m.link.extra.view.picture_mode == PictureMode::Snapshot;
+    match event {
+        InputEvent::Click { .. } => snapshot,
+        InputEvent::Point { .. } | InputEvent::Mouse { .. } => !snapshot,
+        _ => true,
+    }
+}
+
+pub fn frame_rate_host(m: &Model, id: u32, side: &str, rate: FrameRate) -> bool {
     !m.stopped && m.link.phase == "ready" && m.link.extra.caps.frame_rate
+        && (!rate.extended() || m.link.extra.caps.extended_frame_rate)
         && m.sharing.as_ref().is_some_and(|s| {
             s.id == id && s.phase == "receiving" && s.side == side
         })
@@ -225,9 +247,16 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
             w.send(Msg::Quality(i, quality))?;
             m.link.extra.view.quality = quality;
         }
-        Action::FrameRate(i, rate) if frame_rate_viewer(&m, i) => {
+        Action::FrameRate(i, rate)
+            if frame_rate_viewer(&m, i) && (!rate.extended() || m.link.extra.caps.extended_frame_rate) =>
+        {
             w.send(Msg::FrameRate(i, rate))?;
             m.link.extra.view.frame_rate = rate;
+        }
+        Action::PictureMode(i, mode) if viewer(&m, i) && m.link.extra.caps.picture_mode => {
+            w.send(Msg::Event(i, InputEvent::Release))?;
+            w.send(Msg::PictureMode(i, mode))?;
+            m.link.extra.view.picture_mode = mode;
         }
         _ => m.note("会话已更换、功能未启用或已有任务进行中"),
     }

@@ -39,7 +39,7 @@ public final class BridgeService extends Service {
     private static String failure="";
     private static final Object NATIVE=new Object();
 
-    private static native void nativeInit(String name,String receivePath,String privateFiles,boolean encrypted);
+    private static native void nativeInit(String name,String receivePath,String privateFiles);
     private static native String nativeEditBook(String json);
     private static native String nativeSnapshot();
     private static native void nativeAction(String json);
@@ -211,13 +211,18 @@ public final class BridgeService extends Service {
         }
         try{
             s.dispatch(command(op,s.renderedSid,id,value,ok));
-            if("encrypt".equals(op)){
-                // Persist only the setting actually accepted by the session.
-                boolean encrypted=new JSONObject(s.read()).getJSONObject("config").getBoolean("encrypted");
-                s.getSharedPreferences("profile",MODE_PRIVATE).edit().putBoolean("encrypted",encrypted).apply();
+            if("setPassword".equals(op)){
+                String pw=new JSONObject(s.read()).getJSONObject("config").getString("password");
+                s.getSharedPreferences("profile",MODE_PRIVATE).edit().putString("password",pw).apply();
             }
         }
         catch(JSONException|RuntimeException e){s.notice("请求失败，请重新连接");}
+    }
+
+    static void dial(String ip,String password){
+        BridgeService s=active;if(s==null||!s.alive)return;
+        try{s.dispatch(command("dial",s.renderedSid,0,ip,false).put("pin",password==null?"":password));}
+        catch(JSONException|RuntimeException e){s.notice("连接请求失败，请重试");}
     }
 
     static void relay(String server,String secret,boolean dial){
@@ -302,8 +307,7 @@ public final class BridgeService extends Service {
             prefs.edit().putString("name",name).putString("deviceId",deviceId).apply();
             synchronized(NATIVE){
                 reason="连接组件初始化失败，请检查安装包和存储空间。";
-                boolean encrypted=prefs.getBoolean("encrypted",false);
-                try{nativeInit(name,received.getAbsolutePath(),privateFiles.getAbsolutePath(),encrypted);}
+                try{nativeInit(name,received.getAbsolutePath(),privateFiles.getAbsolutePath());}
                 catch(IllegalStateException e){
                     // Only nativeInit supplies a sanitized, user-facing message.
                     if(e.getMessage()!=null&&!e.getMessage().isEmpty())reason=e.getMessage();
@@ -311,6 +315,8 @@ public final class BridgeService extends Service {
                 }
                 initialized=true;
                 nativeAction(command("deviceId",0,0,deviceId,false).toString());
+                String password=prefs.getString("password","");
+                nativeAction(command("initPassword",0,0,password,false).toString());
                 new JSONObject(nativeSnapshot()).getJSONObject("link");
                 alive=true;active=this;
             }
@@ -375,6 +381,8 @@ public final class BridgeService extends Service {
         JSONObject link=m.optJSONObject("link");
         String phase=link==null?"":link.optString("phase");
         if("verify".equals(phase))return "等待核对验证码";
+        if("approve".equals(phase))return "收到连接授权请求";
+        if("awaitApproval".equals(phase))return "等待对方授权";
         if("dial".equals(phase))return "正在连接";
         if(!"ready".equals(phase))return "等待连接";
         JSONObject incoming=m.optJSONObject("incoming"),outgoing=m.optJSONObject("outgoing");

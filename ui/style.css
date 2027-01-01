@@ -194,7 +194,8 @@ kbd{display:inline-block;padding:1px 5px;background:var(--hover);border-radius:5
 .viewerLocalActions button[aria-pressed=true]{border-color:var(--rim);color:var(--accent)}
 .viewerStats{padding:6px 9px;color:var(--muted);background:var(--field);border:1px solid var(--line);border-radius:8px;font-size:12px;font-variant-numeric:tabular-nums}
 #displayFrame:focus{cursor:none;outline:2px solid #29d6ba;outline-offset:-2px}
-#displayFrame.phoneFrame:focus{cursor:pointer}
+#displayFrame.phoneFrame:focus,.snapshot #displayFrame:focus{cursor:pointer}
+.snapshot #cursor{display:none}
 .fixbox{padding:13px 16px;background:var(--field);border:1px solid var(--line);border-radius:13px;margin-top:16px}
 .fixbox b{display:flex;gap:7px;align-items:center;color:var(--accent)}
 .dialog .fixbox p:last-child{margin-bottom:0}
@@ -315,7 +316,7 @@ aside button:hover,.icon:hover{color:var(--accent)}
 .viewerTop>.grow{min-width:min(9.5rem,100%)}
 #viewerRate:empty{display:none}
 .ratePicker{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;white-space:nowrap}
-#remoteFps{height:31px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:inherit;cursor:pointer}
+#remoteFps,#remotePicture{height:31px;padding:0 6px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:inherit;cursor:pointer}
 #remoteFps:focus-visible{outline:3px solid var(--focus);outline-offset:1px}
 #frameState,.remote>.space button{flex:none}
 .failure{border:1px solid var(--line);border-left:4px solid var(--danger);background:var(--panel);
@@ -510,3 +511,9 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
  .shelfBar{margin-top:7px;padding:6px 8px}
  .extraGrid>.card{height:clamp(220px,34vh,300px)}
 }
+.nicBar{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px}
+.nicChip{height:29px;padding:0 10px;border-radius:9px;background:color-mix(in srgb,var(--panel) 84%,transparent);border:1px solid var(--rim);font-size:12px;gap:6px;color:var(--ink)}
+.nicChip span{color:var(--accent);font-weight:650}
+.nicChip b{font:600 12px/1 Consolas,monospace;letter-spacing:.2px}
+.nicChip .ic{width:13px;height:13px;color:var(--muted)}
+.nicChip:hover{background:var(--panel);border-color:var(--accent)}

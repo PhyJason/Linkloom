@@ -40,13 +40,31 @@ pub struct Config {
     pub name: String,
     pub dir: PathBuf,
     pub visible: bool,
-    #[serde(default)]
+    #[serde(default = "always_encrypted", deserialize_with = "load_encryption")]
     pub encrypted: bool,
     #[serde(default = "default_side")]
     pub side: String,
+    #[serde(default = "default_password")]
+    pub password: String,
 }
 pub fn default_side() -> String {
     "right".into()
+}
+fn always_encrypted() -> bool {
+    true
+}
+fn load_encryption<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D::Error> {
+    let _ = bool::deserialize(decoder)?;
+    Ok(true)
+}
+pub fn default_password() -> String {
+    String::new()
+}
+pub fn usable_password(s: &str) -> bool {
+    !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("admin") && valid_password(s)
+}
+pub fn valid_password(s: &str) -> bool {
+    s.len() <= 64 && !s.chars().any(|c| c.is_control())
 }
 #[cfg(windows)]
 pub fn valid_side(side: &str) -> bool {
@@ -87,14 +105,18 @@ impl Config {
                     .unwrap_or_else(data_dir)
                     .join("Linkloom"),
                 visible: true,
-                encrypted: false,
+                encrypted: true,
                 side: default_side(),
+                password: default_password(),
             });
         if !valid_name(&s.name) {
             s.name = "我的电脑".into()
         }
         if !valid_side(&s.side) {
             s.side = default_side();
+        }
+        if !usable_password(&s.password) {
+            s.password = default_password();
         }
         if !s.dir.is_absolute() {
             s.dir = data_dir().join("收件箱")
@@ -122,16 +144,6 @@ pub struct Peer {
     pub name: String,
     pub ip: String,
     pub route: String,
-    #[serde(default)]
-    pub auto_direct: bool,
-    #[serde(skip)]
-    pub auto_encrypted: bool,
-    #[serde(skip)]
-    pub auto_seen: Option<Instant>,
-    #[serde(skip)]
-    pub first_auto: Option<Instant>,
-    #[serde(skip)]
-    pub local_ip: Option<std::net::Ipv4Addr>,
     #[serde(skip)]
     pub seen: Instant,
 }
@@ -148,6 +160,7 @@ pub struct Link {
     pub invite: String,
     pub encrypted: bool,
     pub mobile: bool,
+    pub trusted: bool,
     pub phase: &'static str,
     pub addr: String,
     pub route: String,
@@ -196,6 +209,8 @@ pub enum Cmd {
 }
 #[derive(Default, Serialize)]
 pub struct Clip {
+    #[serde(skip)]
+    pub opted_out: bool,
     pub local: bool,
     pub remote: bool,
     pub enabled: bool,
@@ -302,11 +317,6 @@ pub struct Model {
     pub last_wake: Option<Instant>,
     pub udp_stun: Option<std::net::SocketAddrV4>,
     pub rtc_enabled: bool,
-    pub lan_auto_direct: bool,
-    #[serde(skip)]
-    pub lan_auto_epoch: u64,
-    #[serde(skip)]
-    pub lan_auto_cooldown: Vec<(std::net::Ipv4Addr, Instant)>,
     #[cfg(windows)]
     pub unattended_seconds: u16,
     #[cfg(windows)]
@@ -374,9 +384,6 @@ impl Model {
             last_wake: None,
             udp_stun: None,
             rtc_enabled: false,
-            lan_auto_direct: false,
-            lan_auto_epoch: 0,
-            lan_auto_cooldown: Vec::new(),
             #[cfg(windows)]
             unattended_seconds: 0,
             #[cfg(windows)]
@@ -421,15 +428,6 @@ impl Model {
     }
     pub fn note(&mut self, s: impl Into<String>) {
         self.note = (self.note.0 + 1, s.into());
-    }
-    pub fn note_lan_auto_cooldown(&mut self, ip: std::net::Ipv4Addr, duration: std::time::Duration) {
-        let now = Instant::now();
-        let until = now + duration;
-        self.lan_auto_cooldown.retain(|(addr, exp)| *addr != ip && *exp > now);
-        if self.lan_auto_cooldown.len() >= 32 {
-            self.lan_auto_cooldown.remove(0);
-        }
-        self.lan_auto_cooldown.push((ip, until));
     }
     pub fn stage(&mut self, paths: Vec<PathBuf>) -> Result<()> {
         ensure!(self.outgoing.is_none(), "请先完成正在发送的任务");

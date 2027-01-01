@@ -760,6 +760,15 @@ impl Injector {
                     0,
                 ))?;
             }
+            InputEvent::Click { x, y, button } => {
+                let key = Held::Mouse(button);
+                ensure!(!self.held.contains(&key), "请先松开鼠标按键");
+                if !self.apply(InputEvent::Point { x, y })? {
+                    return Ok(false);
+                }
+                self.press(key, true)?;
+                self.press(key, false)?;
+            }
             InputEvent::Point { x, y } => {
                 let screen = self
                     .view

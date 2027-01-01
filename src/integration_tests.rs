@@ -53,7 +53,12 @@ fn offer(app: &Shared) -> Result<u32> {
 
 // Direct dialing normally excludes localhost. Supply our own loopback socket
 // here rather than weakening the production address checks for test builds.
-fn direct(app: &Shared, socket: TcpStream, dial: bool) {
+fn direct(app: &Shared, socket: TcpStream, dial: bool, dial_password: Option<String>) {
+    let request_access = dial_password.is_some();
+    direct_with_access(app, socket, dial, dial_password, request_access);
+}
+
+fn direct_with_access(app: &Shared, socket: TcpStream, dial: bool, dial_password: Option<String>, request_access: bool) {
     let (tx, rx) = crossbeam_channel::bounded(32);
     let app = app.clone();
     let encrypted = app.lock().unwrap().config.encrypted;
@@ -66,7 +71,7 @@ fn direct(app: &Shared, socket: TcpStream, dial: bool) {
     };
     thread::spawn(move || {
         let result = Wire::connect(socket, dial, encrypted)
-            .and_then(|w| session::run_session(&app, w, rx, dial, &cancel));
+            .and_then(|w| session::run_session(&app, w, rx, dial, dial_password, request_access, &cancel));
         if let Err(e) = result {
             let mut m = app.lock().unwrap();
             m.link.phase = "";
@@ -89,7 +94,7 @@ impl Pair {
         Self::modes_with_rtc(root, relay, a, b, [false, false])
     }
     fn modes_with_rtc(root: &Path, relay: bool, a: bool, b: bool, rtc: [bool; 2]) -> Result<Self> {
-        Self::modes_with_opts(root, relay, a, b, rtc, [false, false], false)
+        Self::modes_with_opts(root, relay, a, b, rtc, "", None, false)
     }
     fn modes_with_opts(
         root: &Path,
@@ -97,7 +102,8 @@ impl Pair {
         a: bool,
         b: bool,
         rtc: [bool; 2],
-        auto_direct: [bool; 2],
+        host_password: &str,
+        dial_password: Option<&str>,
         wait_ready: bool,
     ) -> Result<Self> {
         let peer = |name: &str| {
@@ -107,6 +113,11 @@ impl Pair {
                 visible: true,
                 side: crate::model::default_side(),
                 encrypted: if name == "Alpha" { a } else { b },
+                password: if name == "Beta" {
+                    host_password.to_owned()
+                } else {
+                    String::new()
+                },
             })
         };
         let pair = Self {
@@ -114,9 +125,8 @@ impl Pair {
             b: peer("Beta"),
             stop_relay: Arc::default(),
         };
-        for ((app, rtc_on), auto_on) in [&pair.a, &pair.b].into_iter().zip(rtc).zip(auto_direct) {
+        for (app, rtc_on) in [&pair.a, &pair.b].into_iter().zip(rtc) {
             let mut m = app.lock().unwrap();
-            m.lan_auto_direct = auto_on;
             if !relay {
                 m.rtc_enabled = rtc_on;
                 m.link.route = "局域网".into();
@@ -130,27 +140,28 @@ impl Pair {
             let stop = pair.stop_relay.clone();
             thread::spawn(move || linkloom_relay::serve(listener, &key, &stop));
             for (app, dial) in [(&pair.a, true), (&pair.b, false)] {
-                session::connect(
+                session::connect_with_access(
                     app,
                     Target::Relay {
                         server: addr.to_string(),
                         secret: secret.clone(),
                         dial,
                     },
+                    false,
                 )?;
             }
         } else {
             let client = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
             let (server, _) = listener.accept()?;
             server.set_nonblocking(true)?;
-            direct(&pair.a, client, true);
-            direct(&pair.b, server, false);
+            direct(&pair.a, client, true, dial_password.map(str::to_owned));
+            direct(&pair.b, server, false, None);
         }
         if wait_ready {
             for app in [&pair.a, &pair.b] {
-                wait(app, "mutual auto direct ready", |m| m.link.phase == "ready")?;
+                wait(app, "password direct ready", |m| m.link.phase == "ready")?;
             }
-        } else {
+        } else if dial_password.is_none() {
             for (app, other) in [(&pair.a, "Beta"), (&pair.b, "Alpha")] {
                 wait(app, "Noise verification", |m| m.link.phase == "verify")?;
                 let m = app.lock().unwrap();
@@ -191,67 +202,189 @@ impl Pair {
 }
 
 #[test]
-fn lan_auto_direct_requires_both_opt_ins_and_preserves_consent() -> Result<()> {
+fn password_direct_grants_full_access_and_rejects_wrong_password() -> Result<()> {
+    use crate::features::Action;
     let tmp = tempfile::tempdir()?;
-    // 1. Single opt-in still stops at manual verify.
+
+    // 1. Wrong password is rejected cleanly and never enters verify or ready.
     {
-        let root = tmp.path().join("single");
-        fs::create_dir(&root)?;
-        let p = Pair::modes_with_opts(&root, false, true, true, [false, false], [true, false], false)?;
-        thread::sleep(Duration::from_millis(350));
-        assert_eq!(p.a.lock().unwrap().link.phase, "verify");
-        assert_eq!(p.b.lock().unwrap().link.phase, "verify");
-        p.confirm()?;
-    }
-    // 2. Relay ignores lan_auto_direct even when both sides opted in.
-    {
-        let root = tmp.path().join("relay");
-        fs::create_dir(&root)?;
-        let p = Pair::modes_with_opts(&root, true, true, true, [false, false], [true, true], false)?;
-        thread::sleep(Duration::from_millis(350));
-        assert_eq!(p.a.lock().unwrap().link.phase, "verify");
-        assert_eq!(p.b.lock().unwrap().link.phase, "verify");
-        p.confirm()?;
-    }
-    // 3. Dual opt-in on LAN skips verify (both TCP and WebRTC), while file & screen consent stay gated.
-    for with_rtc in [false, true] {
-        let root = tmp.path().join(if with_rtc { "dual-rtc" } else { "dual-tcp" });
+        let root = tmp.path().join("wrong");
         fs::create_dir(&root)?;
         let p = Pair::modes_with_opts(
             &root,
             false,
             true,
             true,
-            [with_rtc, with_rtc],
-            [true, true],
+            [false, false],
+            "admin",
+            Some("wrong"),
+            false,
+        )?;
+        for app in [&p.a, &p.b] {
+            wait_disconnected(app, "wrong password rejected")?;
+            let m = app.lock().unwrap();
+            assert!(!m.link.trusted);
+            assert!(m.note.1.contains("密码错误"), "unexpected note: {}", m.note.1);
+        }
+    }
+
+    // 2. Empty host password disables password direct and rejects "admin".
+    {
+        let root = tmp.path().join("empty-host");
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_opts(
+            &root,
+            false,
+            true,
+            true,
+            [false, false],
+            "",
+            Some("admin"),
+            false,
+        )?;
+        for app in [&p.a, &p.b] {
+            wait_disconnected(app, "empty host password rejected")?;
+            let m = app.lock().unwrap();
+            assert!(!m.link.trusted);
+            assert!(m.note.1.contains("密码错误"), "unexpected note: {}", m.note.1);
+        }
+    }
+
+    // 3. A configured password connects directly to ready with full access on both sides.
+    {
+        let root = tmp.path().join("admin");
+        fs::create_dir(&root)?;
+        let p = Pair::modes_with_opts(
+            &root,
+            false,
+            true,
+            true,
+            [false, false],
+            "local-test-password",
+            Some("local-test-password"),
             true,
         )?;
-        let route = if with_rtc { "WebRTC 直连" } else { "局域网" };
         for app in [&p.a, &p.b] {
-            wait(app, route, |m| m.link.phase == "ready" && m.link.route == route)?;
+            assert!(app.lock().unwrap().link.trusted);
+            wait(app, "caps negotiated", |m| m.link.extra.caps.desktop && m.link.extra.caps.viewer)?;
         }
+
+        // Remote desktop auto-approves without Cmd::Permit.
+        cmd(&p.a, Cmd::Request("view".into()))?;
+        wait(&p.a, "auto-approved view frame", |m| m.frame.is_some())?;
+        let view_id = p.a.lock().unwrap().sharing.as_ref().unwrap().id;
+
+        // Multi-monitor switch auto-approves without Cmd::Permit.
+        cmd(&p.a, Cmd::Extra(Action::Switch(view_id, 1)))?;
+        wait(&p.a, "auto-approved display switch", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.id != view_id && s.phase == "sending")
+                && m.link.extra.view.current == 1
+                && m.frame.is_some()
+        })?;
+        let switched_id = p.a.lock().unwrap().sharing.as_ref().unwrap().id;
+
+        // Emergency Stop still terminates sharing immediately.
+        cmd(&p.b, Cmd::Stop(switched_id))?;
+        for app in [&p.a, &p.b] {
+            wait(app, "sharing stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
+        }
+
+        // Edge KVM auto-approves without Cmd::Permit.
+        cmd(&p.a, Cmd::Request("edge-right".into()))?;
+        wait(&p.b, "edge auto-approved", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.side == "edge-right" && s.phase == "receiving")
+        })?;
+        let edge_id = p.b.lock().unwrap().sharing.as_ref().unwrap().id;
+        cmd(&p.b, Cmd::Stop(edge_id))?;
+        for app in [&p.a, &p.b] {
+            wait(app, "edge stopped", |m| m.sharing.is_none())?;
+        }
+
+        // File transfer auto-accepts without Cmd::Reply.
         let sample = vec![42u8; 64 * 1024 + 9];
         let file = root.join("auto-sample.bin");
         fs::write(&file, &sample)?;
         p.a.lock().unwrap().stage(vec![file])?;
         cmd(&p.a, Cmd::Send)?;
-        let id = offer(&p.b)?;
-        assert!(!root.join("Beta/auto-sample.bin").exists());
-        cmd(&p.b, Cmd::Reply(id, true))?;
         p.completed(1)?;
         assert_eq!(fs::read(root.join("Beta/auto-sample.bin"))?, sample);
 
-        cmd(&p.a, Cmd::Request("view".into()))?;
-        wait(&p.b, "screen still requires explicit consent", |m| {
-            m.sharing.as_ref().is_some_and(|s| s.phase == "offer")
+        // One-sided clipboard toggle auto-enables both sides and syncs text.
+        cmd(&p.a, Cmd::Clip(true))?;
+        for app in [&p.a, &p.b] {
+            wait(app, "clipboard auto-enabled", |m| m.clip.enabled)?;
+        }
+        let epoch = p.a.lock().unwrap().clip_epoch;
+        cmd(
+            &p.a,
+            Cmd::Copied(epoch, crate::clipboard::Content::Text("一键同步".into())),
+        )?;
+        wait(&p.b, "clipboard text delivered", |m| {
+            m.note.1 == "模拟剪贴板: 一键同步"
         })?;
-        assert!(p.a.lock().unwrap().frame.is_none());
-        let id = p.b.lock().unwrap().sharing.as_ref().unwrap().id;
-        cmd(&p.b, Cmd::Permit(id, true))?;
-        wait(&p.a, "screen live after consent", |m| m.frame.is_some())?;
-        cmd(&p.b, Cmd::Stop(id))?;
-        wait(&p.a, "screen stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
     }
+    Ok(())
+}
+
+#[test]
+fn direct_one_approval_allows_files_remote_and_clipboard_until_disconnect() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let peer = |name: &str, encrypted| Model::new(Config {
+        name: name.into(), dir: tmp.path().join(name), visible: true, encrypted,
+        side: crate::model::default_side(), password: String::new(),
+    });
+    let pair = Pair {
+        a: peer("Alpha", true),
+        // Even with false in memory, production incoming connections always use encryption.
+        b: peer("Beta", false),
+        stop_relay: Arc::default(),
+    };
+    for approve in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let socket = TcpStream::connect(listener.local_addr()?)?;
+        session::connect(&pair.b, Target::Incoming(listener.accept()?.0))?;
+        let link = crate::model::Link::default();
+        pair.a.lock().unwrap().link = link;
+        direct_with_access(&pair.a, socket, true, None, true);
+        wait(&pair.a, "waiting for approval", |m| m.link.phase == "awaitApproval")?;
+        wait(&pair.b, "incoming approval", |m| m.link.phase == "approve")?;
+        for app in [&pair.a, &pair.b] {
+            let m = app.lock().unwrap();
+            assert!(m.link.encrypted && !m.link.trusted);
+            assert!(m.sharing.is_none() && !m.clip.enabled);
+        }
+        if !approve {
+            pair.b.lock().unwrap().link.cancel.store(true, Ordering::Release);
+            wait_disconnected(&pair.b, "one approval declined")?;
+            wait_disconnected(&pair.a, "request was rejected")?;
+        }
+    }
+    cmd(&pair.b, Cmd::Confirm)?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "one approval accepted", |m| m.link.phase == "ready" && m.link.trusted
+            && m.link.extra.caps.desktop)?;
+    }
+    let file = tmp.path().join("one-approval.txt");
+    fs::write(&file, b"ok")?;
+    pair.a.lock().unwrap().stage(vec![file])?;
+    cmd(&pair.a, Cmd::Send)?;
+    pair.completed(1)?;
+    assert_eq!(fs::read(tmp.path().join("Beta/one-approval.txt"))?, b"ok");
+    cmd(&pair.a, Cmd::Request("view".into()))?;
+    wait(&pair.a, "remote desktop without another approval", |m| m.frame.is_some())?;
+    cmd(&pair.a, Cmd::Clip(true))?;
+    wait(&pair.b, "clipboard opened without another approval", |m| m.clip.enabled)?;
+    cmd(&pair.b, Cmd::Clip(false))?;
+    wait(&pair.a, "remote clipboard off", |m| !m.clip.remote)?;
+    cmd(&pair.a, Cmd::Clip(true))?;
+    cmd(&pair.a, Cmd::Extra(crate::features::Action::Chat("after-clip-request".into())))?;
+    wait(&pair.b, "clipboard did not reopen after local opt-out", |m| {
+        m.link.extra.messages.back().is_some_and(|l| l.text == "after-clip-request")
+    })?;
+    assert!(!pair.b.lock().unwrap().clip.enabled);
+    pair.b.lock().unwrap().link.cancel.store(true, Ordering::Release);
+    wait_disconnected(&pair.b, "session ended")?;
+    assert!(!pair.b.lock().unwrap().link.trusted);
     Ok(())
 }
 
@@ -407,6 +540,7 @@ fn one_time_invite_gate_precedes_verification() -> Result<()> {
                 visible: true,
                 side: crate::model::default_side(),
                 encrypted: false,
+                password: String::new(),
             });
             m.lock().unwrap().device_id = id.into();
             m
@@ -446,9 +580,9 @@ fn one_time_invite_gate_precedes_verification() -> Result<()> {
         session::connect(&pair.a, invite(true, &room, &pin))?;
         assert!(pair.a.lock().unwrap().link.invite.is_empty());
         if correct {
-            for app in [&pair.a, &pair.b] {
+            for (app, phase) in [(&pair.a, "awaitApproval"), (&pair.b, "approve")] {
                 wait(app, "password accepted before human confirmation", |m| {
-                    m.link.phase == "verify"
+                    m.link.phase == phase
                 })?;
                 let m = app.lock().unwrap();
                 assert!(m.link.invite.is_empty() && m.link.encrypted && !m.link.confirmed);
@@ -458,7 +592,12 @@ fn one_time_invite_gate_precedes_verification() -> Result<()> {
                     !public.contains(&secret) && !public.contains(&format!("\"invite\":\"{pin}\""))
                 );
             }
-            pair.confirm()?;
+            cmd(&pair.b, Cmd::Confirm)?;
+            for app in [&pair.a, &pair.b] {
+                wait(app, "single approval grants session access", |m| {
+                    m.link.phase == "ready" && m.link.trusted
+                })?;
+            }
         } else {
             let end = Instant::now() + Duration::from_secs(10);
             for app in [&pair.a, &pair.b] {
@@ -679,13 +818,14 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
             visible: true,
             side: "right".into(),
             encrypted: false,
+            password: String::new(),
         })
     };
     let pc = make("Desk");
     let phone = make("Pocket");
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let socket = TcpStream::connect(listener.local_addr()?)?;
-    direct(&pc, listener.accept()?.0, false);
+    direct(&pc, listener.accept()?.0, false, None);
     let wire = Wire::connect(socket, true, false)?;
     let next = || -> Result<Msg> {
         loop {
@@ -849,7 +989,9 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
 fn no_silent_downgrade_and_v1_config_migration() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let cfg: Config = serde_json::from_str(r#"{"name":"Old","dir":"D:/Temp","visible":true}"#)?;
-    assert!(!cfg.encrypted);
+    assert!(cfg.encrypted);
+    let cfg: Config = serde_json::from_str(r#"{"name":"Old","dir":"D:/Temp","visible":true,"encrypted":false}"#)?;
+    assert!(cfg.encrypted);
     assert_eq!(cfg.side, "right");
     assert!(Pair::modes(tmp.path(), false, true, false).is_err());
     assert!(Pair::modes(tmp.path(), false, false, true).is_err());
@@ -945,12 +1087,13 @@ fn open_raw_host_with(
         visible: true,
         side: crate::model::default_side(),
         encrypted,
+        password: String::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let socket = TcpStream::connect(listener.local_addr()?)?;
     let (server, _) = listener.accept()?;
     server.set_nonblocking(true)?;
-    direct(&host, server, false);
+    direct(&host, server, false, None);
     let wire = Wire::connect(socket, true, encrypted)?;
     let next = || -> Result<Msg> {
         loop {
@@ -1277,7 +1420,7 @@ fn negotiated_chat_and_file_shelf_preserve_queue_and_require_consent() -> Result
 
 #[test]
 fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
-    use crate::{features::Action, input::InputEvent, video::{FrameRate, Quality}, wire::Msg};
+    use crate::{features::Action, input::{Button, InputEvent}, video::{FrameRate, PictureMode, Quality}, wire::Msg};
 
     let tmp = tempfile::tempdir()?;
     let expected_displays: Vec<String> = crate::screen::choices()
@@ -1320,12 +1463,22 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
             && m.link.extra.view.current == 0
     })?;
 
-    // Independent quality and frame-rate changes reach the authorized host.
-    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps5)))?;
+    // Default snapshot has absolute clicks, but no mouse movement or drag events.
+    {
+        let m = pair.b.lock().unwrap();
+        assert_eq!(m.link.extra.view.picture_mode, PictureMode::Snapshot);
+        assert!(!crate::features::desktop_input_allowed(&m, &InputEvent::Point { x: 4, y: 5 }));
+        assert!(!crate::features::desktop_input_allowed(&m, &InputEvent::Mouse { button: Button::Left, down: true }));
+    }
+    cmd(&pair.a, Cmd::ViewInput(id, InputEvent::Click { x: 4, y: 5, button: Button::Left }))?;
+    // Independent quality, picture-mode and extended frame-rate changes reach the authorized host.
+    cmd(&pair.a, Cmd::Extra(Action::PictureMode(id, PictureMode::Stream)))?;
+    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps60)))?;
     cmd(&pair.a, Cmd::Extra(Action::Quality(id, Quality::Sharp)))?;
     for app in [&pair.a, &pair.b] {
         wait(app, "quality changed to Sharp", |m| {
-            m.link.extra.view.quality == Quality::Sharp && m.link.extra.view.frame_rate == FrameRate::Fps5
+            m.link.extra.view.quality == Quality::Sharp && m.link.extra.view.frame_rate == FrameRate::Fps60
+                && m.link.extra.view.picture_mode == PictureMode::Stream
         })?;
     }
 

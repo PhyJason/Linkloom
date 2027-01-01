@@ -25,6 +25,7 @@ pub fn configure(m: &mut Model, sid: u32, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn sync_encryption(m: &mut Model) {
     if !m.config.encrypted {
         m.rtc_enabled = false;
@@ -135,6 +136,7 @@ mod tests {
             visible: false,
             encrypted: false,
             side: crate::model::default_side(),
+            password: crate::model::default_password(),
         });
         let mut m = app.lock().unwrap();
         let sid = m.sid;

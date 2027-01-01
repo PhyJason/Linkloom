@@ -14,6 +14,7 @@ pub enum Button {
 pub enum InputEvent {
     Begin,
     Point { x: u16, y: u16 },
+    Click { x: u16, y: u16, button: Button },
     Release,
     Move { dx: i16, dy: i16 },
     Wheel { delta: i16, horizontal: bool },

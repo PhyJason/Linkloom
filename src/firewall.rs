@@ -481,6 +481,7 @@ mod tests {
         use crate::model::{Config, Model, Nic};
         let app = Model::new(Config {
             name: "Demo".into(), visible: true, dir: Default::default(), side: "left".into(), encrypted: false,
+            password: crate::model::default_password(),
         });
         let mut m = app.lock().unwrap();
         m.nics = vec![
@@ -516,6 +517,7 @@ mod tests {
             dir: Default::default(),
             side: "left".into(),
             encrypted: false,
+            password: crate::model::default_password(),
         });
         let mut m = app.lock().unwrap();
         m.listening = (false, true);

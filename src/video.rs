@@ -31,6 +31,14 @@ pub enum Quality {
     Sharp,
 }
 
+#[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PictureMode {
+    #[default]
+    Snapshot,
+    Stream,
+}
+
 /// Opt-in capture ceiling, independent of the dimensions and JPEG quality.
 #[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameRate {
@@ -43,15 +51,30 @@ pub enum FrameRate {
     Fps10,
     #[serde(rename = "15")]
     Fps15,
+    #[serde(rename = "24")]
+    Fps24,
+    #[serde(rename = "30")]
+    Fps30,
+    #[serde(rename = "45")]
+    Fps45,
+    #[serde(rename = "60")]
+    Fps60,
 }
 
 impl FrameRate {
+    pub fn extended(self) -> bool {
+        matches!(self, Self::Fps24 | Self::Fps30 | Self::Fps45 | Self::Fps60)
+    }
     fn interval_ms(self) -> Option<u16> {
         let fps = match self {
             Self::Auto => return None,
             Self::Fps5 => 5,
             Self::Fps10 => 10,
             Self::Fps15 => 15,
+            Self::Fps24 => 24,
+            Self::Fps30 => 30,
+            Self::Fps45 => 45,
+            Self::Fps60 => 60,
         };
         Some(1000u16.div_ceil(fps))
     }
@@ -169,6 +192,7 @@ pub(crate) const MAX_FRAME: usize = 400 * 1024;
 #[cfg(windows)]
 #[derive(Default, Clone, Copy)]
 struct CaptureSettings {
+    mode: PictureMode,
     quality: Quality,
     frame_rate: FrameRate,
 }
@@ -177,7 +201,10 @@ struct CaptureSettings {
 impl CaptureSettings {
     fn interval(self, quick: bool) -> Duration {
         self.frame_rate.interval_ms().map_or_else(
-            || self.quality.interval(quick),
+            || match self.mode {
+                PictureMode::Stream => Duration::from_millis(if quick { 34 } else { 42 }),
+                PictureMode::Snapshot => self.quality.interval(quick),
+            },
             |ms| Duration::from_millis(u64::from(ms)),
         )
     }
@@ -210,7 +237,7 @@ impl Sender {
                     if signal.stopped() {
                         return Ok(());
                     }
-                    let update = if smart {
+                    let update = if smart && config.mode == PictureMode::Snapshot {
                         adaptive.update(&frame, tick)
                     } else {
                         Update::Image
@@ -233,6 +260,9 @@ impl Sender {
             error,
             settings,
         }
+    }
+    pub fn set_mode(&self, mode: PictureMode) {
+        self.settings.lock().unwrap().mode = mode;
     }
     pub fn set_quality(&self, quality: Quality) {
         self.settings.lock().unwrap().quality = quality;
@@ -357,18 +387,22 @@ mod tests {
             (FrameRate::Fps5, "5", 200),
             (FrameRate::Fps10, "10", 100),
             (FrameRate::Fps15, "15", 67),
+            (FrameRate::Fps24, "24", 42),
+            (FrameRate::Fps30, "30", 34),
+            (FrameRate::Fps45, "45", 23),
+            (FrameRate::Fps60, "60", 17),
         ] {
             assert_eq!(serde_json::to_value(rate).unwrap(), label);
             for quick in [false, true] {
                 assert_eq!(phone_interval_ms(quick, rate), interval);
                 #[cfg(windows)]
                 for quality in [Quality::Saver, Quality::Balanced, Quality::Sharp] {
-                    let settings = CaptureSettings { quality, frame_rate: rate };
+                    let settings = CaptureSettings { quality, frame_rate: rate, ..Default::default() };
                     assert_eq!(settings.interval(quick).as_millis(), interval as u128);
                 }
             }
         }
-        assert!(serde_json::from_str::<FrameRate>(r#""60""#).is_err());
+        assert!(serde_json::from_str::<FrameRate>(r#""120""#).is_err());
         assert!(serde_json::from_str::<FrameRate>("15").is_err());
     }
 

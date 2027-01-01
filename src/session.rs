@@ -26,7 +26,10 @@ use std::{
 
 pub enum Target {
     Incoming(TcpStream),
-    Direct(Ipv4Addr),
+    Direct {
+        ip: Ipv4Addr,
+        password: Option<String>,
+    },
     Invite {
         server: String,
         secret: String,
@@ -76,41 +79,22 @@ fn direct_error(ip: Ipv4Addr, e: std::io::Error) -> anyhow::Error {
     anyhow::anyhow!("TCP {ip}:{} · {hint}（系统：{e}）", lan::PORT)
 }
 
-pub fn configure_lan_auto(m: &mut Model, sid: u32, enabled: bool) -> Result<()> {
-    ensure!(
-        m.sid == sid && !m.mini && !m.stopped && m.link.phase.is_empty(),
-        "请先断开当前连接再更改同局域网直连试验开关"
-    );
-    ensure!(
-        !enabled || m.config.visible,
-        "请先开启局域网可见，再启用同局域网直连试验"
-    );
-    m.lan_auto_direct = enabled;
-    if enabled {
-        m.lan_auto_cooldown.clear();
-        m.lan_auto_epoch = m.lan_auto_epoch.wrapping_add(1);
+fn eq_secret(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
     }
-    m.note(if enabled {
-        "已开启同局域网自动直连（登录前试验）；两端同时开启且加密设置一致时，发现彼此即自动直连并跳过验证码"
-    } else {
-        "已关闭同局域网自动直连试验"
-    });
-    Ok(())
-}
-
-pub fn lan_auto_eligible(m: &Model, wire: &Wire) -> bool {
-    let local = |ip: Ipv4Addr| {
-        ip.is_private() || ip.is_link_local() || (cfg!(test) && ip.is_loopback())
-    };
-    m.lan_auto_direct
-        && wire.tcp_ipv4.is_some_and(|(a, b)| local(a) && local(b))
-        && matches!(
-            m.link.route.as_str(),
-            "局域网" | "链路直连" | "USB4 / 雷电" | "直连"
-        )
+    diff == 0 && a.len() == b.len()
 }
 
 pub fn connect(app: &Shared, target: Target) -> Result<()> {
+    connect_with_access(app, target, true)
+}
+
+pub(crate) fn connect_with_access(app: &Shared, target: Target, request_access: bool) -> Result<()> {
     let dial = !matches!(
         target,
         Target::Incoming(_)
@@ -118,23 +102,34 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
             | Target::Invite { dial: false, .. }
     );
     let peer_ipv4 = match &target {
-        Target::Direct(ip) => Some(*ip),
+        Target::Direct { ip, .. } => Some(*ip),
         Target::Incoming(s) => s.peer_addr().ok().and_then(|a| match a {
             std::net::SocketAddr::V4(v) => Some(*v.ip()),
             _ => None,
         }),
         _ => None,
     };
+    let dial_password = match &target {
+        Target::Direct { password, .. } => password.clone().filter(|p| !p.is_empty()),
+        _ => None,
+    };
     let mut room_id = String::new();
     let mut password = String::new();
     let (addr, route) = match &target {
         Target::Incoming(s) => (s.peer_addr()?.ip().to_string(), "直连"),
-        Target::Direct(ip) => {
+        Target::Direct { ip, .. } => {
             ensure!(
                 lan::internal(*ip),
                 "请输入局域网、直连或虚拟网卡的 IPv4 地址"
             );
-            (ip.to_string(), "直连")
+            (
+                ip.to_string(),
+                if lan::is_cgnat(*ip) {
+                    "Tailscale"
+                } else {
+                    "直连"
+                },
+            )
         }
         Target::Relay { server, .. } => (server.clone(), "中继"),
         Target::Invite {
@@ -179,7 +174,7 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
     let app = app.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (sender, cmd) = bounded(128);
-    let encrypted;
+    let encrypted = true;
     {
         let mut m = app.lock().unwrap();
         ensure!(!m.stopped && m.link.phase.is_empty(), "已有连接，请先断开");
@@ -188,15 +183,13 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
         if matches!(target, Target::Incoming(_)) {
             ensure!(m.config.visible, "接收已关闭");
         }
-        if let Target::Direct(ip) = &target {
+        if let Target::Direct { ip, .. } = &target {
             ensure!(
                 !ip.is_loopback() && !m.nics.iter().any(|n| n.ip == addr),
                 "请输入另一台电脑的地址"
             );
         }
         m.sid = m.sid.wrapping_add(1);
-        encrypted =
-            m.config.encrypted || matches!(target, Target::Relay { .. } | Target::Invite { .. });
         m.last_error.clear();
         m.link = Link {
             room: room_id.clone(),
@@ -219,7 +212,7 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
         let run = || -> Result<()> {
             let s = match target {
                 Target::Incoming(s) => s,
-                Target::Direct(ip) => {
+                Target::Direct { ip, .. } => {
                     TcpStream::connect_timeout(&(ip, lan::PORT).into(), Duration::from_secs(6))
                         .map_err(|e| direct_error(ip, e))?
                 }
@@ -243,6 +236,10 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
                 if m.link.route != "中继" {
                     if let Some(n) = m.nics.iter().find(|n| n.ip == local.ip().to_string()) {
                         m.link.route = n.route.clone();
+                    } else if matches!(local.ip(), std::net::IpAddr::V4(v) if lan::is_cgnat(v))
+                        || peer_ipv4.is_some_and(lan::is_cgnat)
+                    {
+                        m.link.route = "Tailscale".into();
                     }
                 }
             }
@@ -253,7 +250,7 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
             if !room_id.is_empty() {
                 check_invite(&wire, dial, room_id, password, &cancel)?;
             }
-            run_session(&app, wire, cmd, dial, &cancel)
+            run_session(&app, wire, cmd, dial, dial_password, request_access, &cancel)
         };
         let result = run();
         let mut m = app.lock().unwrap();
@@ -272,9 +269,6 @@ pub fn connect(app: &Shared, target: Target) -> Result<()> {
         m.clip_epoch = m.clip_epoch.wrapping_add(1);
         let failed_to_connect = m.link.phase != "ready" && !incoming;
         m.link = Link::default();
-        if let Some(ip) = peer_ipv4 {
-            m.note_lan_auto_cooldown(ip, Duration::from_secs(15));
-        }
         if cancel.load(Ordering::Relaxed) {
             m.note("已断开连接");
         } else if let Err(e) = result {
@@ -291,9 +285,11 @@ pub(crate) fn run_session(
     mut wire: Wire,
     cmd: Receiver<Cmd>,
     dial: bool,
+    dial_password: Option<String>,
+    request_access: bool,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let (name, encrypted, udp, rtc, local_auto) = {
+    let (name, encrypted, udp, rtc, local_password) = {
         let m = app.lock().unwrap();
         (
             m.config.name.clone(),
@@ -304,17 +300,30 @@ pub(crate) fn run_session(
                 None
             },
             crate::rtc_session::candidate(&m, &wire),
-            lan_auto_eligible(&m, &wire),
+            m.config.password.clone(),
         )
     };
-    wire.send(Msg::Hello(name, encrypted, cfg!(target_os = "android")))?;
+    let password = dial_password.filter(|pw| !pw.is_empty());
+    let requesting = dial && encrypted && request_access && password.is_none();
+    let password_access = dial && encrypted && request_access && password.is_some();
+    let upgrade = udp.is_some() || rtc.is_some();
+    let mobile = cfg!(target_os = "android");
+    wire.send(if requesting {
+        Msg::RequestAccess(name, mobile, upgrade)
+    } else if password_access {
+        Msg::PasswordAccess(name, mobile)
+    } else {
+        Msg::Hello(name, encrypted, mobile)
+    })?;
     let mut next = if dial { 1u32 } else { 2 };
     let mut peer_id = 0u32;
     let mut ready = false;
-    let mut local_ok = false;
+    let mut local_ok = requesting;
+    let mut approving = false;
+    let mut password_only = false;
     let mut peer_ok = false;
-    let mut peer_auto = false;
-    let mut auto_paired = false;
+    let mut auth_sent = false;
+    let mut auth_checked = false;
     let mut peer_upgrade = false;
     let mut probed = false;
     let mut negotiated = false;
@@ -349,12 +358,12 @@ pub(crate) fn run_session(
             recv(cmd)->action=>{
                 let action=action.context("会话已关闭")?;
                 if !ready{
-                    if hello && matches!(action,Cmd::Confirm) && !local_ok{
-                        // Legacy builds only advertise this bit on relay sessions.
-                        // On a direct link, two affirmative bits opt into RTC.
-                        wire.send(if udp.is_some() || rtc.is_some(){Msg::ConfirmUdp}else{Msg::Confirm})?;
+                    if hello && !password_only && matches!(action,Cmd::Confirm) && !local_ok && !auth_sent{
+                        wire.send(if upgrade { Msg::ConfirmUdp } else { Msg::Confirm })?;
                         local_ok=true;
-                        app.lock().unwrap().link.confirmed=true;
+                        let mut m = app.lock().unwrap();
+                        m.link.confirmed=true;
+                        m.link.trusted=approving;
                     }
                 }else{
                     let id=next;
@@ -411,6 +420,7 @@ pub(crate) fn run_session(
                             let allowed={
                                 let m=app.lock().unwrap();
                                 m.sharing.as_ref().is_some_and(|k|k.id==i&&k.side=="view"&&k.phase=="sending")
+                                    && features::desktop_input_allowed(&m, &e)
                                     && (!matches!(e, InputEvent::Unicode(_)) || features::viewer(&m, i))
                             };
                             if allowed && !matches!(e,InputEvent::Begin|InputEvent::Move{..}) {
@@ -442,10 +452,14 @@ pub(crate) fn run_session(
                             if let Err(e)=clip_sync::send_text(&wire,s){app.lock().unwrap().note(e.to_string());}
                         },
                         #[cfg(target_os="android")]
-                        Cmd::MobileEvent(i,e)=>if kvm.id==Some(i)&&app.lock().unwrap().sharing.as_ref().is_some_and(|s|s.phase=="sending"){
-                            if matches!(e,crate::input::InputEvent::Unicode(_)) && !features::viewer(&app.lock().unwrap(),i) {
-                                continue;
-                            }
+                        Cmd::MobileEvent(i,e)=>if kvm.id==Some(i) {
+                            let allowed = {
+                                let m = app.lock().unwrap();
+                                m.sharing.as_ref().is_some_and(|s|s.phase=="sending"
+                                    && (s.side!="view" || features::desktop_input_allowed(&m, &e)))
+                                    && (!matches!(e,crate::input::InputEvent::Unicode(_)) || features::viewer(&m,i))
+                            };
+                            if !allowed { continue; }
                             if wire.input_room()==0 {
                                 kvm.stop(app,&wire,i,true)?;
                             } else {
@@ -469,25 +483,80 @@ pub(crate) fn run_session(
                 let msg=msg.context("对方已断开连接")?;
                 last=Instant::now();
                 match msg{
+                    Msg::RequestAccess(name, mobile, upgrade) if !dial && encrypted && !hello && valid_name(&name)=>{
+                        let mut m = app.lock().unwrap();
+                        m.link.mobile = mobile;
+                        m.link.peer = name;
+                        m.link.code = wire.code.clone();
+                        m.link.phase = "approve";
+                        approving = true;
+                        hello = true;
+                        peer_ok = true;
+                        peer_upgrade = upgrade;
+                    }
+                    Msg::PasswordAccess(name, mobile) if !dial && encrypted && !hello && valid_name(&name)=>{
+                        let mut m = app.lock().unwrap();
+                        m.link.mobile = mobile;
+                        m.link.peer = name;
+                        password_only = true;
+                        hello = true;
+                    }
                     Msg::Hello(name,mode,mobile) if !hello && valid_name(&name)=>{
-                        ensure!(mode==encrypted,"直连文件加密设置不一致，请在两台设备选择相同模式后重连");
+                        ensure!(mode==encrypted,"连接版本不兼容：请将两台设备都更新到最新版");
+                        let send_pw = if dial { password.as_ref().cloned() } else { None };
                         {
                             let mut m=app.lock().unwrap();
                             m.link.mobile=mobile;
                             m.link.peer=name;
                             m.link.code=wire.code.clone();
-                            m.link.phase="verify";
+                            if send_pw.is_none() {
+                                m.link.phase=if requesting { "awaitApproval" } else { "verify" };
+                            }
                         }
                         hello=true;
-                        if local_auto {
-                            wire.send(Msg::LanAutoDirect)?;
+                        if let Some(pw) = send_pw {
+                            auth_sent = true;
+                            wire.send(Msg::AuthPassword(pw))?;
                         }
                     }
                     Msg::Ping if hello=>{},
-                    Msg::LanAutoDirect if hello && !ready=>peer_auto=true,
-                    Msg::Confirm if hello && !peer_ok=>peer_ok=true,
-                    Msg::ConfirmUdp if hello && !peer_ok=>{peer_ok=true;peer_upgrade=true;},
-                    _ if !ready=>bail!("未完成双端核验，已断开"),
+                    Msg::AuthPassword(pw) if !dial && encrypted && hello && !approving && !ready && !auth_checked=>{
+                        auth_checked = true;
+                        if usable_password(&local_password) && eq_secret(&pw, &local_password) {
+                            wire.send(Msg::AuthResult(true))?;
+                            local_ok = true;
+                            peer_ok = true;
+                            let mut m = app.lock().unwrap();
+                            m.link.trusted = true;
+                            m.link.confirmed = true;
+                        } else {
+                            thread::sleep(Duration::from_millis(250));
+                            let _ = wire.send(Msg::AuthResult(false));
+                            let _ = wire.flush_control();
+                            bail!("连接密码错误");
+                        }
+                    }
+                    Msg::AuthResult(ok) if dial && hello && !ready && auth_sent=>{
+                        if ok {
+                            local_ok = true;
+                            peer_ok = true;
+                            let mut m = app.lock().unwrap();
+                            m.link.trusted = true;
+                            m.link.confirmed = true;
+                        } else {
+                            bail!("连接密码错误");
+                        }
+                    }
+                    Msg::Confirm | Msg::ConfirmUdp if hello && !peer_ok && !password_only && !auth_sent=>{
+                        peer_ok=true;
+                        peer_upgrade=matches!(msg, Msg::ConfirmUdp);
+                        if requesting {
+                            let mut m = app.lock().unwrap();
+                            m.link.trusted=true;
+                            m.link.confirmed=true;
+                        }
+                    }
+                    _ if !ready=>bail!("连接尚未获授权，已断开"),
                     Msg::Saved(0) if !probed=>{
                         probed=true;
                         wire.send(Msg::Capabilities(Capabilities::local(encrypted)))?;
@@ -507,6 +576,21 @@ pub(crate) fn run_session(
                     Msg::Fetch(id,generation,slot) if negotiated && encrypted=>{
                         validate_id(id,&mut peer_id,dial)?;
                         features::incoming_fetch(app,&wire,id,generation,slot)?;
+                        let auto_pick = {
+                            let m = app.lock().unwrap();
+                            m.link.trusted.then_some(m.link.extra.pick).flatten()
+                        };
+                        if let Some(pick) = auto_pick {
+                            let offer_id = next;
+                            next = next.checked_add(2).context("请重新连接")?;
+                            if let Some((item, path)) =
+                                features::command(app, &wire, offer_id, Action::AnswerFetch(pick.id, true))?
+                            {
+                                transfers.sent = Some(offer_id);
+                                transfers.source_override = Some(vec![path]);
+                                wire.send(Msg::Offer(offer_id, vec![item]))?;
+                            }
+                        }
                     }
                     Msg::FetchResult(id,approved) if negotiated && encrypted=>{
                         let mut m=app.lock().unwrap();
@@ -540,6 +624,16 @@ pub(crate) fn run_session(
                     }
                     Msg::Quality(..) if negotiated=>{},
                     Msg::FrameRate(id,rate) if negotiated=> kvm.set_frame_rate(app,id,rate),
+                    #[cfg(windows)]
+                    Msg::PictureMode(id,mode) if negotiated=>{
+                        if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
+                            let mut m = app.lock().unwrap();
+                            if m.link.extra.caps.picture_mode {
+                                sender.set_mode(mode);
+                                m.link.extra.view.picture_mode = mode;
+                            }
+                        }
+                    }
                     Msg::Clip(on)=>if !clip_sync::permissions(app,&wire,false,on)?{transfers.disable_clip(app,&wire)?;},
                     Msg::Text(s)=>clip_sync::received_text(app,s),
                     Msg::Return(id)=>kvm.rearm(app,&wire,id)?,
@@ -625,7 +719,14 @@ pub(crate) fn run_session(
                         }else{
                             let job=Job::new(id,items)?;
                             transfers.receiving=Some(id);
-                            app.lock().unwrap().incoming=Some(job);
+                            let trusted = {
+                                let mut m = app.lock().unwrap();
+                                m.incoming = Some(job);
+                                m.link.trusted
+                            };
+                            if trusted {
+                                transfers.accept(app, &wire, id, true)?;
+                            }
                         }
                     }
                     Msg::Accept(id)=>transfers.upload(app,&wire,id,worker_tx.clone())?,
@@ -647,16 +748,6 @@ pub(crate) fn run_session(
                 }
             }
         }
-        if !ready && hello && local_auto && peer_auto && !local_ok {
-            wire.send(if udp.is_some() || rtc.is_some() {
-                Msg::ConfirmUdp
-            } else {
-                Msg::Confirm
-            })?;
-            local_ok = true;
-            auto_paired = true;
-            app.lock().unwrap().link.confirmed = true;
-        }
         if !ready && local_ok && peer_ok {
             let mut checked_udp = false;
             let mut checked_rtc = false;
@@ -664,7 +755,7 @@ pub(crate) fn run_session(
                 {
                     let mut m = app.lock().unwrap();
                     m.link.phase = "dial";
-                    m.note("已核验，正在协商 WebRTC 直连；失败时保留局域网 TCP");
+                    m.note("正在协商 WebRTC 直连");
                 }
                 if let Some(path) = crate::rtc_session::upgrade(&wire, endpoints, dial, cancel)? {
                     wire = path;
@@ -674,9 +765,7 @@ pub(crate) fn run_session(
                 last = Instant::now();
                 ping = last;
             } else if let Some(stun) = udp.filter(|_| peer_upgrade) {
-                app.lock()
-                    .unwrap()
-                    .note("正在尝试双方授权的 UDP 直连；失败时保留中继");
+                app.lock().unwrap().note("正在尝试 UDP 直连");
                 if let Some(path) = crate::udp_session::upgrade(&wire, stun, dial, cancel)? {
                     wire = path;
                     app.lock().unwrap().link.route = "UDP 直连".into();
@@ -696,24 +785,16 @@ pub(crate) fn run_session(
             wire.send(Msg::Saved(0))?;
             let mut m = app.lock().unwrap();
             m.link.phase = "ready";
-            let note = if auto_paired && m.link.route == "WebRTC 直连" {
-                "双方已开启同网直连试验，已自动建立加密 WebRTC 直连（远控和传文件仍各自确认）"
-            } else if auto_paired && checked_rtc {
-                "WebRTC 未建立，已通过同网直连试验自动保留局域网 TCP（远控和传文件仍各自确认）"
-            } else if auto_paired {
-                "双方已开启同网直连试验，已自动建立连接（远控和传文件仍各自确认）"
-            } else if m.link.route == "WebRTC 直连" {
-                "配对成功，正在使用加密 WebRTC 直连"
+            let note = if m.link.route == "WebRTC 直连" {
+                "已连接 · WebRTC 直连"
             } else if checked_rtc {
-                "WebRTC 未建立，已保留局域网 TCP"
-            } else if rtc.is_some() {
-                "对端未启用或不支持 WebRTC，正在使用加密局域网 TCP"
+                "已连接 · TCP"
             } else if m.link.route == "UDP 直连" {
-                "配对成功，正在使用加密 UDP 直连"
+                "已连接 · UDP 直连"
             } else if checked_udp {
-                "UDP 直连未建立，已保留加密中继"
+                "已连接 · 中继"
             } else {
-                "配对成功，现在可以双向传输"
+                "已连接"
             };
             m.note(note);
         }
@@ -1117,6 +1198,10 @@ impl Kvm {
         let Some(target) = target else {return w.send(Msg::Stop(id))};
         self.requested = Some(target);
         self.setup(app, id, "offer", "view".into())?;
+        if app.lock().unwrap().link.trusted {
+            self.permit(app, w, id, true)?;
+            return Ok(());
+        }
         app.lock().unwrap().note("对方申请切换显示器，请重新确认共享范围");
         Ok(())
     }
@@ -1135,6 +1220,10 @@ impl Kvm {
         }
         let view = side == "view";
         self.setup(app, id, "offer", side)?;
+        if app.lock().unwrap().link.trusted {
+            self.permit(app, w, id, true)?;
+            return Ok(());
+        }
         if view && self.lease.approve_view(id, "view", Instant::now()) {
             self.permit(app, w, id, true)?;
             if self.lease.active(id) {
@@ -1271,7 +1360,7 @@ impl Kvm {
             return;
         };
         let mut m = app.lock().unwrap();
-        if features::frame_rate_host(&m, id, "view") {
+        if features::frame_rate_host(&m, id, "view", rate) {
             sender.set_frame_rate(rate);
             m.link.extra.view.frame_rate = rate;
         }
@@ -1336,6 +1425,11 @@ impl Kvm {
         }
         if self.lease.active(id) && !self.unattended_allowed() {
             return self.revoke_unattended(app, w, "当前不能安全共享，已关闭临时无人值守");
+        }
+        if self.sender.is_some()
+            && !features::desktop_input_allowed(&app.lock().unwrap(), &event)
+        {
+            return Ok(());
         }
         if let Some(injector) = &mut self.injector {
             if self.between {
