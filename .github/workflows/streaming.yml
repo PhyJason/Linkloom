@@ -1,0 +1,46 @@
+name: Streaming validation
+
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'rtc/**'
+      - 'tools/perf/**'
+      - '.github/workflows/streaming.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'rtc/**'
+      - 'tools/perf/**'
+      - '.github/workflows/streaming.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  media-probes:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build software codec probe and verify decoder recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force .qa | Out-Null
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ SDK not found' }
+          $build = @"
+          @call "$vs\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          @cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /Fo.qa\WindowsH264Loopback.obj /Fe.qa\WindowsH264Loopback.exe tools\perf\WindowsH264Loopback.cpp /link ole32.lib mfplat.lib mf.lib mfuuid.lib
+          "@
+          $build | Set-Content -Encoding ascii .qa\build-probe.cmd
+          & .\.qa\build-probe.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\.qa\WindowsH264Loopback.exe software 640 360 60 2500 60 --recover
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\.qa\WindowsH264Loopback.exe software 320 192 60 1500 2 .qa\rtc-h264-fixture.h264
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify actual encoded H.264 over local RTP and keyframe feedback
+        shell: pwsh
+        run: cargo run --locked --manifest-path rtc/Cargo.toml --example media_loopback -- .qa/rtc-h264-fixture.h264
