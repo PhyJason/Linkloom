@@ -2,6 +2,8 @@
 //! only through the existing authenticated pairing. The reliable ordered
 //! byte stream carries the existing session protocol, not a media track.
 
+pub mod media_track;
+
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use std::{

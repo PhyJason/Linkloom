@@ -1,4 +1,4 @@
-#include "WindowsBgraNv12.h"
+#include "../../native/windows_bgra_nv12.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>

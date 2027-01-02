@@ -1718,3 +1718,53 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn native_h264_access_units_cross_rtp_loopback() -> anyhow::Result<()> {
+    use crate::windows_h264::{Backend, Config, Encoder, Pixels, Plane, Submitted};
+    use linkloom_rtc::media_track::{probe_h264_loopback, EncodedVideo};
+
+    let mut encoder = Encoder::open(Config {
+        width: 320, height: 192, fps: 30, bitrate: 1_500_000, backend: Backend::Software,
+    })?;
+    let mut pixels = vec![0; 320 * 192 * 4];
+    let mut units = Vec::new();
+    let mut profile = None;
+    let mut accepted = 0;
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let mut requested = false;
+    while units.len() < 8 && std::time::Instant::now() < limit {
+        if let Some(unit) = encoder.receive()? {
+            if units.is_empty() {
+                anyhow::ensure!(unit.keyframe, "encoder must start at an IDR");
+                profile = unit.profile_level_id;
+            }
+            if units.len() == 4 {
+                anyhow::ensure!(unit.keyframe, "requested encoder IDR was not produced");
+            }
+            units.push(EncodedVideo {
+                annex_b: unit.annex_b.into(),
+                duration: Duration::from_nanos(u64::try_from(unit.duration_100ns)? * 100),
+            });
+        }
+        if accepted == 4 && !requested {
+            encoder.request_keyframe()?;
+            requested = true;
+        }
+        if accepted < 12 {
+            pixels.fill((accepted * 17) as u8);
+            if encoder.submit(Pixels::Bgra(Plane { data: &pixels, pitch: 320 * 4 }))? == Submitted::Accepted {
+                accepted += 1;
+                continue;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    anyhow::ensure!(units.len() == 8, "did not encode eight synthetic frames");
+    let profile = profile.ok_or_else(|| anyhow::anyhow!("missing SPS profile"))?;
+    let received = probe_h264_loopback(&format!("{profile:06x}"), units)?;
+    anyhow::ensure!(received.len() == 8 && received[0].keyframe && received[4].keyframe,
+        "RTP stream lost frames or did not preserve both IDRs");
+    Ok(())
+}

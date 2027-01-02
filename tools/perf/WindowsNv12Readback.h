@@ -6,7 +6,7 @@
 #include <wrl/client.h>
 #include <stdexcept>
 #include <utility>
-#include "WindowsBgraNv12.h"
+#include "../../native/windows_bgra_nv12.h"
 
 namespace bgra_nv12 {
 class Readback {

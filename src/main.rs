@@ -29,6 +29,8 @@ mod udp_session;
 mod update;
 mod unattended;
 mod video;
+#[cfg(all(windows, target_env = "msvc"))]
+mod windows_h264;
 mod wire;
 fn main() {
     if let Err(e) = desktop::run() {

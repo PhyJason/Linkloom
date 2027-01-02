@@ -3,12 +3,14 @@ name: Streaming validation
 on:
   push:
     paths:
+      - 'native/**'
       - 'src/**'
       - 'rtc/**'
       - 'tools/perf/**'
       - '.github/workflows/streaming.yml'
   pull_request:
     paths:
+      - 'native/**'
       - 'src/**'
       - 'rtc/**'
       - 'tools/perf/**'
