@@ -16,6 +16,12 @@ Windows 窗口右上角有「使用教程」。手机的配对、传输、遥控
 
 新版远控预览另见[触控板、双向串流及连接修复](docs/REMOTE-WORKSPACE.md)。两个平台都需要更新才会协商更快的串流档位。
 
+## 应用内更新
+
+从预览 11 起，AISlope 启动后会在后台检查 GitHub Release。Windows 可在「设置 → 通用」检查更新，有新版时点「下载并安装」；安装版会在原目录覆盖并重新打开，便携版会启动首次安装向导。安装时请先结束连接和传输。预览 10 及以前没有更新入口，请从 GitHub 手动安装一次新版。
+
+安卓在「设备」页点「检查更新」；下载后校验包名、版本和签名，并打开 Android 的系统安装确认。首次可能需要为 AISlope 开启「允许安装未知应用」。两端都从同一 GitHub 仓库下载，并在安装前核对 Release API 提供的 SHA-256 和文件长度。不自动更新账号服务或中继。
+
 ## 1. 第一次连接
 
 1. 两端使用 Windows 10/11 x64，并安装 Microsoft Edge WebView2 运行时。分别运行安装包，或直接打开便携版 `linkloom.exe`。安装包仅为当前用户安装，默认目录为 `%LOCALAPPDATA%\Programs\Linkloom`。
@@ -236,12 +242,14 @@ Windows 的连接设置保存在 `%LOCALAPPDATA%\Linkloom\settings.json`，设�
 cargo build --release --locked
 ```
 
-输出为 `target\release\linkloom.exe`。可选：安装 NSIS 3 并将 `makensis.exe` 加到 PATH，再执行：
+输出为 `target\release\linkloom.exe`。正式打包请安装 NSIS、JDK、Android SDK/NDK，使用发布脚本：
 
 ```powershell
 New-Item -ItemType Directory -Force dist | Out-Null
-makensis.exe /INPUTCHARSET UTF8 installer.nsi
+.\tools\BuildRelease.ps1
 ```
+
+发布前更新根目录 `release-version.txt`，并递增 AndroidManifest 的 `versionCode`。把脚本生成的 Windows `AISlope-Setup-<版本>-x64.exe` 和安卓通用 `Linkloom-Android-<版本>.apk` 上传到同一个 GitHub Release；ARM64 单架构包可同时提供，但应用内更新统一下载通用 APK。预览标签使用 `vX.Y.Z-remote-preview.N` 并勾选预发布；正式版标签用 `vX.Y.Z`。不要改资产名，也不要更换 Android 发布签名；旧版需要同签名才能覆盖安装。
 
 安装包输出为 `dist\Linkloom-Setup-0.7.0-x64.exe`。
 

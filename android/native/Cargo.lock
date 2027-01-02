@@ -1398,11 +1398,14 @@ dependencies = [
  "linkloom-nat",
  "linkloom-relay",
  "linkloom-rtc",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "snow",
  "tempfile",
+ "ureq",
+ "url",
  "zeroize",
 ]
 

@@ -478,10 +478,13 @@ public final class MainActivity extends Activity {
         // Relaunch from the launcher/widget after an explicit notification exit.
         if(!closing&&BridgeService.exited()){resetSession();BridgeService.launch(this);}
     }
+    private AppUpdate appUpdate;
+
     @Override protected void onResume(){
         super.onResume();
         set(hostAccess,PhoneHost.canControl(this)?"远程触控服务：已开启":"远程触控设置");
         foreground=true;lastSnapshot="";handler.post(tick);
+        if(appUpdate!=null)appUpdate.resume();
     }
     @Override protected void onPause(){
         stopRemote();foreground=false;handler.removeCallbacks(tick);
@@ -613,6 +616,10 @@ public final class MainActivity extends Activity {
         deviceAction=action(status,"断开连接",false,()->{stopHost();emit("quit");});
 
         LinearLayout opts=card(p);
+        TextView updateButton=action(opts,"检查更新",false,()->{
+            if(appUpdate!=null)appUpdate.click();
+        });
+        appUpdate=new AppUpdate(this,updateButton,()->phase().isEmpty()&&!model.optBoolean("packing"));
         heading(opts,"选项");
         hostPasswordBtn=action(opts,"本机连接密码",false,this::hostPasswordDialog);
         bookStatus=line(opts,"",6);
@@ -1638,7 +1645,7 @@ public final class MainActivity extends Activity {
         lesson(p,IslandArt.PAIR,"04  自建中继",
                 "跨网无法直连时使用中继地址、密钥与 9 位设备 ID。");
         action(p,"添加桌面小组件",true,()->BridgeService.pin(this));
-        line(p,"AISlope · 预览 10",14).setGravity(Gravity.CENTER);
+        line(p,"AISlope",14).setGravity(Gravity.CENTER);
     }
     private void refresh(){
         try{

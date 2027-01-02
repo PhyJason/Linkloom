@@ -7,16 +7,23 @@ AllowSkipFiles off
 
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
-!define PRODUCT "连屿 Linkloom"
-!define VERSION "0.7.0"
+!define PRODUCT "AISlope"
+!ifndef VERSION
+!define VERSION "0.7.0-preview.11"
+!endif
+!ifndef FILE_VERSION
+!define FILE_VERSION "0.7.0.11"
+!endif
+Var RestartApp
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linkloom"
 !define UNINSTALLER "Uninstall-Linkloom.exe"
 
 Name "${PRODUCT}"
-OutFile "dist\Linkloom-Setup-${VERSION}-x64.exe"
+OutFile "dist\AISlope-Setup-${VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Linkloom"
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${FILE_VERSION}"
 VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
@@ -31,7 +38,8 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Linkloom"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "安装完成。请从桌面或开始菜单打开连屿。$\r$\n$\r$\n使用说明见安装目录下的 README.md。"
+!define MUI_FINISHPAGE_TEXT "安装完成。使用说明见安装目录下的 README.md。"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\linkloom.exe"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -49,6 +57,17 @@ Function .onInit
   ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
   StrCmp $0 "" +2
     StrCpy $INSTDIR $0
+  ${GetParameters} $1
+  ClearErrors
+  ${GetOptions} $1 "/AISLOPEUPDATE" $2
+  IfErrors done_init
+  StrCmp $0 "" invalid_update
+  StrCpy $RestartApp "1"
+  Goto done_init
+invalid_update:
+  SetErrorLevel 2
+  Abort
+done_init:
 FunctionEnd
 
 Section "连屿"
@@ -69,8 +88,30 @@ conflict:
   MessageBox MB_OK|MB_ICONSTOP "安装目录或快捷方式中已有同名文件。为避免覆盖，请检查并移走冲突文件后重试。" /SD IDOK
   Abort
 install_files:
+  ; The verified installer may start just before the running app has exited.
+  ; Do not kill arbitrary processes or overwrite an executable that is in use.
+  StrCpy $3 0
+wait_for_app:
+  IfFileExists "$INSTDIR\linkloom.exe" 0 ready_to_copy
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\linkloom.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
+  IntCmp $2 -1 app_locked
+  System::Call 'kernel32::CloseHandle(p r2)'
+  Goto ready_to_copy
+app_locked:
+  IntOp $3 $3 + 1
+  IntCmp $3 60 still_running wait_retry still_running
+wait_retry:
+  Sleep 200
+  Goto wait_for_app
+still_running:
+  MessageBox MB_OK|MB_ICONSTOP "请先从系统托盘退出 AISlope，再重试安装。" /SD IDOK
+  SetErrorLevel 3
+  Abort
+ready_to_copy:
   SetOutPath "$INSTDIR"
+  ClearErrors
   File "target\release\linkloom.exe"
+  IfErrors copy_failed
   File "app.ico"
   File "README.md"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
@@ -83,6 +124,14 @@ install_files:
   WriteRegStr HKCU "${APP_KEY}" "UninstallString" '"$INSTDIR\${UNINSTALLER}"'
   WriteRegDWORD HKCU "${APP_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
+  StrCmp $RestartApp "1" 0 +2
+    Exec '"$INSTDIR\linkloom.exe"'
+  Goto install_done
+copy_failed:
+  MessageBox MB_OK|MB_ICONSTOP "无法覆盖 AISlope，请退出应用后重试。" /SD IDOK
+  SetErrorLevel 4
+  Abort
+install_done:
 SectionEnd
 
 Section "Uninstall"

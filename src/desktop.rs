@@ -34,6 +34,7 @@ enum Ui {
     Drag(bool),
     Frame,
     Tray(crate::tray::Action),
+    UpdateReady(PathBuf),
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -890,6 +891,7 @@ pub fn run() -> Result<()> {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let drag = proxy.clone();
+    let updater = proxy.clone();
     let frame_proxy = proxy.clone();
     let wake = Arc::new(crate::video::FrameWake::new(move || {
         let _ = frame_proxy.send_event(Ui::Frame);
@@ -946,6 +948,7 @@ pub fn run() -> Result<()> {
         .build(&window)
         .context("无法创建应用窗口，请检查 Microsoft Edge WebView2 运行时")?;
     lan::start(app.clone());
+    crate::update::check_background(&app);
     let mut last = Vec::new();
     let mut current = Vec::new();
     let mut last_meters = [None, None];
@@ -994,6 +997,27 @@ pub fn run() -> Result<()> {
                     return;
                 }
             }
+            Event::UserEvent(Ui::UpdateReady(path)) => {
+                let mut m = app.lock().unwrap();
+                m.update.busy = false;
+                if !m.link.phase.is_empty() || m.packing {
+                    m.update.status = "请先断开连接或等文件打包完成，再安装更新";
+                } else {
+                    let installed = crate::update::installed();
+                    let mut cmd = Command::new(&path);
+                    if installed { cmd.args(["/S", "/AISLOPEUPDATE"]); }
+                    match cmd.spawn() {
+                        Ok(_) => {
+                            m.stopped = true;
+                            m.config.visible = false;
+                            *control = ControlFlow::Exit;
+                            return;
+                        }
+                        Err(_) => m.update.status = "无法启动安装程序，请重试",
+                    }
+                }
+                next = Instant::now();
+            }
             Event::UserEvent(Ui::Frame) => {
                 wake.ready();
                 if initialized {
@@ -1020,6 +1044,33 @@ pub fn run() -> Result<()> {
                                         resize(&app, &window, &mut full, a.op == "mini");
                                         Ok(())
                                     }
+                                    "updateCheck" => {
+                                        crate::update::check_background(&app);
+                                        Ok(())
+                                    }
+                                    "updateInstall" => {
+                                        let mut m = app.lock().unwrap();
+                                        ensure!(!m.mini && !m.stopped && m.sid == a.sid, "请先打开主窗口");
+                                        ensure!(m.link.phase.is_empty() && !m.packing, "请先断开连接或等待打包结束");
+                                        ensure!(!m.update.busy, "更新正在进行");
+                                        let candidate = m.update.next.clone().context("请先检查更新")?;
+                                        m.update.busy = true;
+                                        m.update.status = "正在下载并校验安装包…";
+                                        let app = app.clone();
+                                        let proxy = updater.clone();
+                                        thread::spawn(move || {
+                                            let path = data_dir().join("updates").join("AISlope-Setup-x64.exe");
+                                            match crate::update::download(&candidate, &path) {
+                                                Ok(()) => { let _ = proxy.send_event(Ui::UpdateReady(path)); }
+                                                Err(_) => {
+                                                    let mut m = app.lock().unwrap();
+                                                    m.update.busy = false;
+                                                    m.update.status = "下载安装包失败或校验不通过，请重试";
+                                                }
+                                            }
+                                        });
+                                        Ok(())
+                                    }
                                     "autostart" => {
                                         crate::tray::set_autostart(a.ok)?;
                                         app.lock().unwrap().autostart = crate::tray::autostart();
@@ -1044,7 +1095,7 @@ pub fn run() -> Result<()> {
                         let _ = view.evaluate_script(&format!("drag({b})"));
                         Ok(())
                     }
-                    Ui::Frame | Ui::Tray(_) => unreachable!(),
+                    Ui::Frame | Ui::Tray(_) | Ui::UpdateReady(_) => unreachable!(),
                 };
                 if let Err(e) = result {
                     app.lock().unwrap().note(e.to_string());

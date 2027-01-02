@@ -334,6 +334,8 @@ pub struct Model {
     #[cfg(windows)]
     pub autostart: bool,
     #[cfg(windows)]
+    pub update: crate::update::State,
+    #[cfg(windows)]
     #[serde(skip)]
     pub listening: (bool, bool),
     pub nics: Vec<Nic>,
@@ -402,6 +404,8 @@ impl Model {
             net_busy: false,
             #[cfg(windows)]
             autostart: false,
+            #[cfg(windows)]
+            update: Default::default(),
             #[cfg(windows)]
             listening: (false, false),
             nics: vec![],

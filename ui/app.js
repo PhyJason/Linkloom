@@ -718,7 +718,11 @@ function settings(){
  ${line('本机连接密码',c.password?'已设置 · 密码直连自动授权':'未设置 · 接收方确认一次',btn('hostPassword','修改','lock','white',0,locked))}
  ${line('接收文件夹',c.dir,btn('open','打开','folder','white')+btn('dir','更改','','white',0,!!m.incoming))}
  ${line('小组件','收起至桌面悬浮窗',btn('mini','收起','mini','white'))}
- </section><section class="sheet">${line('AISlope · 预览 10','',btn('guide','教程','guide','white'))}</section>`;
+ </section><section class="sheet">
+ ${line('AISlope '+(m.update?.current||''),m.update?.next?'发现 '+m.update.next.version+' · '+m.update.status:m.update?.status||'从 GitHub 检查更新',
+     btn('updateCheck','检查更新','link','white',0,!!m.update?.busy)
+     +(m.update?.next?btn('updateInstall','下载并安装','recv','primary',0,!!m.update.busy||locked||m.packing):''))}
+ </section>`;
  if(section==='network')content=`<section class="sheet">
  ${rowTitle('网络与诊断','wifi',btn('repair','连接修复','tools','white',0,locked))}
  ${line('监听可见',c.visible?'TCP / UDP 47830':'已关闭',btn(c.visible?'hide':'show',c.visible?'已开启':'已关闭','',c.visible?'primary':'white'))}
@@ -1208,6 +1212,7 @@ function act(op,id){
   case 'dialRelay':case 'waitRelay':send('relay',{value:$('server').value,extra:$('secret').value,ok:op==='dialRelay'});break;
   case 'saveName':send('rename',{value:$('name').value});panel='';break;
   case 'show':case 'hide':send('visible',{ok:op==='show'});break;
+  case 'updateCheck':case 'updateInstall':send(op);break;
   case 'autostart':send('autostart',{ok:!m.autostart});break;
   case 'viewRequest':if(ready()&&!m.sharing)send('request',{value:m.link.mobile?'phone':'view'});break;
   case 'mini':if(remotePending(m.sharing))leaveView();send('mini');break;

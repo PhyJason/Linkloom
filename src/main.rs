@@ -23,6 +23,7 @@ mod screen;
 mod session;
 mod tray;
 mod udp_session;
+mod update;
 mod unattended;
 mod video;
 mod wire;

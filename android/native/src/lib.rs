@@ -1,4 +1,6 @@
 //! The Android bridge reuses the same pairing, file streaming and session code.
+#[path = "../../../src/update.rs"]
+mod update;
 #[path = "../../../src/account.rs"]
 mod account;
 #[path = "../../../src/address_book.rs"]
@@ -675,5 +677,34 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeStop(env: JNIEnv, _
     guarded(env, (), |_| {
         stop();
         Ok(())
+    })
+}
+
+static ANDROID_UPDATE: Mutex<Option<update::Candidate>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_AppUpdate_nativeCheck(env: JNIEnv, _: JClass) -> jstring {
+    guarded(env, std::ptr::null_mut(), |env| {
+        let next = update::check()?;
+        let report = serde_json::json!({
+            "current": update::VERSION.trim(),
+            "next": &next,
+        });
+        *ANDROID_UPDATE.lock().unwrap() = next;
+        Ok(env.new_string(report.to_string())?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_linkloom_AppUpdate_nativeDownload(
+    env: JNIEnv, _: JClass, path: JString,
+) -> jboolean {
+    guarded(env, JNI_FALSE, |env| {
+        let next = ANDROID_UPDATE.lock().unwrap().clone().context("请先检查更新")?;
+        let path: String = env.get_string(&path)?.into();
+        let path = PathBuf::from(path);
+        ensure!(path.is_absolute() && path.ends_with("app.linkloom/cache/aislope-update.apk"), "更新目录无效");
+        update::download(&next,&path)?;
+        Ok(jni::sys::JNI_TRUE)
     })
 }

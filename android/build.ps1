@@ -7,6 +7,8 @@
 # -PreviewRound distinguishes consecutive builds (for example -Preview -PreviewRound 2).
 param(
     [switch]$SkipRust,
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')]
+    [string]$Version = '0.7.0',
     [ValidateSet('universal','arm64-v8a','armeabi-v7a','x86_64')]
     [string]$Abi = 'universal',
     [switch]$UncompressedNative,
@@ -35,7 +37,7 @@ $abiSuffix = if ($Abi -eq 'universal') { '' } else { '-' + $Abi.ToLowerInvariant
 $packSuffix = if ($UncompressedNative) { '-uncompressed' } else { '' }
 if ($PreviewRound -and !$Preview) { throw 'PreviewRound requires Preview.' }
 $channelSuffix = if ($PreviewRound) { "-preview.$PreviewRound" } elseif ($Preview) { '-preview' } else { '' }
-$apk = "$dist\Linkloom-Android-0.7.0$abiSuffix$packSuffix$channelSuffix.apk"
+$apk = "$dist\Linkloom-Android-$Version$abiSuffix$packSuffix$channelSuffix.apk"
 if ($PreviewRound -and (Test-Path -LiteralPath $apk)) { throw "Preview already exists: $apk" }
 $key = "$root\.qa\android-test.keystore"
 $passwordFile = "$root\.qa\android-test.dpapi"
@@ -103,14 +105,16 @@ try {
         Copy-Item -LiteralPath $so -Destination $folder
     }
 
-    $manifest = "$src\AndroidManifest.xml"
+    $xml = Get-Content -LiteralPath "$src\AndroidManifest.xml" -Raw -Encoding UTF8
+    $label = "$Version$channelSuffix"
+    $xml = $xml -replace 'android:versionName="[^"]+"', ('android:versionName="{0}"' -f $label)
     if ($UncompressedNative) {
-        $xml = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
         $extract = 'android:extractNativeLibs="true"'
         if (!$xml.Contains($extract)) { throw 'Expected explicit native library extraction in the manifest.' }
-        $manifest = "$work\AndroidManifest.xml"
-        [IO.File]::WriteAllText($manifest,$xml.Replace($extract,'android:extractNativeLibs="false"'),[Text.UTF8Encoding]::new($false))
+        $xml = $xml.Replace($extract,'android:extractNativeLibs="false"')
     }
+    $manifest = "$work\AndroidManifest.xml"
+    [IO.File]::WriteAllText($manifest,$xml,[Text.UTF8Encoding]::new($false))
     Run "$bt\aapt2.exe" @('compile','--dir',"$src\res",'-o',"$work\res.zip")
     Run "$bt\aapt2.exe" @('link','-I',$api,'--manifest',$manifest,'--java',"$work\gen",'-o',"$work\base.apk","$work\res.zip")
     $sources = @(Get-ChildItem -LiteralPath "$src\java","$work\gen" -Recurse -File -Filter '*.java' | ForEach-Object FullName)
