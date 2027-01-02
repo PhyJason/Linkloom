@@ -207,7 +207,7 @@ impl Panel {
             SetFocus(hwnd);
             if GetFocus() == hwnd { return Ok(()); }
         }
-        bail!("Windows 未允许静默接管焦点；请让 AISlope 位于前台再试")
+        bail!("Windows 未允许静默接管焦点；请让 连屿 位于前台再试")
     }
 
     unsafe fn open(

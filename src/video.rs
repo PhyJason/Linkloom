@@ -39,6 +39,33 @@ pub enum PictureMode {
     Stream,
 }
 
+/// Bound the outgoing image without upscaling the source.
+#[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "480")]
+    R480,
+    #[serde(rename = "720")]
+    R720,
+    #[serde(rename = "1080")]
+    R1080,
+}
+
+#[cfg(windows)]
+impl Resolution {
+    pub(crate) fn bounds(self, quality: Quality, portrait: bool) -> (i32, i32) {
+        let (w, h) = match self {
+            Self::Auto => return quality.profile().max_size,
+            Self::R480 => (854, 480),
+            Self::R720 => (1280, 720),
+            Self::R1080 => (1920, 1080),
+        };
+        if portrait { (h, w) } else { (w, h) }
+    }
+}
+
 /// Opt-in capture ceiling, independent of the dimensions and JPEG quality.
 #[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FrameRate {
@@ -195,6 +222,7 @@ struct CaptureSettings {
     mode: PictureMode,
     quality: Quality,
     frame_rate: FrameRate,
+    resolution: Resolution,
 }
 
 #[cfg(windows)]
@@ -233,7 +261,7 @@ impl Sender {
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let config = *selected.lock().unwrap();
-                let result = capture.capture(&target, config.quality).and_then(|frame| {
+                let result = capture.capture_at(&target, config.quality, config.resolution).and_then(|frame| {
                     if signal.stopped() {
                         return Ok(());
                     }
@@ -269,6 +297,9 @@ impl Sender {
     }
     pub fn set_frame_rate(&self, rate: FrameRate) {
         self.settings.lock().unwrap().frame_rate = rate;
+    }
+    pub fn set_resolution(&self, resolution: Resolution) {
+        self.settings.lock().unwrap().resolution = resolution;
     }
     pub fn failure(&self) -> Option<String> {
         match self.error.try_recv() {

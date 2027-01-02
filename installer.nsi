@@ -9,19 +9,19 @@ AllowSkipFiles off
 !include "x64.nsh"
 !include "FileFunc.nsh"
 
-!define PRODUCT "AISlope"
+!define PRODUCT "连屿"
 !ifndef VERSION
-!define VERSION "0.7.0-preview.15"
+!define VERSION "0.7.0-preview.16"
 !endif
 !ifndef FILE_VERSION
-!define FILE_VERSION "0.7.0.15"
+!define FILE_VERSION "0.7.0.16"
 !endif
 Var RestartApp
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linkloom"
 !define UNINSTALLER "Uninstall-Linkloom.exe"
 
 Name "${PRODUCT}"
-OutFile "dist\AISlope-Setup-${VERSION}-x64.exe"
+OutFile "dist\Linkloom-Setup-${VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Linkloom"
 VIProductVersion "${FILE_VERSION}"
 VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
@@ -104,7 +104,7 @@ wait_retry:
   Sleep 200
   Goto wait_for_app
 still_running:
-  MessageBox MB_OK|MB_ICONSTOP "请先从系统托盘退出 AISlope，再重试安装。" /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "请先从系统托盘退出 连屿，再重试安装。" /SD IDOK
   SetErrorLevel 3
   Abort
 ready_to_copy:
@@ -128,7 +128,7 @@ ready_to_copy:
     Exec '"$INSTDIR\linkloom.exe"'
   Goto install_done
 copy_failed:
-  MessageBox MB_OK|MB_ICONSTOP "无法覆盖 AISlope，请退出应用后重试。" /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "无法覆盖 连屿，请退出应用后重试。" /SD IDOK
   SetErrorLevel 4
   Abort
 install_done:

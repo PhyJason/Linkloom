@@ -3,7 +3,7 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("app.ico")
         .set("FileDescription", "Linkloom 连屿")
-        .set("ProductName", "AISlope")
+        .set("ProductName", "连屿")
         .set("OriginalFilename", "Linkloom.exe")
         .compile()
         .expect("Windows resources");

@@ -8,7 +8,8 @@ use windows_sys::Win32::{
 };
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const NAME: &str = "AISlope";
+// Preserve existing startup preferences across the display-name change.
+const STARTUP_VALUE: &str = "AISlope";
 const MESSAGE: u32 = WM_APP + 71;
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -23,14 +24,14 @@ pub fn autostart() -> bool {
     let Ok(expected) = startup_command() else {return false};
     let mut actual = vec![0u16; expected.len()];
     let mut bytes = (actual.len()*2) as u32;
-    let ret = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(NAME).as_ptr(),
+    let ret = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(STARTUP_VALUE).as_ptr(),
         RRF_RT_REG_SZ, null_mut(), actual.as_mut_ptr().cast(), &mut bytes) };
     ret == ERROR_SUCCESS && bytes as usize == expected.len()*2 && actual == expected
 }
 pub fn set_autostart(on: bool) -> Result<()> {
     let command = if on { Some(startup_command()?) } else { None };
     let subkey = wide(RUN);
-    let name = wide(NAME);
+    let name = wide(STARTUP_VALUE);
     let mut key = null_mut();
     let result = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
     if !on && result == ERROR_FILE_NOT_FOUND { return Ok(()); }
@@ -70,7 +71,7 @@ impl Tray {
         state.notify.uID = 1;
         state.notify.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         state.notify.uCallbackMessage = MESSAGE;
-        let tip = wide(NAME);
+        let tip = wide("连屿");
         state.notify.szTip[..tip.len()].copy_from_slice(&tip);
         state.notify.hIcon = unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1usize as _) };
         if state.notify.hIcon.is_null() {
@@ -106,8 +107,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_RBUTTONUP => {
                 let menu = CreatePopupMenu();
                 if !menu.is_null() {
-                    AppendMenuW(menu, MF_STRING, 1, wide("打开 AISlope").as_ptr());
-                    AppendMenuW(menu, MF_STRING, 2, wide("退出 AISlope").as_ptr());
+                    AppendMenuW(menu, MF_STRING, 1, wide("打开连屿").as_ptr());
+                    AppendMenuW(menu, MF_STRING, 2, wide("退出连屿").as_ptr());
                     let mut cursor = POINT::default();
                     if GetCursorPos(&mut cursor)!=0 {
                         SetForegroundWindow(hwnd);

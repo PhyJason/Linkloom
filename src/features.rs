@@ -5,7 +5,7 @@ use crate::{
     files::{self, Item},
     model::{Cmd, Model, Shared},
     input::InputEvent,
-    video::{FrameRate, PictureMode, Quality},
+    video::{FrameRate, PictureMode, Quality, Resolution},
     wire::{Msg, Wire},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -24,6 +24,7 @@ pub struct Capabilities {
     pub frame_rate: bool,
     pub extended_frame_rate: bool,
     pub picture_mode: bool,
+    pub resolution: bool,
     pub latency_probe: bool,
 }
 
@@ -39,6 +40,7 @@ impl Capabilities {
             frame_rate: true,
             extended_frame_rate: true,
             picture_mode: true,
+            resolution: true,
             latency_probe: true,
         }
     }
@@ -61,6 +63,7 @@ pub struct View {
     pub quality: Quality,
     pub frame_rate: FrameRate,
     pub picture_mode: PictureMode,
+    pub resolution: Resolution,
     pub displays: Vec<String>,
     pub current: u8,
     pub requested: String,
@@ -87,6 +90,7 @@ pub enum Action {
     Quality(u32, Quality),
     FrameRate(u32, FrameRate),
     PictureMode(u32, PictureMode),
+    Resolution(u32, Resolution),
     Switch(u32, u8),
 }
 
@@ -118,6 +122,10 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
         "pictureMode" => Action::PictureMode(
             id,
             serde_json::from_value(serde_json::Value::String(value)).context("不支持的画面模式")?,
+        ),
+        "resolution" => Action::Resolution(
+            id,
+            serde_json::from_value(serde_json::Value::String(value)).context("不支持的分辨率")?,
         ),
         "switchDisplay" => Action::Switch(id, value.parse()?),
         _ => bail!("不支持的会话操作"),
@@ -255,6 +263,10 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
             w.send(Msg::FrameRate(i, rate))?;
             m.link.extra.view.frame_rate = rate;
         }
+        Action::Resolution(i, resolution) if viewer(&m, i) && m.link.extra.caps.resolution => {
+            w.send(Msg::Resolution(i, resolution))?;
+            m.link.extra.view.resolution = resolution;
+        }
         Action::PictureMode(i, mode) if viewer(&m, i) && m.link.extra.caps.picture_mode => {
             w.send(Msg::Event(i, InputEvent::Release))?;
             w.send(Msg::PictureMode(i, mode))?;
@@ -273,7 +285,7 @@ mod tests {
         let old: Capabilities =
             serde_json::from_str(r#"{"viewer":true,"desktop":true,"quick_video":true}"#).unwrap();
         assert!(old.quick_video && old.viewer);
-        assert!(!old.frame_rate);
+        assert!(!old.frame_rate && !old.resolution);
         assert!(Capabilities::local(false).frame_rate);
     }
 

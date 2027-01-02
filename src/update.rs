@@ -90,17 +90,20 @@ fn select(releases: Vec<Release>, current: Version) -> Option<Candidate> {
         let version = target.display();
         // Refuse old portable builds, installers for other projects or an optional
         // single-ABI APK. All supported Android ABIs use the universal package.
-        let asset = if cfg!(target_os = "android") {
-            format!("Linkloom-Android-{version}.apk")
+        let assets = if cfg!(target_os = "android") {
+            vec![format!("Linkloom-Android-{version}.apk")]
         } else {
-            format!("AISlope-Setup-{version}-x64.exe")
+            vec![format!("Linkloom-Setup-{version}-x64.exe"), format!("AISlope-Setup-{version}-x64.exe")]
         };
-        let url = format!("{GITHUB}/releases/download/{}/{asset}", r.tag_name);
-        let found = r.assets.into_iter().find(|a| a.name == asset && a.state == "uploaded"
-            && a.id != 0 && (1..=MAX_ARTIFACT).contains(&a.size) && a.browser_download_url == url)?;
-        let digest = found.digest?.strip_prefix("sha256:")?.to_ascii_lowercase();
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        Some((target, Candidate { version, url, asset_id: found.id, length: found.size, sha256: digest }))
+        let candidate = assets.iter().find_map(|name| {
+            let url = format!("{GITHUB}/releases/download/{}/{name}", r.tag_name);
+            let found = r.assets.iter().find(|a| &a.name == name && a.state == "uploaded"
+                && a.id != 0 && (1..=MAX_ARTIFACT).contains(&a.size) && a.browser_download_url == url)?;
+            let digest = found.digest.as_deref()?.strip_prefix("sha256:")?.to_ascii_lowercase();
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            Some(Candidate { version: version.clone(), url, asset_id: found.id, length: found.size, sha256: digest })
+        })?;
+        Some((target, candidate))
     }).max_by_key(|p|p.0).map(|p|p.1)
 }
 
@@ -113,7 +116,7 @@ fn agent(timeout: Duration) -> Agent {
     Agent::config_builder().tls_config(tls).https_only(true).max_redirects(0)
         .max_redirects_will_error(false).http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(6))).timeout_global(Some(timeout))
-        .user_agent(format!("AISlope/{}", VERSION.trim())).build().into()
+        .user_agent(format!("Linkloom/{}", VERSION.trim())).build().into()
 }
 
 pub fn check() -> Result<Option<Candidate>> {
@@ -273,6 +276,18 @@ mod tests {
         assert_eq!(select(vec![stable],current).unwrap().version,"0.7.0");
         assert!(Version::parse("v0.07.0-remote-preview.12").is_none());
         assert!(Version::parse("0.7.0-preview.+12").is_none());
+    }
+
+    #[test]
+    fn prefers_new_installer_name_and_accepts_legacy_bridge() {
+        let tag = "v0.7.0-remote-preview.16";
+        let legacy = "AISlope-Setup-0.7.0-preview.16-x64.exe";
+        let renamed = "Linkloom-Setup-0.7.0-preview.16-x64.exe";
+        let current = Version::parse("0.7.0-preview.15").unwrap();
+        let mut dual = release(tag, legacy, None);
+        dual.assets.extend(release(tag, renamed, None).assets);
+        assert!(select(vec![dual], current).unwrap().url.ends_with(renamed));
+        assert!(select(vec![release(tag, legacy, None)], current).unwrap().url.ends_with(legacy));
     }
 
     #[test]

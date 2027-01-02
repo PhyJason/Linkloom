@@ -550,3 +550,17 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
 .layoutCell.canvasCell.layoutGhost{position:fixed;pointer-events:none}
 .crossPage:has(.layoutCanvas){max-width:860px}
 .gridOptions,.gridOptions>.row{flex-wrap:wrap}
+
+/* Keep connection controls together and leave the video area unobstructed. */
+.deviceCredentials{display:flex;gap:clamp(16px,6vw,72px);flex-wrap:wrap;align-items:start;margin:10px 0 14px}
+.deviceCredentials>div{display:grid;gap:6px;justify-items:start}
+.idLine{display:flex;align-items:center;gap:7px;min-height:32px}
+.idLine b{font-size:clamp(16px,2.6vw,22px);font-variant-numeric:tabular-nums;letter-spacing:.03em}
+.directConnect{display:grid;grid-template-columns:minmax(100px,1fr) minmax(115px,1fr) auto;align-items:center;gap:8px}
+.directConnect input{width:100%;min-width:0}
+.clipStatus{gap:6px;margin-left:auto;font-size:12px}
+.viewerFooter{display:flex;justify-content:flex-end;margin-top:8px}
+#viewer.hideRemoteCursor #cursor{display:none}
+#viewer .viewerLocalActions [aria-pressed=true]{font-weight:700;text-decoration:underline}
+#viewer [inert]{opacity:.56}
+@media(max-width:620px){.directConnect{grid-template-columns:minmax(0,1fr) auto}.directConnect #connectAddress{grid-column:1/-1}}

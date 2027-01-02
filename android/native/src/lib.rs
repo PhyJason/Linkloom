@@ -337,7 +337,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 "请先完成配对"
             );
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "resolution" | "switchDisplay" =>
                     features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "send" => m.command(Cmd::Send)?,
                 "reply" => m.command(Cmd::Reply(a.id, a.ok))?,

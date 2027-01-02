@@ -327,7 +327,7 @@ fn report(m: &crate::model::Model, raw: &str) -> String {
             b.is_ascii_alphanumeric() || b"_. ()-".contains(&b)) {return None;}
         Some(format!("{name}（PID {pid}）"))
     }).collect();
-    let occupied = format!("TCP/UDP 47830 发现其他占用者：{}。若是旧版 AISlope，请从托盘退出旧版；不会自动关闭其他进程。",owners.join("、"));
+    let occupied = format!("TCP/UDP 47830 发现其他占用者：{}。若是旧版 连屿，请从托盘退出旧版；不会自动关闭其他进程。",owners.join("、"));
     if !owners.is_empty() { lines.insert(0,&occupied); }
     lines.push(
         "以上只检查本机。请在另一台电脑也诊断；还需排除访客 Wi-Fi 隔离、地址错误或第三方安全软件。",

@@ -1437,7 +1437,7 @@ fn negotiated_chat_and_file_shelf_preserve_queue_and_require_consent() -> Result
 
 #[test]
 fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
-    use crate::{features::Action, input::{Button, InputEvent}, video::{FrameRate, PictureMode, Quality}, wire::Msg};
+    use crate::{features::Action, input::{Button, InputEvent}, video::{FrameRate, PictureMode, Quality, Resolution}, wire::Msg};
 
     let tmp = tempfile::tempdir()?;
     let expected_displays: Vec<String> = crate::screen::choices()
@@ -1467,12 +1467,16 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
         m.sharing.as_ref().unwrap().id
     };
     cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps5)))?;
+    cmd(&pair.a, Cmd::Extra(Action::Resolution(id, Resolution::R480)))?;
     cmd(&pair.a, Cmd::Extra(Action::Chat("rate-before-approval".into())))?;
     wait(&pair.b, "pre-approval rate barrier", |m| {
         m.link.extra.messages.back().is_some_and(|l| l.text == "rate-before-approval")
     })?;
     assert_eq!(pair.a.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
     assert_eq!(pair.b.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
+    for app in [&pair.a, &pair.b] {
+        assert_eq!(app.lock().unwrap().link.extra.view.resolution, Resolution::Auto);
+    }
     cmd(&pair.b, Cmd::Permit(id, true))?;
     wait(&pair.a, "initial displays and frame", |m| {
         m.frame.is_some()
@@ -1492,10 +1496,12 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
     cmd(&pair.a, Cmd::Extra(Action::PictureMode(id, PictureMode::Stream)))?;
     cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps60)))?;
     cmd(&pair.a, Cmd::Extra(Action::Quality(id, Quality::Sharp)))?;
+    cmd(&pair.a, Cmd::Extra(Action::Resolution(id, Resolution::R1080)))?;
     for app in [&pair.a, &pair.b] {
         wait(app, "quality changed to Sharp", |m| {
             m.link.extra.view.quality == Quality::Sharp && m.link.extra.view.frame_rate == FrameRate::Fps60
                 && m.link.extra.view.picture_mode == PictureMode::Stream
+                && m.link.extra.view.resolution == Resolution::R1080
         })?;
     }
 
@@ -1533,6 +1539,7 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
         let m = pair.b.lock().unwrap();
         assert_eq!(m.link.extra.view.requested, expected_displays[1]);
         assert_eq!(m.link.extra.view.frame_rate, FrameRate::Auto);
+        assert_eq!(m.link.extra.view.resolution, Resolution::Auto);
         m.sharing.as_ref().unwrap().id
     };
     assert_ne!(new_id, id);

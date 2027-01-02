@@ -112,7 +112,7 @@ final class AppUpdate {
         }
         if(!activity.getPackageManager().canRequestPackageInstalls()){
             new AlertDialog.Builder(activity).setTitle("允许安装更新")
-                .setMessage("请在 Android 设置中允许 AISlope 安装此更新，再返回应用。")
+                .setMessage("请在 Android 设置中允许 连屿 安装此更新，再返回应用。")
                 .setNegativeButton("稍后",null).setPositiveButton("去设置",(d,w)->{
                     try{
                         requestedPermission=true;

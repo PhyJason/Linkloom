@@ -275,6 +275,17 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
         "remove" | "clear" => {
             edit_queue(&mut app.lock().unwrap(), a.op == "clear", a.id)?;
         }
+        "manualMd" => {
+            let exe = std::env::current_exe()?;
+            let path = exe.with_file_name("README.md");
+            if path.is_file() {
+                Command::new("notepad.exe").arg(path).spawn()?;
+            } else {
+                Command::new("explorer.exe")
+                    .arg("https://github.com/PhyJason/Linkloom/blob/feature/device-book-0.7/README.md")
+                    .spawn()?;
+            }
+        }
         "open" => {
             let dir = app.lock().unwrap().config.dir.clone();
             fs::create_dir_all(&dir).context("接收文件夹不可用")?;
@@ -351,7 +362,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             let m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "resolution" | "switchDisplay" =>
                     crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "quit" => {
                     m.link.cancel.store(true, Ordering::Release);
@@ -717,6 +728,7 @@ fn native_ui_smoke() -> Result<()> {
             frame_rate: true,
             extended_frame_rate: true,
             picture_mode: true,
+            resolution: true,
             latency_probe: true,
         };
         m.link.extra.published = 1;
@@ -743,6 +755,7 @@ fn native_ui_smoke() -> Result<()> {
             quality: crate::video::Quality::Balanced,
             frame_rate: crate::video::FrameRate::Auto,
             picture_mode: crate::video::PictureMode::Snapshot,
+            resolution: crate::video::Resolution::Auto,
             displays: vec!["Display 1".into(), "Display 2".into()],
             current: 0,
             requested: String::new(),
@@ -763,7 +776,9 @@ fn native_ui_smoke() -> Result<()> {
                         window.addEventListener('unhandledrejection', e => window.__smokeErrors.push(String(e.reason)));
                         try {{
                             window.sync({initial_state});
-                            if (!document.querySelector('.connectionList') || document.querySelector('.layoutGrid')) {{
+                            if (!document.querySelector('.connectionList') || !document.querySelector('#directConnect')
+                                || !document.querySelector('#connectPassword[type=password]') || document.querySelector('.layoutGrid')
+                                || document.title !== '连屿') {{
                                 throw new Error('expected connection page on launch');
                             }}
                             go('keys');
@@ -794,12 +809,21 @@ fn native_ui_smoke() -> Result<()> {
                                     const quality = document.querySelector('#viewerQuality .qualityGroup');
                                     const fps = document.querySelector('#remoteFps');
                                     const display = document.querySelector('#remoteDisplay');
+                                    const resolution = document.querySelector('#remoteResolution');
                                     const direct = document.querySelector('#directText');
                                     const directRow = document.querySelector('#viewerDirect');
                                     if (!viewer || !quality || !fps || fps.value!=='auto' || fps.options.length!==8
-                                        || !display || !direct || !directRow || directRow.hidden) {{
+                                        || !display || !direct || !directRow || directRow.hidden
+                                        || !resolution || resolution.value !== 'auto' || resolution.options.length !== 4) {{
                                         throw new Error('missing live remote viewer controls');
                                     }}
+                                    act('viewOnly');
+                                    if (!viewer.classList.contains('viewOnly') || !directRow.hasAttribute('inert')) {{
+                                        throw new Error('watch only did not disable direct input');
+                                    }}
+                                    act('viewOnly');act('viewCursor');
+                                    if (!viewer.classList.contains('hideRemoteCursor')) throw new Error('cursor toggle failed');
+                                    act('viewCursor');
                                     await window.frame(1,1);
                                     for (let attempt=0; !viewer.classList.contains('loaded') && attempt<50; attempt++) {{
                                         await new Promise(resolve=>setTimeout(resolve,40));
@@ -887,7 +911,7 @@ fn resize(app: &Shared, window: &Window, full: &mut Option<MainBounds>, mini: bo
         window.set_inner_size(LogicalSize::new(340., 138.));
         window.set_resizable(false);
         window.set_always_on_top(true);
-        window.set_title("AISlope · 小组件");
+        window.set_title("连屿 · 小组件");
         if let Some(mon) = window.current_monitor() {
             let start = mon.position();
             let size = mon.size();
@@ -906,7 +930,7 @@ fn resize(app: &Shared, window: &Window, full: &mut Option<MainBounds>, mini: bo
         if old.maximized {
             window.set_maximized(true);
         }
-        window.set_title("AISlope");
+        window.set_title("连屿");
     }
     app.lock().unwrap().mini = mini;
 }
@@ -923,7 +947,7 @@ pub fn run() -> Result<()> {
     let start_hidden = std::env::args_os().skip(1).any(|arg| arg == "--tray");
     let window = WindowBuilder::new()
         .with_visible(!start_hidden)
-        .with_title("AISlope")
+        .with_title("连屿")
         .with_inner_size(LogicalSize::new(1120., 746.))
         .with_min_inner_size(LogicalSize::new(820., 580.))
         .with_window_icon(Icon::from_resource(1, None).ok())
@@ -1083,7 +1107,7 @@ pub fn run() -> Result<()> {
                                         let app = app.clone();
                                         let proxy = updater.clone();
                                         thread::spawn(move || {
-                                            let path = data_dir().join("updates").join("AISlope-Setup-x64.exe");
+                                            let path = data_dir().join("updates").join("Linkloom-Setup-x64.exe");
                                             match crate::update::download(&candidate, &path) {
                                                 Ok(()) => { let _ = proxy.send_event(Ui::UpdateReady(path)); }
                                                 Err(_) => {

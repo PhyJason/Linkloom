@@ -716,6 +716,19 @@ pub(crate) fn run_session(
                     Msg::Quality(..) if negotiated=>{},
                     Msg::FrameRate(id,rate) if negotiated=> kvm.set_frame_rate(app,id,rate),
                     #[cfg(windows)]
+                    Msg::Resolution(id, resolution) if negotiated=>{
+                        if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
+                            let mut m = app.lock().unwrap();
+                            if m.link.extra.caps.resolution && !m.stopped
+                                && m.sharing.as_ref().is_some_and(|s| s.id == id && s.side == "view" && s.phase == "receiving")
+                            {
+                                sender.set_resolution(resolution);
+                                m.link.extra.view.resolution = resolution;
+                            }
+                        }
+                    }
+                    Msg::Resolution(..) if negotiated=>{},
+                    #[cfg(windows)]
                     Msg::PictureMode(id,mode) if negotiated=>{
                         if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
                             let mut m = app.lock().unwrap();

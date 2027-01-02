@@ -330,7 +330,7 @@ public final class MainActivity extends Activity {
         top=row(root,0);
         top.setPadding(dp(12),dp(11),dp(16),dp(8));
         top.addView(new IslandArt(this,IslandArt.BRAND,palette),lp(dp(47),dp(34)));
-        TextView brand=title("AISlope",18,INK,true);
+        TextView brand=title("连屿",18,INK,true);
         brand.setSingleLine();brand.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(brand,new LinearLayout.LayoutParams(0,WRAP,1));
         appearance=title("外观",14,SEA,true);
@@ -581,28 +581,27 @@ public final class MainActivity extends Activity {
         banner.addView(hero,new LinearLayout.LayoutParams(0,WRAP,1));
         local=label(hero,"本机",13,SEA,0);
         heroTitle=label(hero,"连屿",20,INK,6);
-        heroNote=line(hero,"Tailscale · ZeroTier · 局域网",5);
+        heroNote=line(hero,"",5);
         deviceId=label(hero,"",13,SEA,5);
         deviceId.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
         deviceId.setTextIsSelectable(true);
-        banner.addView(new IslandArt(this,IslandArt.PAIR,palette),lp(dp(105),dp(96)));
         warnings=label(p,"",13,palette.dark?0xffffaaa2:RED,10);
 
         LinearLayout manual=card(p);
-        heading(manual,"直连电脑");
-        nicList=stack(false);add(manual,nicList,6);
+        heading(manual,"连接设备");
+        nicList=stack(false);add(hero,nicList,6);
         address=line(manual,"",4);address.setTextIsSelectable(true);show(address,false);
         android.content.SharedPreferences prefs=getSharedPreferences("profile",MODE_PRIVATE);
-        ip=field(manual,"Tailscale / ZeroTier / 局域网 IP",false);
+        ip=field(manual,"对方 IP",false);
         ip.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
         ip.setText(prefs.getString("lastIp",""));
-        dialPassword=field(manual,"连接密码（留空由对方确认）",false);
-        dialPassword.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        dialPassword=field(manual,"连接密码（可选）",false);
+        dialPassword.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String savedPassword=prefs.getString("dialPassword","");
         dialPassword.setText("admin".equalsIgnoreCase(savedPassword.trim())?"":savedPassword);
         dialPassword.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
         dialPassword.setOnEditorActionListener((v,action,event)->{dial(ip.getText().toString());return true;});
-        action(manual,"连接电脑",true,()->dial(ip.getText().toString()));
+        action(manual,"连接",true,()->dial(ip.getText().toString()));
 
         LinearLayout status=card(p);
         connectedActions=heading(status,"附近的设备");
@@ -1366,6 +1365,24 @@ public final class MainActivity extends Activity {
                         }).setNegativeButton("关闭",null),same);
         if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
     }
+    private static final String[] RESOLUTIONS={"auto","480","720","1080"};
+    private static final String[] RESOLUTION_LABELS={"自动","480p","720p","1080p"};
+    private int resolutionIndex(){
+        String value=obj(extra(),"view").optString("resolution","auto");
+        for(int i=0;i<RESOLUTIONS.length;i++)if(RESOLUTIONS[i].equals(value))return i;
+        return 0;
+    }
+    private void chooseResolution(){
+        final long session=controlId,connection=seenSid;
+        BooleanSupplier same=()->seenSid==connection&&videoSession(session)&&supports("desktop")&&supports("resolution");
+        if(!same.getAsBoolean())return;
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("发送分辨率")
+                .setSingleChoiceItems(RESOLUTION_LABELS,resolutionIndex(),(d,i)->{
+                    d.dismiss();
+                    if(i>=0&&i<RESOLUTIONS.length&&same.getAsBoolean())emit("resolution",session,RESOLUTIONS[i],false);
+                }).setNegativeButton("关闭",null),same);
+        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+    }
     private void choosePictureMode(){
         final long session=controlId,connection=seenSid;
         if(!videoSession(session)||!supports("picture_mode"))return;
@@ -1398,6 +1415,9 @@ public final class MainActivity extends Activity {
         }
         if(supports("desktop")){
             labels.add("画质");actions.add(this::chooseQuality);
+            if(supports("resolution")){
+                labels.add("分辨率 · "+RESOLUTION_LABELS[resolutionIndex()]);actions.add(this::chooseResolution);
+            }
             if(arr(obj(extra(),"view"),"displays").length()>1){
                 labels.add("切换远程屏幕");actions.add(this::chooseDisplay);
             }
@@ -1646,7 +1666,7 @@ public final class MainActivity extends Activity {
         lesson(p,IslandArt.PAIR,"04  自建中继",
                 "跨网无法直连时使用中继地址、密钥与 9 位设备 ID。");
         action(p,"添加桌面小组件",true,()->BridgeService.pin(this));
-        line(p,"AISlope",14).setGravity(Gravity.CENTER);
+        line(p,"连屿",14).setGravity(Gravity.CENTER);
     }
     private void refresh(){
         try{
@@ -1728,13 +1748,14 @@ public final class MainActivity extends Activity {
                 "awaitApproval".equals(phase())?"等待对方授权":"approve".equals(phase())?"收到连接请求":
                 "中继".equals(link.optString("route"))?"连接中继":"连接中");
         set(heroNote,ready?(link.optString("route")+(link.optBoolean("trusted")?" · 全部权限":link.optBoolean("encrypted")?" · 已加密":"")):
-                idle?"Tailscale · ZeroTier · 局域网":link.optString("addr")+
+                idle?"":link.optString("addr")+
                 ("awaitApproval".equals(phase())?" · 验证码 "+link.optString("code"):""));
         String err=idle?model.optString("last_error"):"";
         if(err.isEmpty())err=model.optString("listen_error");
         if(err.isEmpty())err=model.optString("discovery_error");
         set(warnings,err);show(warnings,!err.isEmpty());
-        set(connectedActions,idle?"附近的设备":ready?"已连接":"连接中");
+        show(heroNote,!idle);
+        set(connectedActions,idle?"附近设备":ready?"已连接":"连接中");
         show(deviceAction,!idle);set(deviceAction,ready?"断开连接":"取消连接");
         JSONArray nics=arr(model,"nics");
         String nk=nics.toString();

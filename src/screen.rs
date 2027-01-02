@@ -24,7 +24,7 @@ use windows_sys::{
 };
 use zeroize::Zeroizing;
 
-use crate::video::{Frame, Quality, MAX_FRAME};
+use crate::video::{Frame, Quality, Resolution, MAX_FRAME};
 
 fn named(handle: HANDLE, expected: &str) -> bool {
     let mut name = [0u16; 64];
@@ -490,7 +490,12 @@ impl EncodeCache {
 
     /// Capture exactly one frame. An error ends this share; do not request
     /// elevation or retry against any other desktop.
+    #[cfg(test)]
     pub fn capture(&mut self, target: &Target, quality: Quality) -> Result<Frame> {
+        self.capture_at(target, quality, Resolution::Auto)
+    }
+
+    pub fn capture_at(&mut self, target: &Target, quality: Quality, resolution: Resolution) -> Result<Frame> {
         // Even a static frame can need a different JPEG at the same size.
         if self.quality != quality {
             *self = Self {
@@ -498,11 +503,11 @@ impl EncodeCache {
                 ..Default::default()
             };
         }
-        capture_frame(self, target)
+        capture_frame(self, target, resolution)
     }
 }
 
-fn capture_frame(cache: &mut EncodeCache, target: &Target) -> Result<Frame> {
+fn capture_frame(cache: &mut EncodeCache, target: &Target, resolution: Resolution) -> Result<Frame> {
     // Session integration tests must never sample the user's actual desktop.
     if cfg!(test) {
         return Ok(Frame {
@@ -526,7 +531,7 @@ fn capture_frame(cache: &mut EncodeCache, target: &Target) -> Result<Frame> {
     ensure!(!surface.memory.is_null(), "无法创建设备上下文");
     let (width, height) = fit(
         (source.width, source.height),
-        cache.quality.profile().max_size,
+        resolution.bounds(cache.quality, source.height > source.width),
     );
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -593,6 +598,17 @@ fn capture_frame(cache: &mut EncodeCache, target: &Target) -> Result<Frame> {
     target.validate()?;
     let (x, y) = source.cursor(cursor);
     Ok(Frame { jpeg, x, y })
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_resolution_bounds_preserve_aspect_ratio_without_upscaling() {
+    let quality = Quality::Saver;
+    assert_eq!(fit((3840, 2160), Resolution::R1080.bounds(quality, false)), (1920, 1080));
+    assert_eq!(fit((1440, 2560), Resolution::R720.bounds(quality, true)), (720, 1280));
+    assert_eq!(fit((600, 400), Resolution::R720.bounds(quality, false)), (600, 400));
+    assert_eq!(fit((1280, 1024), Resolution::R480.bounds(quality, false)), (600, 480));
+    assert_eq!(fit((3840, 2400), Resolution::Auto.bounds(quality, false)), (960, 600));
 }
 
 #[cfg(test)]

@@ -25,7 +25,14 @@ try {
     if($LASTEXITCODE -ne 0){throw 'Windows release build failed.'}
     & $nsis /INPUTCHARSET UTF8 "/DVERSION=$version" "/DFILE_VERSION=$fileVersion" installer.nsi
     if($LASTEXITCODE -ne 0){throw 'NSIS failed to build the Windows installer.'}
-    $assets=@("dist\AISlope-Setup-$version-x64.exe")
+    $assets=@("dist\Linkloom-Setup-$version-x64.exe")
+    # Preview 15 only recognizes the old asset name. One transition release
+    # includes an identical binary so built-in updates keep working.
+    if($version -eq '0.7.0-preview.16'){
+        $legacy="dist\AISlope-Setup-$version-x64.exe"
+        Copy-Item -LiteralPath $assets[0] -Destination $legacy -Force
+        $assets+=@($legacy)
+    }
     if(!$WindowsOnly){
         $android=@{Version=$base}
         if($round){$android.Preview=$true;$android.PreviewRound=$round}
@@ -38,7 +45,7 @@ try {
         $path=Get-Item -LiteralPath $_
         $hash=Get-FileHash -LiteralPath $path.FullName -Algorithm SHA256
         '{0}  {1}' -f $hash.Hash.ToLowerInvariant(),$path.Name
-    } | Set-Content -LiteralPath "dist\SHA256SUMS-AISlope-$version.txt" -Encoding ASCII
+    } | Set-Content -LiteralPath "dist\SHA256SUMS-Linkloom-$version.txt" -Encoding ASCII
     Get-Item -LiteralPath $assets
 } finally {
     $env:RUSTUP_HOME=$prior

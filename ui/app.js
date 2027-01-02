@@ -39,7 +39,7 @@ const sum=items=>sizes(items.reduce((n,f)=>n+f.size,0));
 paths.connectPage=paths.link;
 const titles={connectPage:'连接',files:'文件互传',keys:'鼠标跨屏',remote:'远程桌面',book:'设备簿',history:'传输记录',settings:'设置',guide:'使用教程'};
 let m,tab='connectPage',panel='',side='right',lastNote=0,timer,dialogKey='',beforeGuide='files';
-let networkTarget=null,lastDirect=null;
+let networkTarget=null,lastDirect=null,addressDraft='';
 const navigation=['connectPage','keys','files','remote','book','history'];
 let bookDraft,bookPreset,bookSearch='',bookGroup='';
 let chatDraft='',directDraft='',lastSid=-1,lastChatSig='';
@@ -47,6 +47,7 @@ const chatBad=/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/;
 const unicodeBad=/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const utf8Len=s=>new TextEncoder().encode(s).length;
 const qualities=[['saver','省流'],['balanced','均衡'],['sharp','清晰']];
+const resolutions=[['auto','自动'],['480','480p'],['720','720p'],['1080','1080p']];
 const frameRates=[['auto','自动'],['5','5 fps'],['10','10 fps'],['15','15 fps'],['24','24 fps'],['30','30 fps'],['45','45 fps'],['60','60 fps']];
 const supportedRates=caps=>caps.extended_frame_rate?frameRates:frameRates.slice(0,4);
 const snapshotMode=()=>m?.sharing?.side==='view'&&m.link.extra?.caps?.picture_mode&&m.link.extra.view?.picture_mode!=='stream';
@@ -207,30 +208,6 @@ function nicChips(){
  if(!list.length)return '<div class="nicBar"><small class="muted">暂无可用 IPv4</small></div>';
  return `<div class="nicBar">${list.map(n=>`<button class="nicChip" data-op="copyAddr" data-id="${esc(n.ip)}" title="点击复制 ${esc(n.ip)}"><span>${esc(n.route)}</span><b>${esc(n.ip)}</b>${i('copy')}</button>`).join('')}</div>`
 }
-function hero(){
- const l=m.link,visible=m.config.visible,n=m.peers.length,p=m.peers[0];
- let tag='监听中 · 47830',title=m.config.name,desc='',act='',mode='wait';
- if(l.phase==='ready'){
-   tag=l.route+(l.trusted?' · 全部权限':l.encrypted?' · 已加密':'');title=l.peer;
-   desc=`${esc(l.addr)} · ${l.mobile?'安卓手机':'电脑'}`;
-   act=btn('quit','断开连接','link','white');mode='';
- }else if(l.phase){
-   tag=l.route;title=l.phase==='approve'?'收到连接请求':l.phase==='awaitApproval'?'等待对方授权':l.phase==='verify'?'核对验证码':l.phase==='accountCheck'?'验证同账号…':l.route==='中继'?'连接中继中':'连接中…';
-   desc=esc(l.addr+(l.phase==='awaitApproval'?' · 验证码 '+l.code:''));act=btn('quit','取消连接','','white');
- }else if(!visible){
-   tag='已暂停';title=m.config.name;desc=nicChips();
-   act=btn('show','开启监听','wifi','primary')+btn('manual','手动连接','','white')+btn('hostPassword','连接密码','lock','white');mode='off';
- }else{
-   tag=n?'发现 '+n+' 台设备':'监听中 · 47830';
-   title=n===1?p.name:m.config.name;
-   desc=nicChips();
-   act=(n===1?btn('direct','连接 '+p.name,'link','primary',p.ip):n>1?btn('near','附近设备','pc','primary'):'')
-     +btn('manual','手动连接','plus',n?'white':'primary')
-     +btn('hostPassword','密码：'+(m.config.password?'已设':'未设'),'lock','white');
-   mode=n?'':'wait';
- }
- return `<div class="hub"><div class="hero"><div class="intro"><div class="tag ${mode}"><span class="dot"></span>${esc(tag)}</div><h2>${text(title)}</h2>${l.phase?`<p class="ell selectable">${desc}</p>`:desc}<div class="buttons">${act}</div></div><div class="art">${art}</div></div>${quickActions()}</div>`
-}
 const items=(arr,editable=false,disabled=false)=>`<div class="list">${arr.map((f,k)=>`<div class="row item"><span class="square">${i('file')}</span><div class="grow"><b>${text(f.name)}</b><small>${sizes(f.size)}</small></div>${editable?btn('remove','','close','icon',k,disabled):''}</div>`).join('')}</div>`;
 function progress(j,id,label){
  return `<div class="task" id="${id}"><div class="space"><b data-pct></b><small data-rate></small></div><div class="progress" role="progressbar" aria-label="${label}" aria-valuenow="0"><div></div></div><div class="space"><small data-bytes></small>${btn('cancel','取消','','text',j.id)}</div></div>`
@@ -283,14 +260,6 @@ function shareTitle(s){
    armed:'等待跨屏 · 移到'+gate(sideOf(s)),
    sending:'正在控制对方电脑', receiving:mobile?'手机正在控制本机':'对方正在控制本机'
  })[s.phase]||'键鼠共享中'
-}
-function quickActions(){
- const mobile=m.link.mobile,s=m.sharing;
- const detail=s?shareTitle(s):mobile?'从手机发起触控请求':'选择屏幕方位，移到边缘切换';
- return `<div class="quick">
-   <div class="row ${m.clip?.enabled?'enabled':''}"><span class="square">${i('clip')}</span><div class="grow"><b>共享剪贴板</b>${text(clipLabel(),'fine muted')}</div>${clipToggle()}</div>
-   <button class="row" data-op="keys"><span class="square blue">${i(mobile?'phone':'edge')}</span><span class="grow"><b>${mobile?'手机触控':'鼠标跨屏'}</b>${text(detail,'fine muted')}</span>${i('arrow')}</button>
- </div>`
 }
 function filePage(){
  const out=m.outgoing,q=out?.items||m.queue,r=m.incoming,has=!!q.length,last=lastReceived();
@@ -539,12 +508,29 @@ document.addEventListener('wheel',e=>{
 },{passive:false});
 window.addEventListener('blur',()=>{if(gridDrag||canvasPan){canvasPan=null;finishGridDrag();render()}});
 function connectPage(){
- const peers=m.peers||[];
- return `<div class="rows"><section class="sheet connectionList">
- ${rowTitle('附近设备','wifi',btn('repairDirect','快速修复','tools','primary tiny',0,!!m.link.phase))}
- ${peers.length?peers.map(p=>`<div class="row deviceLine"><span class="square">${i('pc')}</span><div class="grow"><b>${esc(p.name)}</b><small>${esc(p.route+' · '+p.ip)}</small></div>${btn('direct','连接','link','white tiny',p.ip,!!m.link.phase)}</div>`).join(''):`<p class="fine muted">暂未发现设备。请在另一台电脑打开 AISlope，再用它的 IPv4 手动连接。</p>`}
- <div class="buttons">${btn('manual','手动输入 IP','link','white',0,!!m.link.phase)}${btn('relay','自建中继','relay','white',0,!!m.link.phase)}</div>
- </section>${ready()&&m.link.trusted?`<section class="sheet inlineDrop" data-send-drop="true">${rowTitle('拖文件到这里，发送给 '+m.link.peer,'send')}<small class="fine muted">从资源管理器拖入。对方在接收目录里收到副本。</small></section>`:''}</div>`
+ const l=m.link,peers=m.peers||[],connected=ready(),locked=!!l.phase,visible=m.config.visible;
+ const name=connected?l.peer:({approve:'收到连接请求',awaitApproval:'等待授权',verify:'核对验证码',accountCheck:'验证账号'})[l.phase]||'连接中…';
+ const detail=connected?[l.route,l.encrypted?'已加密':'',l.round_trip_ms!=null?l.round_trip_ms+' ms':''].filter(Boolean).join(' · '):l.addr;
+ return `<div class="rows connectDashboard">
+ <section class="sheet localDevice">
+ ${rowTitle('本机','pc',btn(visible?'hide':'show',visible?'在线':'离线',visible?'check':'wifi','white tiny',0,locked))}
+ <div class="deviceCredentials">
+ <div><small>设备 ID</small><span class="idLine"><b id="myId" class="selectable">${m.device_id?esc(spaced(m.device_id)):'—'}</b>${m.device_id?btn('copyId','复制 ID','copy','icon labelOff'):''}</span></div>
+ <div><small>连接密码</small>${btn('hostPassword',m.config.password?'已设置':'未设置','lock','white tiny',0,locked)}</div>
+ </div>${nicChips()}
+ </section>
+ <section class="sheet">
+ ${rowTitle('连接设备','link',locked?'':btn('relay','中继','relay','white tiny'))}
+ ${locked?`<div class="row deviceLine"><span class="square">${i(l.mobile?'phone':'pc')}</span><div class="grow">${text(name)}<small>${esc(detail)}</small></div>${btn('quit',connected?'断开':'取消','','white tiny')}</div>
+ ${connected?`<div class="buttons">${btn('remote',l.mobile?'查看手机':'远程桌面','remote','primary')}${btn('files','文件','files','white')}${l.mobile?'':btn('keys','鼠标跨屏','keys','white')}<span class="row clipStatus" title="${esc(clipLabel())}">剪贴板 ${clipToggle()}</span></div>`:''}`:
+ `<form id="directConnect" class="directConnect"><input id="connectAddress" aria-label="对方 IP" placeholder="对方 IP" value="${esc(addressDraft)}" maxlength="128" autocomplete="off" spellcheck="false"><input id="connectPassword" aria-label="连接密码（可选）" placeholder="连接密码（可选）" type="password" maxlength="64" autocomplete="off" value="${esc(dialPassword)}"><button type="submit" class="primary">连接</button></form>`}
+ </section>
+ <section class="sheet connectionList">
+ ${rowTitle('附近设备','wifi',btn('repairDirect','快速修复','tools','white tiny',0,locked))}
+ ${peers.length?peers.map(p=>`<div class="row deviceLine"><span class="square">${i('pc')}</span><div class="grow"><b>${esc(p.name)}</b><small>${esc(p.route+' · '+p.ip)}</small></div>${btn('direct','连接','link','white tiny',p.ip,locked)}</div>`).join(''):`<p class="fine muted">未发现设备</p>`}
+ </section>
+ ${connected&&l.trusted?`<section class="sheet inlineDrop" data-send-drop="true">${rowTitle('拖入文件发送给 '+esc(l.peer),'send')}</section>`:''}
+ </div>`
 }
 function sendDropAt(x,y,sid){
  if(!m||m.sid!==sid||!ready()||!m.link.trusted||dialogKey||m.mini)return false;
@@ -583,6 +569,9 @@ function syncViewerControls(k){
    select.value=rate;
  }
  if(k.side!=='view')return;
+ put('viewerResolution',caps.desktop&&caps.resolution?`<label class="ratePicker"><span>分辨率</span><select id="remoteResolution" aria-label="发送分辨率">${resolutions.map(([value,label])=>`<option value="${value}">${label}</option>`).join('')}</select></label>`:'');
+ const res=$('remoteResolution'),applied=view.resolution||'auto';
+ if(res&&res.dataset.applied!==applied){res.dataset.applied=applied;res.value=applied}
  const quality=view.quality||'balanced';
  const qualityHtml=caps.desktop?`<div class="qualityGroup" role="group" aria-label="画质模式">${qualities.map(([q,label])=>`<button data-op="quality" data-id="${q}" class="${quality===q?'on':''}" aria-pressed="${quality===q}" title="画质：${label}">${label}</button>`).join('')}</div>`:'';
  if($('viewerQuality'))put('viewerQuality',qualityHtml);
@@ -599,11 +588,11 @@ function syncViewerControls(k){
 function remotePage(){
  const k=m.sharing,l=m.link,phone=k?.side==='phone',caps=l.extra?.caps||{};
  if(live(k))return `<section class="remote" id="viewer" data-session="${m.sid}-${k.id}">
- <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div><div id="viewerMode"></div><div id="viewerRate"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
+ <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div><div id="viewerMode"></div><div id="viewerRate"></div><div id="viewerResolution"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
  <div class="viewport"><p>等待对方共享画面…</p><div class="frameStage"><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div></div>
  <div id="viewerStats" class="viewerStats" aria-label="接收统计" title="往返延迟为应用会话探测，不等于画面延迟。JPEG 负载不含协议开销。" hidden></div>
- <div class="row remoteHint">${i(phone?'phone':'keys')}<span class="grow">${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'截图模式只发送点按；流式模式支持移动和拖动。移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span><div class="viewerLocalActions" role="group" aria-label="本地观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false" title="按原始像素显示，超出窗口可用滚动条查看">1:1</button>${phone?'':'<button class="white tiny" data-op="viewTools" aria-pressed="false">收起工具</button>'}<button class="white tiny" data-op="viewStats" aria-pressed="false">接收统计</button></div></div></section>`;
+ <div class="viewerFooter"><div class="viewerLocalActions" role="group" aria-label="观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false">1:1</button>${(!phone||k.touch)?'<button class="white tiny" data-op="viewOnly" aria-pressed="false">仅观看</button>':''}${phone?'':'<button class="white tiny" data-op="viewCursor" aria-pressed="false">隐藏光标</button><button class="white tiny" data-op="viewTools" aria-pressed="true">工具</button>'}<button class="white tiny" data-op="viewStats" aria-pressed="false">统计</button></div></div></section>`;
  const ask=remotePending(k)&&k.phase==='asking',receiving=k?.side==='view'&&k.phase==='receiving';
  const main=ask?btn('stop','取消请求','stop','white',k.id):receiving?btn('stop','停止共享','stop','danger',k.id):!ready()?btn('connect','连接设备','link','primary',0,!!l.phase):btn('viewRequest',l.mobile?'查看手机':'开始远控',l.mobile?'phone':'remote','primary',0,!!k);
  const title=ask?'正在打开…':receiving?'共享中':ready()?l.peer:'远程桌面';
@@ -643,10 +632,11 @@ function paintViewerStats(now=performance.now()){
    :route+' · 等待有效画面';
 }
 const pointQueue=[];
-const focusLive=()=>live(m?.sharing)&&!screenSwap&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
-const viewerReady=()=>!screenSwap&&!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
+const viewingOnly=()=>$('viewer')?.classList.contains('viewOnly');
+const focusLive=()=>!viewingOnly()&&live(m?.sharing)&&!screenSwap&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
+const viewerReady=()=>!viewingOnly()&&!screenSwap&&!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
 function inputMsg(event){
- if(!leaving&&live(m?.sharing)&&m.sharing.side==='view')send('viewInput',{id:m.sharing.id,value:JSON.stringify(event)})
+ if(!leaving&&(!viewingOnly()||event==='release')&&live(m?.sharing)&&m.sharing.side==='view')send('viewInput',{id:m.sharing.id,value:JSON.stringify(event)})
 }
 function finishFrame(load){
  if(!load||frameLoad!==load)return;
@@ -928,7 +918,7 @@ function settings(){
  ${line('接收文件夹',c.dir,btn('open','打开','folder','white')+btn('dir','更改','','white',0,!!m.incoming))}
  ${line('小组件','收起至桌面悬浮窗',btn('mini','收起','mini','white'))}
  </section><section class="sheet">
- ${line('AISlope '+(m.update?.current||''),m.update?.next?'发现 '+m.update.next.version+' · '+m.update.status:m.update?.status||'从 GitHub 检查更新',
+ ${line('连屿 '+(m.update?.current||''),m.update?.next?'发现 '+m.update.next.version+' · '+m.update.status:m.update?.status||'从 GitHub 检查更新',
      btn('updateCheck','检查更新','link','white',0,!!m.update?.busy)
      +(m.update?.next?btn('updateInstall','下载并安装','recv','primary',0,!!m.update.busy||locked||m.packing):''))}
  </section>`;
@@ -1070,10 +1060,10 @@ function render(){
  $('nav').style.setProperty('--nav-index',navigation.indexOf(tab));
  $('nav').classList.toggle('hasSelection',!!$('nav').querySelector('.on'));
  put('sideSettings',btn('appearance','主题与动效','palette',tab==='settings'&&section==='look'?'on':'')+btn('settings','设置','settings',tab==='settings'&&section!=='look'?'on':''));
- put('deviceId',m.device_id?`<div class="myId"><span class="space">本机 ID ${btn('copyId','复制 ID','copy','icon labelOff')}</span><span id="myId" class="selectable">${esc(spaced(m.device_id))}</span></div>`:'');
+ put('deviceId',tab!=='connectPage'&&m.device_id?`<div class="myId"><span class="space">本机 ID ${btn('copyId','复制 ID','copy','icon labelOff')}</span><span id="myId" class="selectable">${esc(spaced(m.device_id))}</span></div>`:'');
  put('self',`<button data-op="settings"><span class="square">${i('pc')}</span><div class="grow">${text(m.config.name)}<small class="selectable">${esc(m.nics[0]?.ip||'本机')}</small></div></button>`);
  const helper=tab==='guide'?btn('back','返回','back','text'):'';
- const toolbar=tab==='keys'?(ready()?btn('quit','断开','link','white'):btn('connect','连接设备','link','white',0,!!m.link.phase)):(!m.link.phase?btn('relay','自建中继','relay','text'):'');
+ const toolbar=tab==='keys'?(ready()?btn('quit','断开','link','white'):btn('connect','连接设备','link','white',0,!!m.link.phase)):(tab==='connectPage'?btn('manualMd','手册','guide','text'):'');
  put('header',`<h1>${titles[tab]}</h1><div class="buttons">${toolbar}${helper}</div>`);
  const warn=m.listen_error||m.discovery_error;
  const k=m.sharing;
@@ -1081,9 +1071,9 @@ function render(){
  const bar=k&&k.phase!=='offer'&&!live(k)?`<div class="activebar space ${broadcasting?'broadcasting':''}"><span>${i(k.side==='view'?'remote':'keys')}　${shareTitle(k)}${broadcasting?' · '+esc(m.link.peer):''}${k.phase==='receiving'?' · Esc 停止':''}</span>${btn('stop','停止','stop','white tiny',k.id)}</div>`:'';
  const lease=m.unattended_seconds?`<div class="activebar space broadcasting"><span>${i('lock')}　临时无人值守 · ${esc(m.link.peer)} · 剩余约 ${Math.ceil(m.unattended_seconds/60)} 分钟</span>${btn('unattendedOff','立即撤销','stop','white tiny')}</div>`:'';
  put('control',bar+lease);
- put('hero',tab==='keys'?'':(warn?`<div class="alert">${esc(warn)}</div>`:'')+connectionFailure()+(tab==='connectPage'?hero():''));
+ put('hero',tab==='keys'?'':(warn?`<div class="alert">${esc(warn)}</div>`:'')+connectionFailure());
  const activeEl=document.activeElement;
- const keepFocus=activeEl&&['chatInput','directText','bookSearch','bookGroup'].includes(activeEl.id)?{id:activeEl.id,start:activeEl.selectionStart,end:activeEl.selectionEnd,dir:activeEl.selectionDirection}:null;
+ const keepFocus=activeEl&&['chatInput','directText','bookSearch','bookGroup','connectAddress','connectPassword'].includes(activeEl.id)?{id:activeEl.id,start:activeEl.selectionStart,end:activeEl.selectionEnd,dir:activeEl.selectionDirection}:null;
  const prevChat=$('page').querySelector('.chatList');
  const prevChatTop=prevChat?prevChat.scrollTop:null;
  const prevShelf=$('page').querySelector('.shelfList');
@@ -1375,6 +1365,7 @@ function act(op,id){
     if(panel==='unattendedAsk'&&ready()&&m.link.encrypted&&!m.sharing){send('unattended',{ok:true})}
     panel='';break;
   case 'unattendedOff':send('unattended',{ok:false});panel='';break;
+  case 'manualMd':send('manualMd');return;
   case 'back':return go(beforeGuide);
   case 'toggleClip':if(ready()){if(m.clip?.local)send('clip',{ok:false});else if(m.link.trusted)send('clip',{ok:true});else panel='clipboard'}break;
   case 'allowClip':if(panel==='clipboard'&&ready())send('clip',{ok:true});panel='';break;
@@ -1435,7 +1426,7 @@ function act(op,id){
   case 'stop':if(remotePending(m.sharing))leaveView();else send('stop',{id:+id});break;
   case 'phoneNav':{
    const k=m.sharing;
-   if((id==='back'||id==='home')&&ready()&&tab==='remote'&&!leaving&&!m.mini&&
+   if(!viewingOnly()&&(id==='back'||id==='home')&&ready()&&tab==='remote'&&!leaving&&!m.mini&&
       !dialogKey&&document.hasFocus()&&!document.hidden&&live(k)&&k.side==='phone'&&k.touch&&
       $('viewer')?.classList.contains('loaded')&&$('displayFrame')?.naturalHeight){
       send('phoneNav',{id:k.id,value:id})
@@ -1448,12 +1439,21 @@ function act(op,id){
    b.innerHTML=i(full?'mini':'restore')+(full?'还原画面':'放大画面');b.title=b.ariaLabel=full?'还原画面':'放大画面';
    break
   }
-  case 'viewScale':case 'viewTools':case 'viewStats':{
+  case 'viewScale':case 'viewTools':case 'viewStats':case 'viewOnly':case 'viewCursor':{
    const viewer=$('viewer'),img=$('displayFrame');
    if(!viewer||!img||!live(m?.sharing)||tab!=='remote'||leaving)return;
    const button=viewer.querySelector('[data-op='+op+']');
    if(!button)return;
-   if(op==='viewScale'){
+   if(op==='viewOnly'){
+     img.blur();releaseView();
+     const only=viewer.classList.toggle('viewOnly');
+     $('viewerDirect')?.toggleAttribute('inert',only);
+     viewer.querySelector('.shortcutGroup')?.toggleAttribute('inert',only);
+     viewer.querySelector('.phoneNav')?.toggleAttribute('inert',only);
+     button.setAttribute('aria-pressed',String(only));
+   }else if(op==='viewCursor'){
+     button.setAttribute('aria-pressed',String(viewer.classList.toggle('hideRemoteCursor')));
+   }else if(op==='viewScale'){
      img.blur();
      viewGeometry(img);
      const native=viewer.classList.toggle('nativePixels');
@@ -1461,8 +1461,7 @@ function act(op,id){
      button.setAttribute('aria-pressed',String(native));
    }else if(op==='viewTools'){
      const folded=viewer.classList.toggle('foldTools');
-     button.textContent=folded?'展开工具':'收起工具';
-     button.setAttribute('aria-pressed',String(folded));
+     button.setAttribute('aria-pressed',String(!folded));
    }else{
      const stats=$('viewerStats');
      stats.hidden=!stats.hidden;
@@ -1557,6 +1556,18 @@ document.addEventListener('click',e=>{
  const b=e.target.closest('[data-op]');if(!b||b.disabled)return;
  act(b.dataset.op,b.dataset.id)
 });
+document.addEventListener('input',e=>{
+ if(e.target.id==='connectAddress')addressDraft=e.target.value;
+ if(e.target.id==='connectPassword')dialPassword=e.target.value;
+});
+document.addEventListener('submit',e=>{
+ if(e.target.id!=='directConnect')return;
+ e.preventDefault();
+ if(m?.link.phase||dialogKey)return;
+ const value=$('connectAddress').value.trim();
+ if(!value){$('connectAddress').focus();return}
+ lastDirect={value,pin:$('connectPassword').value};send('dial',lastDirect);
+});
 document.addEventListener('change',e=>{
  if(e.target.id==='bookGroup'){bookGroup=e.target.value;filterBook()}
  if(e.target.id==='bookKind'){
@@ -1572,6 +1583,13 @@ document.addEventListener('change',e=>{
    if(tab==='remote'&&!m.mini&&!leaving&&!dialogKey&&live(k)&&m.link.extra?.caps?.frame_rate
       &&supportedRates(m.link.extra.caps).some(([rate])=>rate===value)){
      send('frameRate',{id:k.id,value});
+   }
+ }
+ if(e.target.id==='remoteResolution'){
+   const k=m?.sharing,value=e.target.value;
+   if(tab==='remote'&&!m.mini&&!leaving&&!dialogKey&&live(k)&&k.side==='view'
+     &&m.link.extra?.caps?.desktop&&m.link.extra.caps.resolution&&resolutions.some(([res])=>res===value)){
+     send('resolution',{id:k.id,value});
    }
  }
  if(e.target.id==='remotePicture'){
