@@ -115,6 +115,13 @@ impl TryFrom<String> for FrameRate {
     }
 }
 
+#[cfg(windows)]
+impl FrameRate {
+    pub(crate) fn as_fps(self) -> Option<u32> {
+        (self.0 != 0).then_some(u32::from(self.0))
+    }
+}
+
 impl From<FrameRate> for String {
     fn from(rate: FrameRate) -> Self {
         if rate == FrameRate::AUTO { "auto".into() } else { rate.0.to_string() }
@@ -141,6 +148,10 @@ impl From<Bitrate> for u32 {
 
 #[cfg(windows)]
 impl Bitrate {
+    pub(crate) fn as_bps(self) -> Option<u32> {
+        (self.0 != 0).then_some(self.0.saturating_mul(1000))
+    }
+
     /// Media pacing charges the size of a single JPEG, allowing just one
     /// frame of burst; no old images are held to satisfy the budget.
     fn cost(self, bytes: usize) -> Duration {
@@ -186,10 +197,47 @@ pub(crate) fn phone_interval_ms(quick: bool, rate: FrameRate) -> i32 {
     rate.interval_ms().map_or(if quick { 83 } else { 200 }, i32::from)
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameCodec {
+    #[default]
+    Jpeg,
+    H264,
+}
+
 pub struct Frame {
     pub jpeg: Vec<u8>,
     pub x: u16,
     pub y: u16,
+    #[cfg(windows)]
+    pub codec: FrameCodec,
+    #[cfg(windows)]
+    pub encoded_bytes: usize,
+}
+
+impl Frame {
+    pub fn jpeg(jpeg: Vec<u8>, x: u16, y: u16) -> Self {
+        Self {
+            jpeg,
+            x,
+            y,
+            #[cfg(windows)]
+            codec: FrameCodec::Jpeg,
+            #[cfg(windows)]
+            encoded_bytes: 0,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn h264_bmp(bmp: Vec<u8>, encoded_bytes: usize, x: u16, y: u16) -> Self {
+        Self {
+            jpeg: bmp,
+            x,
+            y,
+            codec: FrameCodec::H264,
+            encoded_bytes,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -285,6 +333,7 @@ pub struct Sender {
     stream: Arc<Stream>,
     error: Receiver<String>,
     settings: Arc<Mutex<CaptureSettings>>,
+    paused: Arc<AtomicBool>,
 }
 #[cfg(windows)]
 impl Sender {
@@ -295,11 +344,24 @@ impl Sender {
         let (fail, error) = bounded(1);
         let settings = Arc::new(Mutex::new(CaptureSettings::default()));
         let selected = settings.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let is_paused = paused.clone();
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             let mut adaptive = Adaptive::default();
             let mut last_image: Option<(Instant, usize)> = None;
+            let mut was_paused = false;
             while !signal.stopped() {
+                if is_paused.load(Ordering::Acquire) {
+                    was_paused = true;
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                if was_paused {
+                    was_paused = false;
+                    adaptive = Adaptive::default();
+                    last_image = None;
+                }
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
@@ -342,7 +404,15 @@ impl Sender {
             stream,
             error,
             settings,
+            paused,
         }
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+    pub(crate) fn snapshot(&self) -> (Quality, FrameRate, Bitrate, Resolution) {
+        let c = *self.settings.lock().unwrap();
+        (c.quality, c.frame_rate, c.bitrate, c.resolution)
     }
     pub fn set_mode(&self, mode: PictureMode) {
         self.settings.lock().unwrap().mode = mode;
@@ -416,7 +486,7 @@ impl Decoder {
             jpeg.starts_with(&[255, 216, 255]) && jpeg.ends_with(&[255, 217]),
             "图像格式错误"
         );
-        Ok(Some(Frame { jpeg, x, y }))
+        Ok(Some(Frame::jpeg(jpeg, x, y)))
     }
 }
 
@@ -571,7 +641,7 @@ mod tests {
                 if (x / 43 + y / 29).is_multiple_of(2) { 168 } else { 58 },
             ]);
         }
-        let mut frame = Frame { jpeg: Vec::new(), x: 120, y: 2500 };
+        let mut frame = Frame::jpeg(Vec::new(), 120, 2500);
         jpeg_encoder::Encoder::new(&mut frame.jpeg, Quality::Sharp.profile().jpeg)
             .encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
         assert!(frame.jpeg.len() <= MAX_FRAME);
@@ -680,11 +750,7 @@ mod tests {
         )?;
         assert!(jpeg.len() > FRAGMENT);
         let expected = jpeg.clone();
-        let sample = Frame {
-            jpeg,
-            x: 1000,
-            y: 2000,
-        };
+        let sample = Frame::jpeg(jpeg, 1000, 2000);
         a.video.frame(&Arc::default(), 42, sample)?;
         let mut decoder = Decoder::default();
         loop {

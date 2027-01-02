@@ -70,4 +70,76 @@ inline bool convert(Source bgra, Plane y, Plane uv, std::size_t width, std::size
     }
     return true;
 }
+
+constexpr std::size_t bmp24_size(std::size_t width, std::size_t height) {
+    if (width < 2 || height < 2 || ((width | height) & 1) != 0) return 0;
+    if (width > static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()) ||
+        height > static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())) return 0;
+    const std::size_t max_u32 = (std::numeric_limits<std::uint32_t>::max)();
+    if (width > (max_u32 - 3) / 3) return 0;
+    const std::size_t row_stride = (width * 3 + 3) & ~std::size_t{3};
+    if (height > (max_u32 - 54) / row_stride) return 0;
+    return 54 + row_stride * height;
+}
+
+inline void write_le16(std::uint8_t* p, std::uint16_t v) {
+    p[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+}
+
+inline void write_le32(std::uint8_t* p, std::uint32_t v) {
+    p[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+}
+
+// Inverse BT.709 studio-range NV12 -> bottom-up 24-bit BGR BMP with optional
+// even-aligned crop. All buffers must be non-overlapping. Invalid inputs
+// return false before writing; BMP row padding bytes are zeroed.
+inline bool nv12_to_bmp24(Source y, Source uv, std::size_t width, std::size_t height,
+                          std::size_t offset_x, std::size_t offset_y,
+                          std::uint8_t* dst, std::size_t dst_size) {
+    const std::size_t total = bmp24_size(width, height);
+    if (!y.data || !uv.data || !dst || total == 0 || dst_size < total) return false;
+    if (((offset_x | offset_y) & 1) != 0) return false;
+    const std::size_t max_sz = (std::numeric_limits<std::size_t>::max)();
+    if (offset_x > max_sz - width || offset_y > max_sz - height) return false;
+    const std::size_t req_w = offset_x + width;
+    const std::size_t req_h = offset_y + height;
+    if (!shape(y.size, y.pitch, req_w, req_h) ||
+        !shape(uv.size, uv.pitch, req_w, req_h / 2)) return false;
+
+    const std::size_t row_stride = (width * 3 + 3) & ~std::size_t{3};
+    const std::size_t image_size = row_stride * height;
+    for (std::size_t i = 0; i < 54; ++i) dst[i] = 0;
+    dst[0] = 'B';
+    dst[1] = 'M';
+    write_le32(dst + 2, static_cast<std::uint32_t>(total));
+    write_le32(dst + 10, 54);
+    write_le32(dst + 14, 40);
+    write_le32(dst + 18, static_cast<std::uint32_t>(width));
+    write_le32(dst + 22, static_cast<std::uint32_t>(height));
+    write_le16(dst + 26, 1);
+    write_le16(dst + 28, 24);
+    write_le32(dst + 34, static_cast<std::uint32_t>(image_size));
+
+    for (std::size_t row = 0; row < height; ++row) {
+        const std::size_t src_row = offset_y + (height - 1 - row);
+        const std::uint8_t* y_row = y.data + src_row * y.pitch + offset_x;
+        const std::uint8_t* uv_row = uv.data + (src_row / 2) * uv.pitch + offset_x;
+        std::uint8_t* out_row = dst + 54 + row * row_stride;
+        for (std::size_t x = 0; x < width; ++x) {
+            const std::size_t uv_x = x & ~std::size_t{1};
+            const int c = static_cast<int>(y_row[x]) - 16;
+            const int d = static_cast<int>(uv_row[uv_x]) - 128;
+            const int e = static_cast<int>(uv_row[uv_x + 1]) - 128;
+            out_row[x * 3 + 0] = clip(rounded(76284 * c + 138438 * d, 65536), 0, 255);
+            out_row[x * 3 + 1] = clip(rounded(76284 * c - 13959 * d - 34903 * e, 65536), 0, 255);
+            out_row[x * 3 + 2] = clip(rounded(76284 * c + 117489 * e, 65536), 0, 255);
+        }
+        for (std::size_t p = width * 3; p < row_stride; ++p) out_row[p] = 0;
+    }
+    return true;
+}
 } // namespace bgra_nv12

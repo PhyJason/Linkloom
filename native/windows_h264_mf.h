@@ -268,6 +268,12 @@ class Codec {
 
     bool canSubmit() const { return !events || inputCredits != 0; }
 
+    ComPtr<IMFMediaType> currentOutputType() const {
+        ComPtr<IMFMediaType> type;
+        check(mft->GetOutputCurrentType(outId, &type), "GetOutputCurrentType");
+        return type;
+    }
+
     void start() {
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0), "begin streaming");
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0), "start stream");

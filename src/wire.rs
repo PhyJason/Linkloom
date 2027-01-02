@@ -68,6 +68,24 @@ pub enum Msg {
     RtcOffer(Option<String>),
     RtcAnswer(Option<String>),
     RtcReady(bool),
+    VideoRtcOffer {
+        id: u32,
+        gen: u32,
+        profile: String,
+        width: u16,
+        height: u16,
+        fps: u8,
+        sdp: String,
+    },
+    VideoRtcAnswer {
+        id: u32,
+        gen: u32,
+        sdp: Option<String>,
+    },
+    VideoRtcFallback {
+        id: u32,
+        gen: u32,
+    },
     AuthPassword(String),
     AuthResult(bool),
     #[serde(skip)]
@@ -125,6 +143,8 @@ fn has_pairing_secret(msg: &Msg) -> bool {
             | Msg::UdpOffer(..)
             | Msg::RtcOffer(..)
             | Msg::RtcAnswer(..)
+            | Msg::VideoRtcOffer { .. }
+            | Msg::VideoRtcAnswer { .. }
     )
 }
 
@@ -609,15 +629,7 @@ mod tests {
         assert_eq!(&bytes[..n], &[0, 1, 2, 3, 4, 7, 8]);
         let (tx, mut media) = video::mailbox();
         let stream = Arc::default();
-        tx.frame(
-            &stream,
-            3,
-            video::Frame {
-                x: 100,
-                y: 257,
-                jpeg: vec![9],
-            },
-        )?;
+        tx.frame(&stream, 3, video::Frame::jpeg(vec![9], 100, 257))?;
         assert!(media.ready());
         let n = encode_video(media.part().unwrap(), &mut bytes)?;
         assert_eq!(&bytes[..n], &[2, 3, 0, 0, 0, 3, 0, 100, 1, 1, 9]);
@@ -648,7 +660,7 @@ mod tests {
             #[cfg(windows)]
             input_wake: bounded(1).0,
         };
-        screen.frame(&stream, 1, video::Frame { jpeg: vec![5; 80_000], x: 0, y: 0 })?;
+        screen.frame(&stream, 1, video::Frame::jpeg(vec![5; 80_000], 0, 0))?;
         file.send(Msg::Chunk(2, vec![10]))?;
         file.send(Msg::Chunk(2, vec![20]))?;
         file.send(Msg::End(2, [30; 32]))?;

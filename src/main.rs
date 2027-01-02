@@ -13,6 +13,8 @@ mod features;
 mod files;
 mod firewall;
 mod folder;
+#[cfg(all(windows, target_env = "msvc"))]
+mod h264_session;
 mod input;
 #[cfg(test)]
 mod integration_tests;

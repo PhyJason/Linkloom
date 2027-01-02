@@ -668,6 +668,7 @@ pub(crate) fn run_session(
                         caps.shelf &= encrypted;
                         caps.desktop &= !m.link.mobile;
                         caps.audio &= cfg!(windows) && encrypted && caps.desktop;
+                        caps.h264_video &= cfg!(all(windows, target_env = "msvc")) && encrypted && caps.desktop;
                         latency_supported=caps.latency_probe;
                         m.link.extra.caps=caps;
                         negotiated=true;
@@ -727,31 +728,58 @@ pub(crate) fn run_session(
                         }
                     }
                     Msg::Quality(..) if negotiated=>{},
-                    Msg::FrameRate(id,rate) if negotiated=> kvm.set_frame_rate(app,id,rate),
+                    #[cfg(windows)]
+                    Msg::FrameRate(id, rate) if negotiated => kvm.set_frame_rate(app, &wire, id, rate),
+                    #[cfg(not(windows))]
+                    Msg::FrameRate(id, rate) if negotiated => kvm.set_frame_rate(app, id, rate),
                     #[cfg(windows)]
                     Msg::Bitrate(id, rate) if negotiated=>{
-                        if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
+                        let changed = if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
                             let mut m = app.lock().unwrap();
                             if !m.stopped && m.link.extra.caps.video_bitrate
                                 && m.sharing.as_ref().is_some_and(|s| s.id == id && s.side == "view" && s.phase == "receiving")
                             {
+                                let prev = m.link.extra.view.bitrate;
                                 sender.set_bitrate(rate);
                                 m.link.extra.view.bitrate = rate;
+                                prev != rate
+                            } else {
+                                false
                             }
+                        } else {
+                            false
+                        };
+                        #[cfg(all(windows, target_env = "msvc"))]
+                        if changed {
+                            kvm.h264.reconfigure(app, &wire, id, kvm.sender.as_ref());
                         }
+                        #[cfg(not(all(windows, target_env = "msvc")))]
+                        let _ = changed;
                     }
                     Msg::Bitrate(..) if negotiated=>{},
                     #[cfg(windows)]
                     Msg::Resolution(id, resolution) if negotiated=>{
-                        if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
+                        let changed = if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
                             let mut m = app.lock().unwrap();
                             if m.link.extra.caps.resolution && !m.stopped
                                 && m.sharing.as_ref().is_some_and(|s| s.id == id && s.side == "view" && s.phase == "receiving")
                             {
+                                let prev = m.link.extra.view.resolution;
                                 sender.set_resolution(resolution);
                                 m.link.extra.view.resolution = resolution;
+                                prev != resolution
+                            } else {
+                                false
                             }
+                        } else {
+                            false
+                        };
+                        #[cfg(all(windows, target_env = "msvc"))]
+                        if changed {
+                            kvm.h264.reconfigure(app, &wire, id, kvm.sender.as_ref());
                         }
+                        #[cfg(not(all(windows, target_env = "msvc")))]
+                        let _ = changed;
                     }
                     Msg::Resolution(..) if negotiated=>{},
                     #[cfg(windows)]
@@ -784,6 +812,24 @@ pub(crate) fn run_session(
                     }
                     #[cfg(not(windows))]
                     Msg::AudioWant(..) | Msg::AudioStatus(..) | Msg::AudioFrame(..) if negotiated=>{},
+                    #[cfg(all(windows, target_env = "msvc"))]
+                    Msg::VideoRtcOffer { id, gen, profile, width, height, fps, sdp } if negotiated => {
+                        kvm.h264.on_offer(app, &wire, id, gen, profile, width, height, fps, sdp)?;
+                    }
+                    #[cfg(all(windows, target_env = "msvc"))]
+                    Msg::VideoRtcAnswer { id, gen, sdp } if negotiated => {
+                        kvm.h264.on_answer(app, id, gen, sdp, kvm.sender.as_ref());
+                    }
+                    #[cfg(all(windows, target_env = "msvc"))]
+                    Msg::VideoRtcFallback { id, gen } if negotiated => {
+                        kvm.h264.on_fallback(app, id, gen, kvm.sender.as_ref());
+                    }
+                    #[cfg(not(all(windows, target_env = "msvc")))]
+                    Msg::VideoRtcOffer { id, gen, .. } if negotiated => {
+                        wire.send(Msg::VideoRtcAnswer { id, gen, sdp: None })?;
+                    }
+                    #[cfg(not(all(windows, target_env = "msvc")))]
+                    Msg::VideoRtcAnswer { .. } | Msg::VideoRtcFallback { .. } if negotiated => {}
                     Msg::Clip(on)=>if !clip_sync::permissions(app,&wire,false,on)?{transfers.disable_clip(app,&wire)?;},
                     Msg::Text(s)=>clip_sync::received_text(app,s),
                     Msg::Return(id)=>kvm.rearm(app,&wire,id)?,
@@ -807,10 +853,13 @@ pub(crate) fn run_session(
                     Msg::Picture{id,..}=>{
                         if kvm.id==Some(id) && kvm.viewing {
                             if let Some(frame)=kvm.decoder.push(msg)?{
+                                #[cfg(windows)]
+                                let cursor = (frame.x, frame.y);
                                 let mut m = app.lock().unwrap();
                                 m.frame = Some(frame);
                                 #[cfg(windows)]
                                 {
+                                    m.last_cursor = cursor;
                                     m.frame_cursor = None;
                                     let wake = m.frame_wake.clone();
                                     drop(m);
@@ -831,6 +880,7 @@ pub(crate) fn run_session(
                             if m.link.extra.caps.frame_pulse && !m.mini && m.sharing.as_ref()
                                 .is_some_and(|s| s.id == id && s.phase == "sending" && s.side == "view")
                             {
+                                m.last_cursor = (x, y);
                                 if let Some(frame) = m.frame.as_mut() {
                                     (frame.x, frame.y) = (x, y);
                                 } else if m.frame_tag.is_some() {
@@ -910,6 +960,8 @@ pub(crate) fn run_session(
                 if let Some(path) = crate::rtc_session::upgrade(&wire, endpoints, dial, cancel)? {
                     wire = path;
                     app.lock().unwrap().link.route = "WebRTC 直连".into();
+                    #[cfg(all(windows, target_env = "msvc"))]
+                    kvm.h264.set_endpoints(Some(endpoints));
                 }
                 checked_rtc = true;
                 last = Instant::now();
@@ -1302,6 +1354,8 @@ struct Kvm {
     decoder: crate::video::Decoder,
     sender: Option<crate::video::Sender>,
     audio: crate::audio_session::AudioSession,
+    #[cfg(all(windows, target_env = "msvc"))]
+    h264: crate::h264_session::H264Session,
     displays: Vec<crate::screen::MonitorChoice>,
     requested: Option<crate::screen::MonitorChoice>,
     id: Option<u32>,
@@ -1325,6 +1379,13 @@ impl Drop for Kvm {
 }
 #[cfg(windows)]
 impl Kvm {
+    fn reset_preserving_endpoints(&mut self) {
+        #[cfg(all(windows, target_env = "msvc"))]
+        let endpoints = self.h264.endpoints();
+        *self = Self::default();
+        #[cfg(all(windows, target_env = "msvc"))]
+        self.h264.set_endpoints(endpoints);
+    }
     fn setup(&mut self, app: &Shared, id: u32, phase: &'static str, side: String) -> Result<()> {
         self.edge = side.starts_with("edge-");
         ensure!(
@@ -1353,7 +1414,7 @@ impl Kvm {
         if let Some((old, slot)) = switch {
             // A switch is a new authorization with a fresh wire ID. Frames
             // and input queued for the old display cannot target the new one.
-            *self = Self::default();
+            self.reset_preserving_endpoints();
             self.setup(app, id, "asking", "view".into())?;
             return w.send(Msg::SwitchDisplay(id, old, slot));
         }
@@ -1512,7 +1573,11 @@ impl Kvm {
                 let m = app.lock().unwrap();
                 (m.link.extra.caps.frame_pulse, m.link.quick_video())
             };
+            #[cfg(all(windows, target_env = "msvc"))]
+            let h264_target = screen.clone();
             self.sender = Some(crate::video::Sender::start(id, w.video.clone(), screen, smart, quick));
+            #[cfg(all(windows, target_env = "msvc"))]
+            self.h264.start_host(app, w, id, h264_target, self.sender.as_ref());
         }
         Ok(())
     }
@@ -1532,15 +1597,27 @@ impl Kvm {
             self.deadline = None;
         }
     }
-    fn set_frame_rate(&self, app: &Shared, id: u32, rate: crate::video::FrameRate) {
+    fn set_frame_rate(&mut self, app: &Shared, w: &Wire, id: u32, rate: crate::video::FrameRate) {
         let Some(sender) = self.sender.as_ref().filter(|_| self.id == Some(id)) else {
             return;
         };
-        let mut m = app.lock().unwrap();
-        if features::frame_rate_host(&m, id, "view", rate) {
-            sender.set_frame_rate(rate);
-            m.link.extra.view.frame_rate = rate;
+        let changed = {
+            let mut m = app.lock().unwrap();
+            if features::frame_rate_host(&m, id, "view", rate) {
+                let prev = m.link.extra.view.frame_rate;
+                sender.set_frame_rate(rate);
+                m.link.extra.view.frame_rate = rate;
+                prev != rate
+            } else {
+                false
+            }
+        };
+        #[cfg(all(windows, target_env = "msvc"))]
+        if changed {
+            self.h264.reconfigure(app, w, id, self.sender.as_ref());
         }
+        #[cfg(not(all(windows, target_env = "msvc")))]
+        let _ = (w, changed);
     }
     fn begin(&mut self, app: &Shared, w: &Wire, id: u32) -> Result<()> {
         if self.id != Some(id) {
@@ -1665,6 +1742,8 @@ impl Kvm {
         if !self.lease.armed() {
             self.audio.poll(app, w, id)?;
         }
+        #[cfg(all(windows, target_env = "msvc"))]
+        self.h264.poll(app, w, id, self.sender.as_ref())?;
         if let Some(problem) = self.sender.as_ref().and_then(|s| s.failure()) {
             self.stop(app, w, id, true)?;
             app.lock().unwrap().note(problem);
@@ -1706,7 +1785,7 @@ impl Kvm {
     }
     fn stop(&mut self, app: &Shared, w: &Wire, id: u32, notify: bool) -> Result<()> {
         if self.id == Some(id) {
-            *self = Self::default();
+            self.reset_preserving_endpoints();
             let mut m = app.lock().unwrap();
             m.unattended_seconds = 0;
             m.link.extra.view = Default::default();

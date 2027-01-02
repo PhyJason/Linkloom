@@ -206,11 +206,7 @@ mod tests {
     use super::*;
 
     fn image(bytes: usize, generation: u8) -> Frame {
-        Frame {
-            jpeg: vec![generation; bytes],
-            x: generation.into(),
-            y: 0,
-        }
+        Frame::jpeg(vec![generation; bytes], generation.into(), 0)
     }
 
     #[test]

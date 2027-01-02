@@ -1768,3 +1768,186 @@ fn native_h264_access_units_cross_rtp_loopback() -> anyhow::Result<()> {
         "RTP stream lost frames or did not preserve both IDRs");
     Ok(())
 }
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn webrtc_session_streams_h264_recovers_on_pli_and_handles_reconfig() -> Result<()> {
+    use crate::{features, video::FrameCodec};
+
+    let tmp = tempfile::tempdir()?;
+    let p = Pair::modes_with_rtc(tmp.path(), false, true, true, [true, true])?;
+    p.confirm()?;
+    for app in [&p.a, &p.b] {
+        wait(app, "WebRTC route with H.264 capability", |m| {
+            m.link.phase == "ready"
+                && m.link.route == "WebRTC 直连"
+                && m.link.extra.caps.h264_video
+        })?;
+    }
+
+    cmd(&p.b, Cmd::Request("view".into()))?;
+    wait(&p.a, "host view offer", |m| {
+        m.sharing.as_ref().is_some_and(|s| s.phase == "offer" && s.side == "view")
+    })?;
+    let id = p.a.lock().unwrap().sharing.as_ref().unwrap().id;
+    cmd(&p.a, Cmd::Permit(id, true))?;
+
+    let h264_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let ready = {
+            let m = p.b.lock().unwrap();
+            let decoded = m.h264_test_hooks.frames_decoded.load(Ordering::Acquire);
+            let is_h264 = m.frame.as_ref().is_some_and(|f| {
+                f.codec == FrameCodec::H264 && f.jpeg.starts_with(b"BM") && f.encoded_bytes > 0
+            });
+            decoded >= 1 && is_h264
+        };
+        if ready {
+            break;
+        }
+        ensure!(
+            Instant::now() < h264_deadline,
+            "timed out waiting for decoded H.264 frame"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let decoded_before = p.b.lock().unwrap().h264_test_hooks.frames_decoded.load(Ordering::Acquire);
+    let pli_before = p.a.lock().unwrap().h264_test_hooks.pli_received.load(Ordering::Acquire);
+    p.b.lock()
+        .unwrap()
+        .h264_test_hooks
+        .request_keyframe
+        .store(true, Ordering::Release);
+
+    let pli_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pli_seen = p.a.lock().unwrap().h264_test_hooks.pli_received.load(Ordering::Acquire);
+        let decoded_now = p.b.lock().unwrap().h264_test_hooks.frames_decoded.load(Ordering::Acquire);
+        if pli_seen > pli_before && decoded_now > decoded_before + 1 {
+            break;
+        }
+        ensure!(
+            Instant::now() < pli_deadline,
+            "timed out waiting for PLI recovery (pli {pli_before}->{pli_seen}, decoded {decoded_before}->{decoded_now})"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    for rate in ["15", "30"] {
+        {
+            let m = p.b.lock().unwrap();
+            features::action(&m, "frameRate", id, rate.into(), false)?;
+        }
+        wait(&p.a, "host frame rate updated", |m| {
+            String::from(m.link.extra.view.frame_rate) == rate
+        })?;
+        let count_at_reconfig = p
+            .b
+            .lock()
+            .unwrap()
+            .h264_test_hooks
+            .frames_decoded
+            .load(Ordering::Acquire);
+        let reconfig_deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let resumed = {
+                let m = p.b.lock().unwrap();
+                let decoded = m.h264_test_hooks.frames_decoded.load(Ordering::Acquire);
+                let is_h264 = m
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.codec == FrameCodec::H264 && f.jpeg.starts_with(b"BM"));
+                decoded > count_at_reconfig && is_h264
+            };
+            if resumed {
+                break;
+            }
+            ensure!(
+                Instant::now() < reconfig_deadline,
+                "timed out waiting for H.264 stream after reconfigure to {rate} fps"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    cmd(&p.a, Cmd::Stop(id))?;
+    for app in [&p.a, &p.b] {
+        wait(app, "sharing cleared after H.264 stop", |m| {
+            m.sharing.is_none() && m.frame.is_none()
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn webrtc_session_falls_back_to_jpeg_when_h264_unavailable_or_rejected() -> Result<()> {
+    use crate::video::FrameCodec;
+
+    // 1. Plain TCP LAN keeps JPEG frames.
+    {
+        let tmp = tempfile::tempdir()?;
+        let p = Pair::modes_with_rtc(tmp.path(), false, true, true, [false, false])?;
+        p.confirm()?;
+        wait(&p.a, "TCP route ready", |m| m.link.phase == "ready" && m.link.route == "局域网")?;
+        cmd(&p.b, Cmd::Request("view".into()))?;
+        wait(&p.a, "host view offer", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer" && s.side == "view")
+        })?;
+        let id = p.a.lock().unwrap().sharing.as_ref().unwrap().id;
+        cmd(&p.a, Cmd::Permit(id, true))?;
+        wait(&p.b, "JPEG frame over TCP", |m| {
+            m.frame.as_ref().is_some_and(|f| {
+                f.codec == FrameCodec::Jpeg
+                    && f.jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+                    && f.jpeg.ends_with(&[0xFF, 0xD9])
+            })
+        })?;
+        cmd(&p.a, Cmd::Stop(id))?;
+        for app in [&p.a, &p.b] {
+            wait(app, "TCP view stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
+        }
+    }
+
+    // 2. WebRTC direct where viewer rejects H.264 offer falls back cleanly to JPEG.
+    {
+        let tmp = tempfile::tempdir()?;
+        let p = Pair::modes_with_rtc(tmp.path(), false, true, true, [true, true])?;
+        p.confirm()?;
+        for app in [&p.a, &p.b] {
+            wait(app, "WebRTC route ready", |m| {
+                m.link.phase == "ready"
+                    && m.link.route == "WebRTC 直连"
+                    && m.link.extra.caps.h264_video
+            })?;
+        }
+        p.b.lock()
+            .unwrap()
+            .h264_test_hooks
+            .reject_offer
+            .store(true, Ordering::Release);
+        cmd(&p.b, Cmd::Request("view".into()))?;
+        wait(&p.a, "host view offer", |m| {
+            m.sharing.as_ref().is_some_and(|s| s.phase == "offer" && s.side == "view")
+        })?;
+        let id = p.a.lock().unwrap().sharing.as_ref().unwrap().id;
+        cmd(&p.a, Cmd::Permit(id, true))?;
+        wait(&p.b, "fallback count incremented", |m| {
+            m.h264_test_hooks.fallback_count.load(Ordering::Acquire) >= 1
+        })?;
+        wait(&p.b, "JPEG frame after H.264 offer rejection", |m| {
+            m.frame.as_ref().is_some_and(|f| {
+                f.codec == FrameCodec::Jpeg
+                    && f.jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+                    && f.jpeg.ends_with(&[0xFF, 0xD9])
+            })
+        })?;
+        cmd(&p.a, Cmd::Stop(id))?;
+        for app in [&p.a, &p.b] {
+            wait(app, "fallback view stopped", |m| m.sharing.is_none() && m.frame.is_none())?;
+        }
+    }
+
+    Ok(())
+}

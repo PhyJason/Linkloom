@@ -29,6 +29,7 @@ pub struct Capabilities {
     pub resolution: bool,
     pub latency_probe: bool,
     pub audio: bool,
+    pub h264_video: bool,
 }
 
 impl Capabilities {
@@ -48,6 +49,7 @@ impl Capabilities {
             resolution: true,
             latency_probe: true,
             audio: cfg!(windows) && encrypted,
+            h264_video: cfg!(all(windows, target_env = "msvc")) && encrypted,
         }
     }
 }
@@ -312,8 +314,10 @@ mod tests {
         let old: Capabilities =
             serde_json::from_str(r#"{"viewer":true,"desktop":true,"quick_video":true}"#).unwrap();
         assert!(old.quick_video && old.viewer);
-        assert!(!old.frame_rate && !old.custom_frame_rate && !old.resolution);
+        assert!(!old.frame_rate && !old.custom_frame_rate && !old.resolution && !old.h264_video);
         assert!(Capabilities::local(false).frame_rate);
+        #[cfg(all(windows, target_env = "msvc"))]
+        assert!(Capabilities::local(true).h264_video && !Capabilities::local(false).h264_video);
     }
 
     #[test]

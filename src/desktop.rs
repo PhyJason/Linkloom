@@ -539,11 +539,24 @@ fn ui_response(app: &Shared, req: &Request<Vec<u8>>, html: &str) -> Response<Cow
             .get("X-Linkloom-Jpeg")
             .is_some_and(|shown| shown == tag.as_str());
         if let Some(frame) = frame.filter(|_| !matches) {
-            return response
+            let mut builder = response
                 .header("X-Linkloom-Jpeg", tag.as_str())
                 .header("X-Linkloom-X", x.to_string())
-                .header("X-Linkloom-Y", y.to_string())
-                .header("Content-Type", "image/jpeg")
+                .header("X-Linkloom-Y", y.to_string());
+            let content_type = match frame.codec {
+                crate::video::FrameCodec::H264 => {
+                    builder = builder
+                        .header("X-Linkloom-Codec", "h264")
+                        .header("X-Linkloom-Encoded-Bytes", frame.encoded_bytes.to_string());
+                    "image/bmp"
+                }
+                crate::video::FrameCodec::Jpeg => {
+                    builder = builder.header("X-Linkloom-Codec", "jpeg");
+                    "image/jpeg"
+                }
+            };
+            return builder
+                .header("Content-Type", content_type)
                 .body(Cow::Owned(frame.jpeg))
                 .unwrap();
         }
@@ -648,11 +661,7 @@ fn frame_resource_is_private_current_and_consumed_once() -> Result<()> {
     assert!(!ui_response(&app, &same_frame, "")
         .headers()
         .contains_key("X-Linkloom-Jpeg"));
-    app.lock().unwrap().frame = Some(crate::video::Frame {
-        jpeg,
-        x: x + 1,
-        y,
-    });
+    app.lock().unwrap().frame = Some(crate::video::Frame::jpeg(jpeg, x + 1, y));
     let same = ui_response(&app, &same_frame, "");
     assert_eq!(same.status(), StatusCode::NO_CONTENT);
     assert_eq!(same.headers()["X-Linkloom-Jpeg"], tag);
@@ -679,6 +688,58 @@ fn frame_resource_is_private_current_and_consumed_once() -> Result<()> {
     m.frame = Some(crate::screen::capture()?);
     drop(m);
     assert_eq!(get(path, "same-origin").status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[test]
+fn frame_resource_serves_h264_bmp_headers_and_cursor_pulse() -> Result<()> {
+    let app = Model::new(Config {
+        name: "Test".into(),
+        dir: PathBuf::new(),
+        visible: false,
+        encrypted: true,
+        side: default_side(),
+        password: default_password(),
+    });
+    let bmp = b"BM\x3a\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x18\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x20\x30\x00".to_vec();
+    {
+        let mut m = app.lock().unwrap();
+        m.sid = 7;
+        m.sharing = Some(Sharing {
+            id: 5,
+            phase: "sending",
+            side: "view".into(),
+            touch: false,
+        });
+        m.frame = Some(crate::video::Frame::h264_bmp(bmp.clone(), 4321, 120, 240));
+    }
+    let path = "linkloom://localhost/frame/7/5";
+    let req = Request::builder()
+        .uri(path)
+        .header("Sec-Fetch-Site", "same-origin")
+        .body(Vec::new())?;
+    let resp = ui_response(&app, &req, "");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["Content-Type"], "image/bmp");
+    assert_eq!(resp.headers()["X-Linkloom-Codec"], "h264");
+    assert_eq!(resp.headers()["X-Linkloom-Encoded-Bytes"], "4321");
+    assert_eq!(resp.headers()["X-Linkloom-X"], "120");
+    assert_eq!(resp.headers()["X-Linkloom-Y"], "240");
+    assert_eq!(resp.body().as_ref(), bmp.as_slice());
+    let tag = resp.headers()["X-Linkloom-Jpeg"].clone();
+
+    app.lock().unwrap().frame_cursor = Some((300, 400));
+    let pulse_req = Request::builder()
+        .uri(path)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Linkloom-Jpeg", &tag)
+        .body(Vec::new())?;
+    let pulse = ui_response(&app, &pulse_req, "");
+    assert_eq!(pulse.status(), StatusCode::NO_CONTENT);
+    assert_eq!(pulse.headers()["X-Linkloom-Jpeg"], tag);
+    assert_eq!(pulse.headers()["X-Linkloom-X"], "300");
+    assert_eq!(pulse.headers()["X-Linkloom-Y"], "400");
+    assert!(pulse.body().is_empty());
     Ok(())
 }
 
@@ -733,6 +794,7 @@ fn native_ui_smoke() -> Result<()> {
             picture_mode: true,
             resolution: true,
             latency_probe: true,
+            h264_video: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;

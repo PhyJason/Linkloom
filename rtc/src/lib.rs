@@ -42,7 +42,7 @@ const CLOSE_DEADLINE: Duration = Duration::from_millis(350);
 
 /// Whether the connector can use these endpoints from an existing paired TCP
 /// socket. It neither discovers a third endpoint nor accepts a URL from SDP.
-fn eligible(local: Ipv4Addr, remote: Ipv4Addr) -> bool {
+pub(crate) fn eligible(local: Ipv4Addr, remote: Ipv4Addr) -> bool {
     let private = |ip: Ipv4Addr| {
         let [a, b, ..] = ip.octets();
         ip.is_private() || ip.is_link_local() || (a == 100 && (64..=127).contains(&b))

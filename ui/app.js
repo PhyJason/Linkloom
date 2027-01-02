@@ -658,7 +658,7 @@ function paintViewerStats(now=performance.now()){
  const route=[m?.link?.route||'当前连接',m?.link?.round_trip_ms==null?'':m.link.round_trip_ms+' ms 往返'].filter(Boolean).join(' · ');
  const sampled=img.meter.sample(now);
  stats.textContent=$('viewer')?.classList.contains('loaded')&&img.naturalHeight
-   ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s JPEG'+(sampled.gap95==null?'':' · 解码间隔 P95 '+sampled.gap95.toFixed(1)+' ms'):'采样中'].join(' · ')
+   ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s '+(img.videoCodec==='h264'?'H.264':'JPEG')+(sampled.gap95==null?'':' · 解码间隔 P95 '+sampled.gap95.toFixed(1)+' ms'):'采样中'].join(' · ')
    :route+' · 等待有效画面';
 }
 const pointQueue=[];
@@ -762,7 +762,8 @@ function bindViewer(){
    if(load?.img!==img||load.url!==img.src||!img.isConnected||!img.naturalHeight)return;
    finishFrame(load);
    img.jpegTag=load.tag;
-   if(statsTimer)img.meter.record(load.bytes,performance.now());
+   img.videoCodec=load.codec;
+   if(statsTimer)img.meter.record(load.codec==='h264'&&Number.isFinite(load.encodedBytes)&&load.encodedBytes>0?load.encodedBytes:load.bytes,performance.now());
    img.frameSeen(load.x,load.y)
  };
  let clickPress=null;
@@ -885,6 +886,8 @@ window.frame=async(sid,id)=>{
    if(frameLoad!==load||!img.isConnected||!wantsFrame(sid,id)){finishFrame(load);return}
    load.response=true;
    load.tag=response.headers.get('X-Linkloom-Jpeg');
+   load.codec=response.headers.get('X-Linkloom-Codec')||'jpeg';
+   load.encodedBytes=Number(response.headers.get('X-Linkloom-Encoded-Bytes'));
    load.x=Number(response.headers.get('X-Linkloom-X'));
    load.y=Number(response.headers.get('X-Linkloom-Y'));
    if(response.status===204){

@@ -281,6 +281,16 @@ pub struct Sharing {
     pub touch: bool,
 }
 
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[derive(Default)]
+pub struct H264TestHooks {
+    pub reject_offer: AtomicBool,
+    pub request_keyframe: AtomicBool,
+    pub pli_received: std::sync::atomic::AtomicU32,
+    pub frames_decoded: std::sync::atomic::AtomicU32,
+    pub fallback_count: std::sync::atomic::AtomicU32,
+}
+
 #[derive(Serialize)]
 pub struct Model {
     #[serde(skip)]
@@ -293,7 +303,13 @@ pub struct Model {
     pub frame_cursor: Option<(u16, u16)>,
     #[cfg(windows)]
     #[serde(skip)]
+    pub last_cursor: (u16, u16),
+    #[cfg(windows)]
+    #[serde(skip)]
     pub frame_wake: Option<Arc<crate::video::FrameWake>>,
+    #[cfg(all(test, windows, target_env = "msvc"))]
+    #[serde(skip)]
+    pub h264_test_hooks: H264TestHooks,
     #[cfg(any(test, target_os = "android"))]
     #[serde(skip)]
     pub gesture: Option<(Instant, crate::wire::PhoneInput)>,
@@ -375,7 +391,11 @@ impl Model {
             #[cfg(windows)]
             frame_cursor: None,
             #[cfg(windows)]
+            last_cursor: (0, 0),
+            #[cfg(windows)]
             frame_wake: None,
+            #[cfg(all(test, windows, target_env = "msvc"))]
+            h264_test_hooks: H264TestHooks::default(),
             #[cfg(any(test, target_os = "android"))]
             gesture: None,
             #[cfg(target_os = "android")]
@@ -443,6 +463,7 @@ impl Model {
         {
             self.frame_tag = None;
             self.frame_cursor = None;
+            self.last_cursor = (0, 0);
         }
     }
     pub fn note(&mut self, s: impl Into<String>) {

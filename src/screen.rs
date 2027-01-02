@@ -510,12 +510,107 @@ impl EncodeCache {
 fn capture_frame(cache: &mut EncodeCache, target: &Target, resolution: Resolution) -> Result<Frame> {
     // Session integration tests must never sample the user's actual desktop.
     if cfg!(test) {
-        return Ok(Frame {
-            jpeg: cache.encode(&[0x68; 32 * 24 * 4], (32, 24))?,
-            x: 123,
-            y: 456,
-        });
+        return Ok(Frame::jpeg(cache.encode(&[0x68; 32 * 24 * 4], (32, 24))?, 123, 456));
     }
+    let source = target.monitor.rect;
+    let (width, height) = fit(
+        (source.width, source.height),
+        resolution.bounds(cache.quality, source.height > source.width),
+    );
+    let (jpeg, x, y) = capture_pixels(target, width, height, |pixels| cache.encode(pixels, (width, height)))?;
+    Ok(Frame::jpeg(jpeg, x, y))
+}
+
+pub struct RawFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[cfg(test)]
+pub fn h264_dimensions(_target: &Target, _quality: Quality, resolution: Resolution) -> Result<(u32, u32)> {
+    Ok(if resolution == Resolution::R480 {
+        (320, 180)
+    } else {
+        (320, 192)
+    })
+}
+
+#[cfg(not(test))]
+pub fn h264_dimensions(target: &Target, quality: Quality, resolution: Resolution) -> Result<(u32, u32)> {
+    target.validate()?;
+    let source = target.monitor.rect;
+    let (w, h) = fit(
+        (source.width, source.height),
+        resolution.bounds(quality, source.height > source.width),
+    );
+    Ok(((w.clamp(128, 1920) & !1) as u32, (h.clamp(128, 1080) & !1) as u32))
+}
+
+#[cfg(test)]
+pub fn capture_bgra(
+    target: &Target,
+    quality: Quality,
+    resolution: Resolution,
+    frame_index: u32,
+) -> Result<RawFrame> {
+    let (width, height) = h264_dimensions(target, quality, resolution)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    let red_x = ((frame_index as usize) % 8) * 32;
+    for y in 0..h {
+        for x in 0..w {
+            let (b, g, r) = if y < 60 && x >= red_x && x < red_x + 48 {
+                (0u8, 0u8, 255u8)
+            } else if y >= 120 && x < 64 {
+                (0u8, 255u8, 0u8)
+            } else if y >= 120 && x >= 256 {
+                (255u8, 0u8, 0u8)
+            } else {
+                (32u8, 32u8, 32u8)
+            };
+            let i = (y * w + x) * 4;
+            bgra[i] = b;
+            bgra[i + 1] = g;
+            bgra[i + 2] = r;
+            bgra[i + 3] = 255;
+        }
+    }
+    Ok(RawFrame {
+        bgra,
+        width,
+        height,
+        x: 123,
+        y: 456,
+    })
+}
+
+#[cfg(not(test))]
+pub fn capture_bgra(
+    target: &Target,
+    quality: Quality,
+    resolution: Resolution,
+    _frame_index: u32,
+) -> Result<RawFrame> {
+    let (width, height) = h264_dimensions(target, quality, resolution)?;
+    let (bgra, x, y) = capture_pixels(target, width as i32, height as i32, |pixels| Ok(pixels.to_vec()))?;
+    Ok(RawFrame {
+        bgra,
+        width,
+        height,
+        x,
+        y,
+    })
+}
+
+fn capture_pixels<T>(
+    target: &Target,
+    width: i32,
+    height: i32,
+    consume: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<(T, u16, u16)> {
     target.validate()?;
     let _dpi = Dpi::physical()?;
     let source = target.monitor.rect;
@@ -529,10 +624,6 @@ fn capture_frame(cache: &mut EncodeCache, target: &Target, resolution: Resolutio
     };
     surface.memory = unsafe { CreateCompatibleDC(display) };
     ensure!(!surface.memory.is_null(), "无法创建设备上下文");
-    let (width, height) = fit(
-        (source.width, source.height),
-        resolution.bounds(cache.quality, source.height > source.width),
-    );
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -593,11 +684,11 @@ fn capture_frame(cache: &mut EncodeCache, target: &Target, resolution: Resolutio
     // After GdiFlush the DIB is exclusively read until the surface drops.
     let pixels =
         unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), (width * height * 4) as usize) };
-    let jpeg = cache.encode(pixels, (width, height))?;
+    let output = consume(pixels)?;
     drop(surface);
     target.validate()?;
     let (x, y) = source.cursor(cursor);
-    Ok(Frame { jpeg, x, y })
+    Ok((output, x, y))
 }
 
 #[cfg(test)]
