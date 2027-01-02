@@ -37,6 +37,10 @@ AMD Radeon(TM) Graphics，驱动 `27.20.14026.0`；硬编 MFT：`AMDh264Encoder`
 
 未启用解码器的 `MF_LOW_LATENCY` 属性时，720p60 软件测试有 36/120 帧留到结束清空才输出，同样量法的 P95 在这一轮由约 224 ms 降到 10.54 ms。仅看编解码器是否注册、平均速度或设置项里的帧率，会错过这类积压。硬编并不自动更快：在这台机器上，硬编 720p120 和 1080p60 的连通成功不代表达到对应吞吐。正式游戏档不能仅凭本地环回打勾。
 
+## 强制关键帧恢复
+
+将最后一个参数设为 `--recover`：丢弃前半段编码输出，在中点请求 IDR，并从该帧起把后半段送入此前没有接收过画面的解码器。验证中点确实是 IDR，且剩余帧时间戳与抽样亮度匹配。Microsoft 软件编码 360p60 解出 30/30 帧，AMD 硬件编码 720p60 解出 60/60 帧。这是编码器与解码器实验，未把 RTP 的 PLI 接到此编码器，也未模拟网络乱序或画面丢包重传。
+
 ## 对照与正式验收
 
 [BilldDesk 开源媒体路径](https://github.com/galaxy-s10/billd-desk/blob/ad7c2f98609ed36718029a734872a0ce91265907/src/utils/network/webRTC.ts)接收原生 WebRTC 音视频轨，通过发送端参数调整视频码率，控制消息走独立 DataChannel；不是在可靠消息通道不断推送 JPEG。这里验证的是未来原生视频轨的编解码之一，不复制上游凭据、商用实现或服务。Windows API 依据：[H.264 编码器](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)、[解码器](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)、[低延迟属性](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-low-latency)。

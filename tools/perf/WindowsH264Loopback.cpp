@@ -172,6 +172,12 @@ class Codec {
     bool noBFrames = false;
     bool cbr = false;
     std::wstring hardwareName;
+    void requestKeyframe() {
+        VARIANT value{};
+        value.vt = VT_UI4;
+        value.ulVal = 1;
+        check(property(CODECAPI_AVEncVideoForceKeyFrame, value), "request keyframe");
+    }
 
     Codec(const Config& c, bool decoder) : decoder(decoder) {
         if (!decoder && c.hardware) {
@@ -365,7 +371,7 @@ class OutputFile {
     ~OutputFile() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 };
 
-static void run(const Config& c, const char* path) {
+static void run(const Config& c, const char* path, bool recover) {
     Foundation mf;
     Codec encoder(c, false);
     Codec decoder(c, true);
@@ -386,6 +392,8 @@ static void run(const Config& c, const char* path) {
     UINT32 encoded = 0;
     std::uint64_t totalBytes = 0;
     unsigned keyframes = 0;
+    const UINT32 resume = recover ? c.frames / 2 : 0;
+    bool resumed = false;
     const auto receive = [&](IMFSample* s) {
         LONGLONG time = -1;
         check(s->GetSampleTime(&time), "decoded timestamp");
@@ -399,14 +407,23 @@ static void run(const Config& c, const char* path) {
     };
     const auto forward = [&](IMFSample* s) {
         DWORD n = 0;
-        keyframes += idrs(s, n, dump.file);
+        const auto slices = idrs(s, n, dump.file);
+        keyframes += slices;
+        LONGLONG timestamp = -1;
+        check(s->GetSampleTime(&timestamp), "encoded timestamp");
         require(n != 0, "empty H.264 output");
         totalBytes += n;
         ++encoded;
+        if (recover && timestamp < pts(c, resume)) return;
+        if (recover && !resumed) {
+            require(timestamp == pts(c, resume) && slices != 0, "requested frame was not an IDR");
+            resumed = true;
+        }
         decoder.process(s, receive);
     };
     const auto start = Clock::now();
     for (UINT32 i = 0; i < c.frames; ++i) {
+        if (recover && i == resume) encoder.requestKeyframe();
         const auto sample = makeInput(c, i);
         submitted[i] = Clock::now();
         encoder.process(sample.Get(), forward);
@@ -415,7 +432,8 @@ static void run(const Config& c, const char* path) {
     encoder.drain(forward);
     decoder.drain(receive);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    require(encoded == c.frames && latency.size() == c.frames && keyframes, "incomplete H.264 round trip");
+    require(encoded == c.frames && latency.size() == c.frames - resume && keyframes && (!recover || resumed), "incomplete H.264 round trip");
+    if (recover) std::printf("recovery: skipped %u prior frames and decoded from forced IDR\n", resume);
     std::sort(latency.begin(), latency.end());
     const auto percentile = [&](size_t p) { return latency[(p * latency.size() + 99) / 100 - 1]; };
     std::printf("%ux%u @%u target %.3f Mb/s: encoded=%u decoded=%zu before_drain=%zu IDR_slices=%u\n",
@@ -436,13 +454,14 @@ static UINT32 number(const char* text, UINT32 min, UINT32 max) {
 int main(int argc, char** argv) {
     try {
         require(argc == 7 || argc == 8,
-                "usage: WindowsH264Loopback.exe software|hardware WIDTH HEIGHT FPS KBPS FRAMES [new.h264]");
+                "usage: WindowsH264Loopback.exe software|hardware WIDTH HEIGHT FPS KBPS FRAMES [new.h264|--recover]");
         const auto encoder = std::string_view(argv[1]);
         require(encoder == "software" || encoder == "hardware", "choose software or hardware encoder");
         const Config c{encoder == "hardware", number(argv[2], 128, 1920), number(argv[3], 128, 1080),
                        number(argv[4], 1, 120), number(argv[5], 128, 60'000) * 1000, number(argv[6], 2, 1800)};
         require(!(c.width % 2 || c.height % 2), "NV12 dimensions must be even");
-        run(c, argc == 8 ? argv[7] : nullptr);
+        const bool recover = argc == 8 && std::string_view(argv[7]) == "--recover";
+        run(c, argc == 8 && !recover ? argv[7] : nullptr, recover);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
