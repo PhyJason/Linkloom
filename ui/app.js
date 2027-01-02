@@ -99,16 +99,16 @@ for(const q of [darkQuery,reduceQuery])q?.addEventListener('change',()=>{
 // or capture the old page (it may contain pairing codes or screen content).
 function enterPage(direction=0){
  if(!animated()||m.mini||live(m.sharing))return;
- const easing='cubic-bezier(.16,.84,.26,1)';
+ const easing='cubic-bezier(.2,.76,.25,1)';
  animateOnce($('header').querySelector('h1'),[
-  {opacity:.28,translate:'0 '+direction*18+'px'},{opacity:1,translate:'0 0'}
- ],{duration:245,easing});
+  {opacity:.65,translate:'0 '+direction*9+'px'},{opacity:1,translate:'0 0'}
+ ],{duration:160,easing});
  const elements=document.querySelectorAll('#hero .hero,#hero .quick>.row,#page .grid>.card,#page>.rows>.sheet,#page>.rows>.hero,#page>.sheet,#page .lesson,#page>.preferences>.sheet');
- for(const [n,el] of Array.from(elements).slice(0,8).entries()){
+ for(const [n,el] of Array.from(elements).slice(0,4).entries()){
   animateOnce(el,[
-   {opacity:.38,translate:'0 '+(direction||1)*22+'px',scale:.987},
-   {opacity:1,translate:'0 0',scale:1}
-  ],{duration:330,delay:Math.min(n,4)*32,easing,fill:'backwards'})
+   {opacity:.66,translate:'0 '+(direction||1)*13+'px'},
+   {opacity:1,translate:'0 0'}
+  ],{duration:218,delay:n*16,easing,fill:'backwards'})
  }
 }
 const spaced=s=>String(s||'').replace(/^(\d{3})(\d{3})(\d{3})$/,'$1 $2 $3');
@@ -367,7 +367,7 @@ function layoutDiagram(board,locked){
  ${cells.map((id,index)=>{
    const name=id==='home'?'本机':id?devices.get(id)||id.slice(5):'';
    const kind=id==='home'?'home':id===active?'peer connected':id?'peer':'';
-   return `<div class="layoutCell ${id?'occupied':''} ${kind}" data-cell="${index}" ${id&&!locked?'data-move="true"':''}
+   return `<div class="layoutCell ${id?'occupied':''} ${kind}" data-cell="${index}" ${id?`data-layout-key="${esc(id)}"`:''} ${id&&!locked?'data-move="true"':''}
       ${id&&id===active&&m.link.trusted?'data-send-drop="true"':''} title="${esc(name||'空位')}">
       ${id?i('pc')+'<span>'+esc(name)+'</span>':''}</div>`
  }).join('')}</div>`
@@ -385,29 +385,70 @@ function keyPage(){
 document.addEventListener('pointerdown',e=>{
  const from=e.target.closest('.layoutCell[data-move]');
  if(!from||m?.sharing||e.button!==0||!e.isPrimary)return;
- gridDrag={id:e.pointerId,from:Number(from.dataset.cell),snapshot:layoutState(),x:e.clientX,y:e.clientY};
+ gridDrag={id:e.pointerId,from:Number(from.dataset.cell),element:from,snapshot:layoutState(),
+     x:e.clientX,y:e.clientY,rect:from.getBoundingClientRect(),frame:0};
  from.setPointerCapture(e.pointerId)
 });
-function gridSlot(e){
- return document.elementFromPoint(e.clientX,e.clientY)?.closest('.layoutCell')
+function gridSlot(x,y){
+ return document.elementFromPoint(x,y)?.closest('.layoutCell')
+}
+function dragPreview(state,x,y){
+ if(!state.ghost){
+   if(Math.hypot(x-state.x,y-state.y)<=5)return;
+   const ghost=state.element.cloneNode(true);
+   ghost.className+=' layoutGhost';
+   ghost.removeAttribute('data-send-drop');ghost.removeAttribute('data-move');ghost.removeAttribute('data-layout-key');
+   ghost.setAttribute('aria-hidden','true');
+   Object.assign(ghost.style,{left:state.rect.left+'px',top:state.rect.top+'px',width:state.rect.width+'px',height:state.rect.height+'px'});
+   document.body.appendChild(ghost);state.ghost=ghost;
+   state.element.classList.add('layoutOrigin');
+ }
+ state.ghost.style.transform='translate3d('+(x-state.x)+'px,'+(y-state.y)+'px,0)';
+ const target=gridSlot(x,y);
+ if(target===state.hover)return;
+ state.hover?.classList.remove('dropTarget');
+ state.hover=target;target?.classList.add('dropTarget')
+}
+function finishGridDrag(){
+ const d=gridDrag;if(!d)return;
+ gridDrag=null;cancelAnimationFrame(d.frame);
+ d.hover?.classList.remove('dropTarget');
+ d.element.classList.remove('layoutOrigin');d.ghost?.remove();
+ if(d.element.hasPointerCapture(d.id))d.element.releasePointerCapture(d.id)
 }
 document.addEventListener('pointermove',e=>{
- if(gridDrag?.id!==e.pointerId)return;
- document.querySelector('.layoutCell.dropTarget')?.classList.remove('dropTarget');
- gridSlot(e)?.classList.add('dropTarget')
+ const d=gridDrag;if(d?.id!==e.pointerId)return;
+ d.latest=[e.clientX,e.clientY];
+ if(!d.frame)d.frame=requestAnimationFrame(()=>{
+   d.frame=0;
+   if(gridDrag===d)dragPreview(d,...d.latest)
+ })
 });
 for(const type of ['pointerup','pointercancel','lostpointercapture'])document.addEventListener(type,e=>{
  const start=gridDrag;
  if(start?.id!==e.pointerId)return;
- gridDrag=null;
- const target=gridSlot(e);
- document.querySelector('.layoutCell.dropTarget')?.classList.remove('dropTarget');
- if(type==='pointerup'&&target&&!m?.sharing&&Math.hypot(e.clientX-start.x,e.clientY-start.y)>5){
-   const next=swapCells(start.snapshot.cells,start.from,Number(target.dataset.cell));
-   if(next)savePreference('layout.'+start.snapshot.n,JSON.stringify(next))
+ const target=gridSlot(e.clientX,e.clientY);
+ const changed=type==='pointerup'&&target&&!m?.sharing&&Math.hypot(e.clientX-start.x,e.clientY-start.y)>5
+   ?swapCells(start.snapshot.cells,start.from,Number(target.dataset.cell)):null;
+ const previous=new Map();
+ if(changed&&animated()){
+   for(const cell of document.querySelectorAll('.layoutCell[data-layout-key]')){
+      previous.set(cell.dataset.layoutKey,cell===start.element&&start.ghost
+        ?start.ghost.getBoundingClientRect():cell.getBoundingClientRect())
+   }
  }
- render()
+ finishGridDrag();
+ if(changed)savePreference('layout.'+start.snapshot.n,JSON.stringify(changed));
+ render();
+ if(previous.size)for(const cell of document.querySelectorAll('.layoutCell[data-layout-key]')){
+   const before=previous.get(cell.dataset.layoutKey),after=cell.getBoundingClientRect();
+   if(before&&(Math.abs(before.x-after.x)>2||Math.abs(before.y-after.y)>2)){
+     animateOnce(cell,[{translate:(before.x-after.x)+'px '+(before.y-after.y)+'px'},{translate:'0 0'}],
+       {duration:160,easing:'cubic-bezier(.22,.74,.26,1)'})
+   }
+ }
 },true);
+window.addEventListener('blur',()=>{if(gridDrag){finishGridDrag();render()}});
 function connectPage(){
  const peers=m.peers||[];
  return `<div class="rows"><section class="sheet connectionList">
@@ -928,6 +969,7 @@ function connectionFailure(){
 }
 function render(){
  if(!m)return;
+ if(gridDrag&&(tab!=='keys'||m.mini||m.sharing))finishGridDrag();
  if(m.mini){put('widget',widget());return}
  put('widget','');
  let nav=k=>btn(k,titles[k],k,tab===k?'on':'');

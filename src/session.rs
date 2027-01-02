@@ -382,16 +382,25 @@ pub(crate) fn run_session(
             if !dial { account_check = None; }
         }
         #[cfg(windows)]
-        let local_events = if wire.input_room() > 0 {
+        let local_events = if wire.input_room() > 0 && kvm.pending_input.is_none() {
             kvm.events.as_ref().filter(|_| !kvm.between && kvm.worker.as_ref().is_some_and(|t| !t.is_finished()))
                 .cloned().unwrap_or_else(crossbeam_channel::never)
         } else {
             crossbeam_channel::never()
         };
+        #[cfg(windows)]
+        // Read-ahead may have pulled a button or direction-change out of the
+        // channel. Drain it before newer samples even if a credit just opened.
+        let input_credit = if kvm.events.is_some() {
+            wire.input_credit()
+        } else { crossbeam_channel::never() };
+        #[cfg(target_os = "android")]
+        let input_credit = crossbeam_channel::never::<()>();
         #[cfg(target_os = "android")]
         let local_events = crossbeam_channel::never::<crate::input::InputEvent>();
         select! {
             recv(pulse)->_=>{},
+            recv(input_credit)->_=>{},
             recv(local_events)->event=>{
                 #[cfg(windows)]
                 if let Ok(event) = event { kvm.send_local_event(app, &wire, event)?; }
@@ -1218,6 +1227,7 @@ struct Kvm {
     deadline: Option<Instant>,
     capturing: Option<Arc<AtomicBool>>,
     events: Option<Receiver<InputEvent>>,
+    pending_input: Option<InputEvent>,
     injector: Option<input::Injector>,
     edge: bool,
     between: bool,
@@ -1481,6 +1491,7 @@ impl Kvm {
         self.capturing = Some(stop.clone());
         let (tx, rx) = bounded(256);
         self.events = Some(rx);
+        self.pending_input = None;
         let app = app.clone();
         self.worker = Some(thread::spawn(move || {
             let capture = if edge {
@@ -1498,6 +1509,7 @@ impl Kvm {
         if self.edge && self.id == Some(id) && self.events.is_some() && !self.between {
             self.between = true;
             self.events = None;
+            self.pending_input = None;
             if let Some(stop) = self.capturing.take() {
                 stop.store(true, Ordering::Release);
             }
@@ -1546,8 +1558,13 @@ impl Kvm {
         }
         Ok(())
     }
-    fn send_local_event(&self, app: &Shared, w: &Wire, event: InputEvent) -> Result<()> {
+    fn send_local_event(&mut self, app: &Shared, w: &Wire, event: InputEvent) -> Result<()> {
         if let Some(id) = self.id {
+            let event = if self.edge {
+                if let Some(rx) = &self.events {
+                    input::take_motion_batch(event,rx,&mut self.pending_input)
+                } else { event }
+            } else { event };
             if matches!(event, InputEvent::Begin) {
                 if let Some(sharing) = app.lock().unwrap().sharing.as_mut() { sharing.phase = "sending"; }
             }
@@ -1595,10 +1612,11 @@ impl Kvm {
         {
             return self.stop(app, w, id, true);
         }
-        if let Some(rx) = &self.events {
-            for e in rx.try_iter().take(w.input_room()) {
-                self.send_local_event(app, w, e)?;
-            }
+        for _ in 0..w.input_room() {
+            let next = self.pending_input.take()
+                .or_else(|| self.events.as_ref().and_then(|rx|rx.try_recv().ok()));
+            let Some(event) = next else { break; };
+            self.send_local_event(app, w, event)?;
         }
         Ok(())
     }

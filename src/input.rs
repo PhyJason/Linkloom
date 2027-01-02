@@ -431,18 +431,28 @@ impl Direction {
 struct Edge {
     armed: bool,
     since: Option<Instant>,
+    approach: Option<(i32, Instant)>,
 }
 impl Edge {
     fn hit(&mut self, distance: i32, now: Instant) -> bool {
-        // A pointer already parked there when approved must not activate.
-        if distance >= 6 {
-            self.armed = true;
-        }
-        if distance > 0 || !self.armed {
+        if distance > 0 {
+            if distance >= 6 {
+                self.armed = true;
+            }
+            self.approach = Some((distance, now));
             self.since = None;
             return false;
         }
-        now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(70)
+        // A pointer already parked there when approved must not activate.
+        if !self.armed { return false; }
+        // Measurable movement towards the edge is intent; no fixed dwell.
+        // A slow nudge uses a short dwell, and old samples can't count as a push.
+        if self.approach.take().is_some_and(|(previous, at)| {
+            (8..=48).contains(&previous) && now.duration_since(at) <= Duration::from_millis(65)
+        }) {
+            return true;
+        }
+        now.duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(22)
     }
 }
 
@@ -463,9 +473,36 @@ fn wait_edge(side: &str, stop: &AtomicBool) -> Result<Option<POINT>> {
             // Restore just inside the local edge so the next session won't bounce back.
             return Ok(Some(direction.inset(rect, pt)));
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(if distance <= 32 && !dragging { 5 } else { 15 }));
     }
     Ok(None)
+}
+
+/// Merge adjacent motion already waiting in the queue, without delaying the
+/// first sample. Direction changes and all non-motion input stay as barriers.
+pub(crate) fn take_motion_batch(
+    mut first: InputEvent,
+    rx: &crossbeam_channel::Receiver<InputEvent>,
+    pending: &mut Option<InputEvent>,
+) -> InputEvent {
+    let InputEvent::Move { ref mut dx, ref mut dy } = first else { return first; };
+    for _ in 0..15 {
+        let Ok(next) = rx.try_recv() else { break; };
+        if let InputEvent::Move { dx: x, dy: y } = &next {
+            let merge = |a: i16, b: i16| {
+                let sum = i32::from(a) + i32::from(b);
+                (a == 0 || b == 0 || a.signum() == b.signum())
+                    .then_some(sum).filter(|n| (-4096..=4096).contains(n)).map(|n| n as i16)
+            };
+            if let (Some(x),Some(y)) = (merge(*dx,*x),merge(*dy,*y)) {
+                (*dx,*dy)=(x,y);
+                continue;
+            }
+        }
+        *pending = Some(next);
+        break;
+    }
+    first
 }
 
 fn capture_impl(
@@ -846,16 +883,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edge_arms_interior_and_requires_a_brief_dwell() {
+    fn edge_crosses_on_intent_but_not_when_parked_or_stale() {
         let mut edge = Edge::default();
         let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
         assert!(!edge.hit(0, t));
-        assert!(!edge.hit(0, t + Duration::from_millis(80)));
-        assert!(!edge.hit(35, t + Duration::from_millis(90)));
-        assert!(!edge.hit(0, t + Duration::from_millis(100)));
-        assert!(!edge.hit(1, t + Duration::from_millis(140)));
-        assert!(!edge.hit(0, t + Duration::from_millis(150)));
-        assert!(edge.hit(0, t + Duration::from_millis(230)));
+        assert!(!edge.hit(0, at(100)));
+        assert!(!edge.hit(34, at(105)));
+        assert!(edge.hit(0, at(110)), "an active push does not wait for dwell");
+        let mut slow = Edge::default();
+        assert!(!slow.hit(20, at(0)));
+        assert!(!slow.hit(1, at(115)));
+        assert!(!slow.hit(0, at(120)));
+        assert!(!slow.hit(0, at(140)));
+        assert!(slow.hit(0, at(142)), "slow entry uses only the short fallback dwell");
+        let mut stale = Edge::default();
+        assert!(!stale.hit(18, t));
+        assert!(!stale.hit(0, at(400)), "a stale interior sample is not a fresh push");
+    }
+
+    #[test]
+    fn mouse_batches_preserve_buttons_turns_and_normal_distance() {
+        let (tx,rx) = crossbeam_channel::bounded(32);
+        let mv=|dx,dy| InputEvent::Move{dx,dy};
+        let click=InputEvent::Mouse{button:Button::Left,down:true};
+        tx.send(mv(40,2)).unwrap();
+        tx.send(click).unwrap();
+        tx.send(mv(15,2)).unwrap();
+        tx.send(mv(-7,2)).unwrap();
+        let mut next = None;
+        assert!(matches!(take_motion_batch(mv(10,5),&rx,&mut next),InputEvent::Move{dx:50,dy:7}));
+        assert!(matches!(next.take(),Some(InputEvent::Mouse{down:true,..})));
+        assert!(matches!(take_motion_batch(rx.recv().unwrap(),&rx,&mut next),InputEvent::Move{dx:15,dy:2}));
+        assert!(matches!(next.take(),Some(InputEvent::Move{dx:-7,dy:2})));
+        tx.send(mv(5,0)).unwrap();
+        assert!(matches!(take_motion_batch(mv(4096,0),&rx,&mut next),InputEvent::Move{dx:4096,dy:0}));
+        assert!(matches!(next,Some(InputEvent::Move{dx:5,dy:0})));
+    }
+
+    #[test]
+    fn busy_motion_preserves_total_distance_with_fewer_messages() {
+        let (tx,rx) = crossbeam_channel::bounded(256);
+        for _ in 0..240 { tx.try_send(InputEvent::Move{dx:3,dy:1}).unwrap(); }
+        let (mut messages,mut x,mut y)=(0,0,0);
+        let mut next=None;
+        while let Some(first)=next.take().or_else(||rx.try_recv().ok()){
+            let InputEvent::Move{dx,dy}=take_motion_batch(first,&rx,&mut next) else {panic!("unexpected event")};
+            x+=i32::from(dx);y+=i32::from(dy);messages+=1;
+        }
+        assert_eq!((x,y,messages),(720,240,15));
     }
 
     #[test]

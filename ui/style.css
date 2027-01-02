@@ -538,3 +538,7 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
 .gridOptions{margin:12px 0}
 .inlineDrop{border:1px dashed var(--accent);background:var(--field)}
 .deviceLine{padding:9px 0;border-top:1px solid var(--line)}
+
+.layoutCell.layoutOrigin{opacity:.33}
+.layoutCell.layoutGhost{position:fixed;z-index:36;margin:0;pointer-events:none;outline:1px solid var(--accent);box-shadow:0 7px 16px #152d3752}
+.layoutCell.dropTarget{outline:2px solid var(--accent);outline-offset:1px}

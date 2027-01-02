@@ -206,6 +206,8 @@ fn write_frame(s: &mut impl Write, b: &mut [u8], n: usize) -> Result<()> {
     Ok(s.write_all(&b[..n + 2])?)
 }
 
+const INPUT_WINDOW: usize = 32;
+
 pub struct Wire {
     pub code: String,
     pub(crate) account_channel: String,
@@ -214,6 +216,8 @@ pub struct Wire {
     pub(crate) video: video::MediaTx,
     pub(crate) tcp_ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
     control: Sender<Msg>,
+    #[cfg(windows)]
+    input_wake: Receiver<()>,
     close: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -227,13 +231,22 @@ struct WriteQueues {
     bulk: Receiver<Msg>,
     video: video::MediaRx,
     file_turn: bool,
+    #[cfg(windows)]
+    input_wake: Sender<()>,
 }
 
 impl WriteQueues {
+    fn take_control(&self, msg: Msg) -> Work {
+        #[cfg(windows)]
+        if self.control.len() < INPUT_WINDOW {
+            let _ = self.input_wake.try_send(());
+        }
+        Work::Message(msg)
+    }
     fn next(&mut self) -> Result<Work> {
         loop {
             match self.control.try_recv() {
-                Ok(msg) => return Ok(Work::Message(msg)),
+                Ok(msg) => return Ok(self.take_control(msg)),
                 Err(TryRecvError::Disconnected) => anyhow::bail!("控制通道已关闭"),
                 Err(TryRecvError::Empty) => {}
             }
@@ -250,7 +263,7 @@ impl WriteQueues {
                 return Ok(Work::Video);
             }
             crossbeam_channel::select_biased! {
-                recv(self.control) -> m => return Ok(Work::Message(m?)),
+                recv(self.control) -> m => return Ok(self.take_control(m?)),
                 recv(self.bulk) -> m => {
                     self.file_turn = false;
                     return Ok(Work::Message(m?));
@@ -381,6 +394,8 @@ impl Wire {
         let enc = cipher.clone();
         let (tx, outgoing) = bounded(8);
         let (control, priority) = bounded(64);
+        #[cfg(windows)]
+        let (input_credit, input_wake) = bounded(1);
         let (incoming, rx) = bounded(12);
         let (video, media) = video::mailbox();
         let close_writer = close.clone();
@@ -394,6 +409,8 @@ impl Wire {
                     bulk: outgoing,
                     video: media,
                     file_turn: false,
+                    #[cfg(windows)]
+                    input_wake: input_credit,
                 };
                 loop {
                     let (size, secret, media) = match queues.next()? {
@@ -466,12 +483,16 @@ impl Wire {
             tcp_ipv4: None,
             close,
             control,
+            #[cfg(windows)]
+            input_wake,
         })
     }
     pub fn input_room(&self) -> usize {
         // Reserve half the control slots for cancellation, receipts and heartbeat.
-        32usize.saturating_sub(self.control.len())
+        INPUT_WINDOW.saturating_sub(self.control.len())
     }
+    #[cfg(windows)]
+    pub(crate) fn input_credit(&self) -> Receiver<()> { self.input_wake.clone() }
     pub fn heartbeats(&self) -> Sender<Msg> {
         self.control.clone()
     }
@@ -499,6 +520,22 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn released_control_slot_wakes_input_immediately() -> Result<()> {
+        let (tx,control)=bounded(64);
+        let (_bulk_tx,bulk)=bounded(8);
+        let (_video_tx,video)=video::mailbox();
+        let (input_wake,notice)=bounded(1);
+        let mut queues=WriteQueues{control,bulk,video,file_turn:false,input_wake};
+        for _ in 0..INPUT_WINDOW { tx.try_send(Msg::Ping)?; }
+        assert!(notice.is_empty());
+        assert!(matches!(queues.next()?,Work::Message(Msg::Ping)));
+        notice.try_recv()?;
+        assert_eq!(queues.control.len(),INPUT_WINDOW-1);
+        Ok(())
+    }
+
     #[test]
     fn invalid_chunks() {
         for bad in [vec![], vec![0, 0, 1], vec![0; 5], vec![0; 61446]] {
@@ -544,7 +581,10 @@ mod tests {
         let (file, bulk) = bounded(8);
         let (screen, video) = video::mailbox();
         let stream = Arc::default();
-        let mut queues = WriteQueues { control, bulk, video, file_turn: false };
+        let mut queues = WriteQueues { control, bulk, video, file_turn: false,
+            #[cfg(windows)]
+            input_wake: bounded(1).0,
+        };
         screen.frame(&stream, 1, video::Frame { jpeg: vec![5; 80_000], x: 0, y: 0 })?;
         file.send(Msg::Chunk(2, vec![10]))?;
         file.send(Msg::Chunk(2, vec![20]))?;
