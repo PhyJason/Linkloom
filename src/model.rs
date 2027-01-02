@@ -342,6 +342,9 @@ pub struct Model {
     pub listening: (bool, bool),
     #[serde(skip)]
     pub network_epoch: u64,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub network_applied: u64,
     pub nics: Vec<Nic>,
     pub peers: Vec<Peer>,
     pub listen_error: String,
@@ -413,6 +416,8 @@ impl Model {
             #[cfg(windows)]
             listening: (false, false),
             network_epoch: 0,
+            #[cfg(windows)]
+            network_applied: 0,
             nics: vec![],
             peers: vec![],
             listen_error: String::new(),

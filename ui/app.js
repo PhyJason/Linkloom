@@ -411,7 +411,7 @@ for(const type of ['pointerup','pointercancel','lostpointercapture'])document.ad
 function connectPage(){
  const peers=m.peers||[];
  return `<div class="rows"><section class="sheet connectionList">
- ${rowTitle('附近设备','wifi',btn('repairDirect','一键修复','tools','primary tiny',0,!!m.link.phase))}
+ ${rowTitle('附近设备','wifi',btn('repairDirect','快速修复','tools','primary tiny',0,!!m.link.phase))}
  ${peers.length?peers.map(p=>`<div class="row deviceLine"><span class="square">${i('pc')}</span><div class="grow"><b>${esc(p.name)}</b><small>${esc(p.route+' · '+p.ip)}</small></div>${btn('direct','连接','link','white tiny',p.ip,!!m.link.phase)}</div>`).join(''):`<p class="fine muted">暂未发现设备。请在另一台电脑打开 AISlope，再用它的 IPv4 手动连接。</p>`}
  <div class="buttons">${btn('manual','手动输入 IP','link','white',0,!!m.link.phase)}${btn('relay','自建中继','relay','white',0,!!m.link.phase)}</div>
  </section>${ready()&&m.link.trusted?`<section class="sheet inlineDrop" data-send-drop="true">${rowTitle('拖文件到这里，发送给 '+m.link.peer,'send')}<small class="fine muted">从资源管理器拖入。对方在接收目录里收到副本。</small></section>`:''}</div>`
@@ -765,9 +765,9 @@ function historyPage(){
 function networkSummary(){
  const busy=!!m.net_busy,report=m.net_report||'';
  return `<div class="fixbox">
-   <div class="space"><b>${i('wifi')} 本机网络</b>${btn('diagnose',busy?'处理中…':'运行诊断','tools','white tiny',0,busy||!!m.link.phase)}</div>
+   <div class="space"><b>${i('wifi')} 本机网络</b>${btn('diagnose','详细检测','tools','white tiny',0,busy||!!m.link.phase)}</div>
    <p class="selectable">${m.nics.map(n=>esc(n.route+' · '+n.ip)).join('<br>')||'未发现可用的局域网 IPv4，请检查网络连接。'}</p>
-   ${busy?'<div class="sweep"></div>':report?`<pre class="netReport selectable">${esc(report)}</pre>`:''}
+   ${busy?'<div class="sweep"></div>':''}${report?`<pre class="netReport selectable">${esc(report)}</pre>`:''}
    <p>${!m.config.visible?'本机未开启可见性，请到「设置 → 网络与诊断」打开。':esc(m.listen_error||m.discovery_error||'诊断只读，无需管理员权限。可用另一端手动连接本机 IP，确认是哪一端的入站连接受阻。')}</p>
    </div>`
 }
@@ -1076,10 +1076,10 @@ function modal(){
  }else if(panel==='repair'&&!l.phase){
    const networks=m.net_candidates||[];
    title='连接修复';key=JSON.stringify(['repair',m.sid,m.net_busy,m.net_report,m.nics,networks,m.listen_error,m.discovery_error,m.config.visible]);
-   body=`<ol class="repairSteps"><li>刷新网卡与地址，开启 AISlope 可见性。</li><li>重新绑定 TCP/UDP 47830 并广播，列出占用端口的进程。</li><li>缺少规则时，只为本程序添加专用网络、本地子网的入站规则；需要管理员确认。</li><li>复查结果；如果刚才填过对端 IP，会重试一次这条连接。</li></ol>${networkSummary()}
+   body=`<p><b>快速修复</b>只刷新网卡、监听和广播；上次用 IP 连失败时会重试一次。<b>详细检测</b>可查看端口占用；需要修改入站规则时再点<b>修复防火墙</b>。</p>${networkSummary()}
      ${networks.length?`<div class="fixbox trustNetwork"><b>公用网络</b><label>选择网络<select id="repairNetwork">${networks.map(n=>`<option value="${n.index}">${esc(n.name+' · '+n.alias+' · '+n.addresses.join(', '))}</option>`).join('')}</select></label>
       ${btn('trustNetworkOpen','设为专用并修复','wifi','white',0,m.net_busy||!m.config.visible)}</div>`:''}`;
-   actions=btn('undoRepair','撤销规则','','white',0,m.net_busy)+btn('repairRun','开始一键修复','wifi','primary',0,m.net_busy)
+   actions=btn('undoRepair','撤销规则','','text',0,m.net_busy)+btn('applyRepair','修复防火墙','lock','white',0,m.net_busy)+btn('repairRun','快速修复','wifi','primary',0,m.net_busy)
  }else if(panel==='trustNetwork'&&networkTarget&&!l.phase&&!m.net_busy){
    title='设为专用网络？';key='trustNetwork'+networkTarget.fingerprint;
    body=`<p><b>${esc(networkTarget.name)}</b> · ${esc(networkTarget.alias)}<br>${esc(networkTarget.addresses.join(', '))}</p>`;
@@ -1250,9 +1250,7 @@ function act(op,id){
     if(!m.link.phase&&!m.net_busy)send('repairConnect',m.last_error&&lastDirect?lastDirect:{});
     break;
   case 'repair':
-    bookPreset=networkTarget=null;panel='repair';
-    if(!m.link.phase&&!m.net_busy)send('diagnose');
-    break;
+    bookPreset=networkTarget=null;panel='repair';break;
   case 'repairRun':if(!m.link.phase&&!m.net_busy&&panel==='repair')send('repairConnect',m.last_error&&lastDirect?lastDirect:{});break;
   case 'repairBack':networkTarget=null;panel='repair';break;
   case 'trustNetworkOpen':{

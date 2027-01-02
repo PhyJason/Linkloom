@@ -14,25 +14,33 @@ try {
     if ($types -contains 'DomainAuthenticated') { 'domain' }
     'profiles'
 } catch { 'profile-unavailable' }
-try {
-    Import-Module ($PSHOME + '\Modules\NetAdapter\NetAdapter.psd1')
-    Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
-    $ours = [int]$env:LINKLOOM_PID
-    $owners = @()
-    try { $owners += @(Get-NetTCPConnection -LocalPort 47830 -State Listen | Select-Object -ExpandProperty OwningProcess) } catch {}
-    try { $owners += @(Get-NetUDPEndpoint -LocalPort 47830 | Select-Object -ExpandProperty OwningProcess) } catch {}
-    foreach ($owner in @($owners | Sort-Object -Unique | Where-Object {$_ -and $_ -ne $ours} | Select-Object -First 4)) {
-        $proc = Get-Process -Id $owner -ErrorAction SilentlyContinue
-        if ($proc) {
-            $name = $proc.ProcessName -replace '[^a-zA-Z0-9_. ()-]',''
-            if ($name.Length -gt 96) { $name = $name.Substring(0,96) }
-            'port-owner ' + $owner + ' ' + $name
+if ($env:LINKLOOM_PORTS_OK -ne '1') {
+    try {
+        Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
+        $ours = [int]$env:LINKLOOM_PID
+        $owners = @()
+        try { $owners += @(Get-NetTCPConnection -LocalPort 47830 -State Listen | Select-Object -ExpandProperty OwningProcess) } catch {}
+        try { $owners += @(Get-NetUDPEndpoint -LocalPort 47830 | Select-Object -ExpandProperty OwningProcess) } catch {}
+        foreach ($owner in @($owners | Sort-Object -Unique | Where-Object {$_ -and $_ -ne $ours} | Select-Object -First 4)) {
+            $proc = Get-Process -Id $owner -ErrorAction SilentlyContinue
+            if ($proc) {
+                $name = $proc.ProcessName -replace '[^a-zA-Z0-9_. ()-]',''
+                if ($name.Length -gt 96) { $name = $name.Substring(0,96) }
+                'port-owner ' + $owner + ' ' + $name
+            }
         }
-    }
-    $physical = @(Get-NetAdapter -Physical)
-    foreach ($profile in @($profiles | Where-Object NetworkCategory -eq 'Public' | Select-Object -First 8)) {
-        $identity = Get-LanProfileIdentity $profile $physical
-        if ($identity) { 'candidate ' + ($identity | ConvertTo-Json -Compress) }
+    } catch { 'ports-unavailable' }
+}
+try {
+    $public = @($profiles | Where-Object NetworkCategory -eq 'Public' | Select-Object -First 8)
+    if ($public.Count) {
+        Import-Module ($PSHOME + '\Modules\NetAdapter\NetAdapter.psd1')
+        Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
+        $physical = @(Get-NetAdapter -Physical)
+        foreach ($profile in $public) {
+            $identity = Get-LanProfileIdentity $profile $physical
+            if ($identity) { 'candidate ' + ($identity | ConvertTo-Json -Compress) }
+        }
     }
 } catch { 'candidates-unavailable' }
 function MatchesPort($values) {
@@ -51,7 +59,11 @@ try {
     $found = @{}
     $app = $env:LINKLOOM_PROGRAM -replace '^\\\\\?\\',''
     if (!$app) { exit 2 }
-    $filters = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore | Where-Object { $_.Program -eq $app })
+    try { $filters = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $app) }
+    catch {
+        if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+        $filters = @()
+    }
     foreach ($filter in $filters) {
         foreach ($r in @($filter | Get-NetFirewallRule)) {
             if ($r.Enabled -ne 'True') { continue }

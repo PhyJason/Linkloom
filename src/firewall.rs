@@ -31,19 +31,74 @@ use windows_sys::{
 };
 
 pub fn diagnose(app: &Shared) -> Result<()> {
-    task(app, None, None, None)
+    task(app, None, None)
 }
 
 pub fn change(app: &Shared, enable: bool) -> Result<()> {
-    task(app, Some(enable), None, None)
+    task(app, Some(enable), None)
 }
 
 pub fn trust_and_repair(app: &Shared, index: u32, fingerprint: String) -> Result<()> {
-    task(app, Some(true), Some((index, fingerprint)), None)
+    task(app, Some(true), Some((index, fingerprint)))
+}
+
+const QUICK_LIMIT: Duration = Duration::from_millis(1200);
+
+fn refresh_received(applied: u64, requested: u64) -> bool {
+    applied == requested
 }
 
 pub fn one_click(app: &Shared, target: Option<crate::session::Target>) -> Result<()> {
-    task(app, None, None, Some(target))
+    let mut m = app.lock().unwrap();
+    ensure!(!m.stopped && !m.mini && m.link.phase.is_empty() && m.sharing.is_none(),
+        "请先断开设备，再刷新连接");
+    ensure!(!m.net_busy, "网络操作正在进行");
+    if !m.config.visible {
+        let mut config = m.config.clone();
+        config.visible = true;
+        config.save()?;
+        m.config = config;
+    }
+    m.network_epoch = m.network_epoch.wrapping_add(1);
+    let epoch = m.network_epoch;
+    m.net_busy = true;
+    m.net_report = "正在刷新网卡和局域网广播…".into();
+    let app = app.clone();
+    thread::Builder::new().name("lan-refresh".into()).spawn(move || {
+        let start = Instant::now();
+        let (seen, local_ready) = loop {
+            let mut m = app.lock().unwrap();
+            let seen = refresh_received(m.network_applied, epoch);
+            if seen || m.stopped || start.elapsed() >= QUICK_LIMIT {
+                m.net_busy = false;
+                let (message, ready) = if !seen {
+                    ("尚未收到本机刷新结果，后台会继续刷新。", false)
+                } else if !m.listening.0 || !m.listening.1 {
+                    ("TCP 或 UDP 47830 未能监听。请退出旧版重复实例，或点「详细检测」看占用者。", false)
+                } else if m.nics.is_empty() {
+                    ("监听已就绪，但没有可用内网 IPv4。请检查 Wi‑Fi 或网线。", false)
+                } else if !m.discovery_error.is_empty() {
+                    ("监听已就绪，广播发送有异常；也可用对端 IPv4 直连。", true)
+                } else {
+                    ("监听已就绪，已刷新网卡并重新广播。尚未验证对端网络。", true)
+                };
+                m.net_report = format!("{message}（本机刷新 {} ms）\n没有修改防火墙；需要放行时点「修复防火墙」。",
+                    start.elapsed().as_millis());
+                m.note(message);
+                break (seen, ready);
+            }
+            drop(m);
+            thread::sleep(Duration::from_millis(25));
+        };
+        if seen && local_ready {
+            if let Some(target) = target {
+                if let Err(e) = crate::session::connect(&app,target) {
+                    app.lock().unwrap().note(format!("本机已刷新，重试未能发起：{e}"));
+                }
+            }
+        }
+    }).inspect_err(|_|m.net_busy=false)?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,16 +136,13 @@ fn candidates(m: &crate::model::Model, raw: &str) -> Vec<NetworkCandidate> {
         .collect()
 }
 
-fn task(
-    app: &Shared, change: Option<bool>, trust: Option<(u32, String)>,
-    one_click: Option<Option<crate::session::Target>>,
-) -> Result<()> {
+fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Result<()> {
     let mut m = app.lock().unwrap();
     ensure!(
         !m.stopped && !m.mini && m.link.phase.is_empty() && m.sharing.is_none(),
-        "请先断开设备，再调整防火墙"
+        "请先断开设备，再操作防火墙"
     );
-    ensure!(!m.net_busy, "请等待本次防火墙操作结束");
+    ensure!(!m.net_busy, "网络操作正在进行");
     if let Some((index, fingerprint)) = trust.as_ref() {
         ensure!(m.config.visible, "请先开启局域网可见");
         ensure!(
@@ -98,81 +150,53 @@ fn task(
             "所选网络已变化，请重新运行诊断并核对网络"
         );
     }
-    if one_click.is_some() {
-        if !m.config.visible {
-            let mut config = m.config.clone();
-            config.visible = true;
-            config.save()?;
-            m.config = config;
-        }
-        m.network_epoch = m.network_epoch.wrapping_add(1);
-    }
-    let repair = one_click.is_some();
+    let ports_ok = m.listening.0 && m.listening.1;
     m.net_busy = true;
-    m.net_report.clear();
+    m.net_report = if change.is_some() {
+        "正在等待管理员确认或 Windows 防火墙返回结果…".into()
+    } else {
+        "正在运行详细检测（只读）…".into()
+    };
     m.net_candidates.clear();
     let app = app.clone();
-    thread::Builder::new()
-        .name("firewall".into())
-        .spawn(move || {
+    thread::Builder::new().name("firewall".into()).spawn(move || {
+        if let Some(enable) = change {
             let target = trust.as_ref().map(|(index, fingerprint)| (*index, fingerprint.as_str()));
-            let result = if repair {
-                let scan = inspect().unwrap_or_default();
-                let has = |key: &str| scan.lines().any(|s| s.trim() == key);
-                if scan.lines().any(|line| line.starts_with("port-owner ")) {
-                    Some(Err(anyhow::anyhow!("端口被其他进程占用，添加防火墙规则无法释放端口")))
-                } else if has("private") && has("tcp") && has("udp") {
-                    Some(Ok("已刷新网卡、重绑监听并重新广播；本机专用网络已有 TCP/UDP 放行，无需重复修改".into()))
-                } else {
-                    Some(run(true, None).map(|msg| format!("已刷新网卡、重绑监听并重新广播；{msg}")))
-                }
-            } else {
-                change.map(|enable| run(enable, target))
-            };
-            let rescan = (change == Some(true) || repair) && matches!(result, Some(Ok(_)));
-            let scan = if result.is_none() || rescan || trust.is_some() || repair {
-                Some(inspect().unwrap_or_default())
-            } else {
-                None
-            };
+            // The elevated command verifies the active rules itself. Don't rerun
+            // the slower read-only diagnostic before or after that operation.
+            let result = run(enable, target);
             let mut m = app.lock().unwrap();
             m.net_busy = false;
-            if let Some(data) = scan {
-                m.net_report = report(&m, &data);
-                m.net_candidates = candidates(&m, &data);
-                if rescan {
-                    let message = result.and_then(Result::ok).unwrap_or_default();
-                    m.net_report.insert_str(0, &format!("{message}。以下是本机复查，尚未验证对端连接。\n"));
-                    m.note("本机修复已完成；若仍找不到，请在对端也运行修复，或用对端 IPv4 直连");
-                } else if let Some(Err(error)) = result {
-                    let message = error.to_string();
-                    m.net_report.insert_str(0, &format!("{message}\n"));
-                    m.note(message);
-                } else {
-                    m.note("本机诊断已完成，可在「连接修复」查看结果");
+            let message = match result {
+                Ok(message) if enable => {
+                    m.network_epoch = m.network_epoch.wrapping_add(1);
+                    format!("{message}。规则已在系统中复核，正在重新广播；尚未验证对端。")
                 }
-            } else if let Some(message) = result {
-                let message = message.unwrap_or_else(|e| e.to_string());
-                m.net_report = message.clone();
-                m.note(message);
-            }
-            drop(m);
-            if rescan {
-                if let Some(Some(target)) = one_click {
-                    if let Err(e) = crate::session::connect(&app, target) {
-                        app.lock().unwrap().note(format!("本机已复查，无法重试连接：{e}"));
+                Ok(message) => message,
+                Err(e) => e.to_string(),
+            };
+            m.net_report = message.clone();
+            m.note(message);
+        } else {
+            let result = inspect(ports_ok);
+            let mut m = app.lock().unwrap();
+            m.net_busy = false;
+            match result {
+                Ok((raw, timed_out)) => {
+                    m.net_report = report(&m, &raw);
+                    m.net_candidates = candidates(&m, &raw);
+                    if timed_out {
+                        m.net_report.insert_str(0, "详细检测已到时间上限；以下为已返回的部分结果。\n");
                     }
+                    m.note(if timed_out { "已显示部分诊断结果" } else { "详细检测已完成" });
+                }
+                Err(e) => {
+                    m.net_report = format!("无法读取系统策略：{e}");
+                    m.note("无法读取系统策略");
                 }
             }
-        })
-        .inspect_err(|_| m.net_busy = false)?;
-    m.note(if repair {
-        "正在刷新网卡和监听；缺少本机专用网络规则时会请求管理员确认"
-    } else if change.is_some() {
-        "请确认 Windows PowerShell 的管理员授权，等待系统返回结果"
-    } else {
-        "正在检查本机端口与防火墙策略，不更改设置"
-    });
+        }
+    }).inspect_err(|_| m.net_busy = false)?;
     Ok(())
 }
 
@@ -180,7 +204,7 @@ fn task(
 // Output is deliberately restricted to a small vocabulary of status tokens.
 const INSPECT: &str = include_str!("network_status.ps1");
 const NETWORK_IDENTITY: &str = include_str!("network_identity.ps1");
-fn inspect() -> Result<String> {
+fn inspect(ports_ok: bool) -> Result<(String, bool)> {
     if cfg!(test) {
         bail!("测试不读取真实防火墙")
     }
@@ -193,6 +217,7 @@ fn inspect() -> Result<String> {
         .current_dir(&dir)
         .env("LINKLOOM_PROGRAM", std::env::current_exe()?)
         .env("LINKLOOM_PID", std::process::id().to_string())
+        .env("LINKLOOM_PORTS_OK", if ports_ok {"1"} else {"0"})
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -214,17 +239,17 @@ fn inspect() -> Result<String> {
             Ok::<_, std::io::Error>(output)
         });
         let start = Instant::now();
-        loop {
-            if child.try_wait()?.is_some() { break; }
-            if start.elapsed() > Duration::from_secs(15) {
+        let timed_out = loop {
+            if child.try_wait()?.is_some() { break false; }
+            if start.elapsed() >= Duration::from_secs(6) {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("系统策略查询超时")
+                break true;
             }
-            thread::sleep(Duration::from_millis(80));
-        }
+            thread::sleep(Duration::from_millis(50));
+        };
         let bytes = reader.join().map_err(|_| anyhow::anyhow!("诊断读取中断"))??;
-        Ok(String::from_utf8(bytes)?)
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), timed_out))
     })
 }
 
@@ -289,7 +314,7 @@ fn report(m: &crate::model::Model, raw: &str) -> String {
                 .iter()
                 .any(|key| has(key))
         {
-            lines.push("若双方都在同一个可信专用网络，可尝试「一键修复」补充本机入站规则");
+            lines.push("若双方都在同一个可信专用网络，可尝试「修复防火墙」补充本机入站规则");
         }
     }
     if !has("checked") || !has("profiles") {
@@ -363,11 +388,15 @@ function Owned($rule, $proto) {
         ($addr.RemoteAddress -join ',') -eq 'LocalSubnet'
     )
 }
-$local = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name.StartsWith($prefix) })
 $create = @()
 $remove = @()
 foreach ($proto in 'TCP','UDP') {
-    $r = @($local | Where-Object { $_.Name -eq ($prefix + $proto) })
+    try {
+        $r = @(Get-NetFirewallRule -PolicyStore PersistentStore -Name ($prefix + $proto))
+    } catch {
+        if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { exit 20 }
+        $r = @()
+    }
     if (!$r.Count) { $create += $proto }
     elseif ($r.Count -eq 1 -and (Owned $r[0] $proto)) { $remove += $r[0] }
     else { exit 13 }
@@ -515,6 +544,7 @@ fn run(enable: bool, trust: Option<(u32, &str)>) -> Result<String> {
         17 => "网络已变化或不再是公用网络，没有更改。请重新诊断并核对所选网络",
         18 => "未能确认完整回滚。请在 Windows 设置中核对该网络类别和 Linkloom LAN 规则",
         19 => "设为专用或新增规则未成功，本次更改已回滚。请核对网络或联系管理员",
+        20 => "无法读取本程序的现有防火墙规则，未做更改",
         _ => "系统防火墙操作失败，请确认管理员权限和系统策略",
     };
     ensure!(code == 0, "{message}");
@@ -524,6 +554,42 @@ fn run(enable: bool, trust: Option<(u32, &str)>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_refresh_waits_for_the_listener_not_a_full_diagnostic() -> Result<()> {
+        use crate::model::{default_side, Config, Model};
+        let app = Model::new(Config {
+            name: "Test machine".into(),
+            visible: true,
+            dir: Default::default(),
+            side: default_side(),
+            encrypted: true,
+            password: String::new(),
+        });
+        crate::lan::start_local_test(app.clone());
+        let result = (|| -> Result<()> {
+            for expected in 1..=2 {
+                let start = Instant::now();
+                one_click(&app, None)?;
+                loop {
+                    let m = app.lock().unwrap();
+                    if !m.net_busy {
+                        assert_eq!(m.network_applied, expected);
+                        assert_eq!(m.listening, (true, true));
+                        assert!(m.net_report.contains("本机刷新"));
+                        println!("loopback listener refresh {expected}: {} ms", start.elapsed().as_millis());
+                        break;
+                    }
+                    ensure!(start.elapsed() < Duration::from_secs(2), "listener refresh stalled");
+                    drop(m);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        })();
+        app.lock().unwrap().stopped = true;
+        result
+    }
 
     #[test]
     fn network_candidates_require_a_known_lan_address_and_safe_identity() {

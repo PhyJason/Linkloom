@@ -240,6 +240,15 @@ fn discover(app: &Shared, udp: &UdpSocket, ifaces: &[Adapter]) {
     }
 }
 pub fn start(app: Shared) {
+    start_listener(app, ("0.0.0.0", PORT), true);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn start_local_test(app: Shared) {
+    start_listener(app, ("127.0.0.1", 0), false);
+}
+
+fn start_listener(app: Shared, bind: (&'static str, u16), broadcast: bool) {
     thread::spawn(move || {
         let mut ifaces = vec![];
         let mut tcp = None;
@@ -255,9 +264,9 @@ pub fn start(app: Shared) {
                 (m.config.clone(), m.network_epoch)
             };
             if current_epoch != epoch {
+                // Refresh adapters, announce immediately, and retry only missing
+                // listeners. Closing healthy sockets needlessly drops discovery.
                 epoch = current_epoch;
-                tcp = None;
-                udp = None;
                 next = Instant::now();
             }
             if !cfg.visible {
@@ -272,7 +281,7 @@ pub fn start(app: Shared) {
                 let mut discovery_error = String::new();
                 if cfg.visible {
                     if tcp.is_none() {
-                        tcp = TcpListener::bind(("0.0.0.0", PORT))
+                        tcp = TcpListener::bind(bind)
                             .and_then(|t| {
                                 t.set_nonblocking(true)?;
                                 Ok(t)
@@ -283,7 +292,7 @@ pub fn start(app: Shared) {
                         }
                     }
                     if udp.is_none() {
-                        udp = UdpSocket::bind(("0.0.0.0", PORT))
+                        udp = UdpSocket::bind(bind)
                             .and_then(|s| {
                                 s.set_nonblocking(true)?;
                                 Ok(s)
@@ -293,7 +302,7 @@ pub fn start(app: Shared) {
                     if udp.is_none() {
                         discovery_error = format!("UDP {PORT} 不可用，请手动连接");
                     }
-                    if tcp.is_some() {
+                    if broadcast && tcp.is_some() {
                         if let Err(e) = announce(&ifaces, &cfg.name) {
                             discovery_error = e.to_string();
                         }
@@ -306,6 +315,7 @@ pub fn start(app: Shared) {
                 #[cfg(windows)]
                 {
                     m.listening = (tcp.is_some(), udp.is_some());
+                    m.network_applied = epoch;
                 }
                 m.nics = ifaces.iter().map(|a| a.nic.clone()).collect();
                 m.peers
