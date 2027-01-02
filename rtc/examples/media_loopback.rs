@@ -32,6 +32,7 @@ use webrtc::{
     interceptor::registry::Registry,
     media::Sample,
     peer_connection::{configuration::RTCConfiguration, RTCPeerConnection},
+    rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
     rtp::{
         codecs::{h264::H264Packet, opus::OpusPacket},
         packetizer::Depacketizer,
@@ -229,8 +230,8 @@ async fn probe(input: Bytes, profile: String, source: &str) -> Result<()> {
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .build();
-    let tx = api.new_peer_connection(RTCConfiguration::default()).await?;
-    let rx = api.new_peer_connection(RTCConfiguration::default()).await?;
+    let tx = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
+    let rx = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
     let control = tx.create_data_channel(LABEL, None).await?;
     let (ready_send, ready) = mpsc::channel(1);
     control.on_open(Box::new(move || {
@@ -262,13 +263,24 @@ async fn probe(input: Bytes, profile: String, source: &str) -> Result<()> {
     }));
     let (frames_send, mut frames) = mpsc::channel(2);
     let expected = input.clone();
+    let weak_rx = Arc::downgrade(&rx);
     rx.on_track(Box::new(move |track, _, _| {
         let frames_send = frames_send.clone();
         let expected = expected.clone();
         let kind = track.kind();
+        let receiver_pc = weak_rx.clone();
         tokio::spawn(async move {
             let result = match kind {
-                RTPCodecType::Video => receive_h264(track, expected).await,
+                RTPCodecType::Video => async {
+                    let ssrc = track.ssrc();
+                    let count = receive_h264(track, expected).await?;
+                    let pc = receiver_pc.upgrade().context("receiver closed")?;
+                    pc.write_rtcp(&[Box::new(PictureLossIndication {
+                        sender_ssrc: 0,
+                        media_ssrc: ssrc,
+                    })]).await?;
+                    Ok(count)
+                }.await,
                 RTPCodecType::Audio => receive_opus(track).await,
                 _ => Err(anyhow::anyhow!("unexpected RTP track")),
             };
@@ -286,10 +298,20 @@ async fn probe(input: Bytes, profile: String, source: &str) -> Result<()> {
         "audio".into(),
         "probe".into(),
     ));
-    for track in [video.clone(), audio.clone()] {
-        let sender = tx.add_track(track).await?;
-        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
-    }
+    let (pli_tx, pli_rx) = mpsc::channel(1);
+    let sender = tx.add_track(video.clone()).await?;
+    let expected_ssrc = sender.get_parameters().await.encodings[0].ssrc;
+    let video_feedback = tokio::spawn(async move {
+        while let Ok((packets, _)) = sender.read_rtcp().await {
+            for packet in packets {
+                if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
+                    let _ = pli_tx.try_send(pli.media_ssrc);
+                }
+            }
+        }
+    });
+    let sender = tx.add_track(audio.clone()).await?;
+    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
     offer_to(&tx, &rx, true).await?;
     offer_to(&rx, &tx, false).await?;
     expect_signal(ready, "open control channel").await?;
@@ -346,9 +368,12 @@ async fn probe(input: Bytes, profile: String, source: &str) -> Result<()> {
     }
     let packet_count = video_count.context("H.264 not received")?;
     let audio_packets = audio_count.context("Opus not received")?;
+    ensure!(expect_signal(pli_rx, "video keyframe feedback").await? == expected_ssrc,
+        "PLI did not target the sending video track");
+    video_feedback.abort();
     tx.close().await?;
     rx.close().await?;
-    println!("127.0.0.1: H.264 {packet_count} RTP packets -> {} exact Annex B bytes ({source}); Opus {audio_packets} exact 20 ms RTP packets; DataChannel echo passed", input.len());
+    println!("127.0.0.1: H.264 {packet_count} RTP packets -> {} exact Annex B bytes ({source}); Opus {audio_packets} exact 20 ms RTP packets; DataChannel echo and RTCP PLI passed", input.len());
     Ok(())
 }
 
