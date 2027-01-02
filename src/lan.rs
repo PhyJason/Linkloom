@@ -191,7 +191,9 @@ fn announce(ifaces: &[Adapter], name: &str) -> Result<()> {
                 let udp = UdpSocket::bind((a.ip, 0))?;
                 udp.set_broadcast(true)?;
                 udp.set_ttl(1)?;
-                udp.send_to(bytes.as_bytes(), (addr, PORT))?;
+                let directed = udp.send_to(bytes.as_bytes(), (addr, PORT));
+                let local = udp.send_to(bytes.as_bytes(), (Ipv4Addr::BROADCAST, PORT));
+                directed.or(local)?;
                 Ok(())
             };
             failed |= send().is_err();
@@ -243,14 +245,21 @@ pub fn start(app: Shared) {
         let mut tcp = None;
         let mut udp = None;
         let mut next = Instant::now();
+        let mut epoch = 0;
         loop {
-            let cfg = {
+            let (cfg, current_epoch) = {
                 let m = app.lock().unwrap();
                 if m.stopped {
                     return;
                 }
-                m.config.clone()
+                (m.config.clone(), m.network_epoch)
             };
+            if current_epoch != epoch {
+                epoch = current_epoch;
+                tcp = None;
+                udp = None;
+                next = Instant::now();
+            }
             if !cfg.visible {
                 udp = None;
                 tcp = None;

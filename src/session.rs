@@ -12,8 +12,6 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use crossbeam_channel::{bounded, select, Receiver, Sender};
-#[cfg(windows)]
-use std::sync::mpsc;
 use std::{
     net::{Ipv4Addr, TcpStream},
     sync::{
@@ -383,8 +381,23 @@ pub(crate) fn run_session(
             }
             if !dial { account_check = None; }
         }
+        #[cfg(windows)]
+        let local_events = if wire.input_room() > 0 {
+            kvm.events.as_ref().filter(|_| !kvm.between && kvm.worker.as_ref().is_some_and(|t| !t.is_finished()))
+                .cloned().unwrap_or_else(crossbeam_channel::never)
+        } else {
+            crossbeam_channel::never()
+        };
+        #[cfg(target_os = "android")]
+        let local_events = crossbeam_channel::never::<crate::input::InputEvent>();
         select! {
             recv(pulse)->_=>{},
+            recv(local_events)->event=>{
+                #[cfg(windows)]
+                if let Ok(event) = event { kvm.send_local_event(app, &wire, event)?; }
+                #[cfg(target_os = "android")]
+                let _ = event;
+            },
             recv(cmd)->action=>{
                 let action=action.context("会话已关闭")?;
                 if !ready{
@@ -417,6 +430,12 @@ pub(crate) fn run_session(
                             }
                         }
                         Cmd::Send=>transfers.offer(app,&wire,id)?,
+                        #[cfg(windows)]
+                        Cmd::SendDrop(paths)=>{
+                            if let Err(e) = transfers.offer_dropped(app,&wire,id,paths) {
+                                app.lock().unwrap().note(e.to_string());
+                            }
+                        },
                         Cmd::Reply(i,ok)=>transfers.accept(app,&wire,i,ok)?,
                         Cmd::Cancel(i)=>transfers.cancel(app,&wire,i,"已取消",true)?,
                         Cmd::Request(side)=>kvm.request(app,&wire,id,side,None)?,
@@ -987,6 +1006,22 @@ impl Transfers {
         }
         Ok(())
     }
+    #[cfg(windows)]
+    fn offer_dropped(&mut self, app: &Shared, w: &Wire, id: u32, paths: Vec<std::path::PathBuf>) -> Result<()> {
+        ensure!(self.sent.is_none(), "当前正在发送，请完成后再拖入");
+        let items = files::describe(&paths)?;
+        let mut job = Job::new(id, items.clone())?;
+        job.preserve_queue = true;
+        let mut m = app.lock().unwrap();
+        ensure!(m.link.trusted && !m.mini && !m.stopped && m.outgoing.is_none(),
+            "连接已变化，请重新拖到对方设备");
+        w.send(Msg::Offer(id, items))?;
+        m.outgoing = Some(job);
+        self.sent = Some(id);
+        self.source_override = Some(paths);
+        m.note("已向当前对端发送拖入的文件");
+        Ok(())
+    }
     fn offer(&mut self, app: &Shared, w: &Wire, id: u32) -> Result<()> {
         if self.sent.is_some() {
             return Ok(());
@@ -1182,7 +1217,7 @@ struct Kvm {
     id: Option<u32>,
     deadline: Option<Instant>,
     capturing: Option<Arc<AtomicBool>>,
-    events: Option<mpsc::Receiver<InputEvent>>,
+    events: Option<Receiver<InputEvent>>,
     injector: Option<input::Injector>,
     edge: bool,
     between: bool,
@@ -1444,7 +1479,7 @@ impl Kvm {
         let edge = self.edge;
         let stop = Arc::new(AtomicBool::new(false));
         self.capturing = Some(stop.clone());
-        let (tx, rx) = mpsc::sync_channel(256);
+        let (tx, rx) = bounded(256);
         self.events = Some(rx);
         let app = app.clone();
         self.worker = Some(thread::spawn(move || {
@@ -1511,6 +1546,15 @@ impl Kvm {
         }
         Ok(())
     }
+    fn send_local_event(&self, app: &Shared, w: &Wire, event: InputEvent) -> Result<()> {
+        if let Some(id) = self.id {
+            if matches!(event, InputEvent::Begin) {
+                if let Some(sharing) = app.lock().unwrap().sharing.as_mut() { sharing.phase = "sending"; }
+            }
+            w.send(Msg::Event(id, event))?;
+        }
+        Ok(())
+    }
     fn poll(&mut self, app: &Shared, w: &Wire) -> Result<()> {
         if self.lease.armed() {
             if !self.unattended_allowed() {
@@ -1553,10 +1597,7 @@ impl Kvm {
         }
         if let Some(rx) = &self.events {
             for e in rx.try_iter().take(w.input_room()) {
-                if matches!(e, InputEvent::Begin) {
-                    app.lock().unwrap().sharing.as_mut().unwrap().phase = "sending";
-                }
-                w.send(Msg::Event(id, e))?;
+                self.send_local_event(app, w, e)?;
             }
         }
         Ok(())

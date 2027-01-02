@@ -31,15 +31,19 @@ use windows_sys::{
 };
 
 pub fn diagnose(app: &Shared) -> Result<()> {
-    task(app, None, None)
+    task(app, None, None, None)
 }
 
 pub fn change(app: &Shared, enable: bool) -> Result<()> {
-    task(app, Some(enable), None)
+    task(app, Some(enable), None, None)
 }
 
 pub fn trust_and_repair(app: &Shared, index: u32, fingerprint: String) -> Result<()> {
-    task(app, Some(true), Some((index, fingerprint)))
+    task(app, Some(true), Some((index, fingerprint)), None)
+}
+
+pub fn one_click(app: &Shared, target: Option<crate::session::Target>) -> Result<()> {
+    task(app, None, None, Some(target))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,7 +81,10 @@ fn candidates(m: &crate::model::Model, raw: &str) -> Vec<NetworkCandidate> {
         .collect()
 }
 
-fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Result<()> {
+fn task(
+    app: &Shared, change: Option<bool>, trust: Option<(u32, String)>,
+    one_click: Option<Option<crate::session::Target>>,
+) -> Result<()> {
     let mut m = app.lock().unwrap();
     ensure!(
         !m.stopped && !m.mini && m.link.phase.is_empty() && m.sharing.is_none(),
@@ -91,6 +98,16 @@ fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Res
             "所选网络已变化，请重新运行诊断并核对网络"
         );
     }
+    if one_click.is_some() {
+        if !m.config.visible {
+            let mut config = m.config.clone();
+            config.visible = true;
+            config.save()?;
+            m.config = config;
+        }
+        m.network_epoch = m.network_epoch.wrapping_add(1);
+    }
+    let repair = one_click.is_some();
     m.net_busy = true;
     m.net_report.clear();
     m.net_candidates.clear();
@@ -99,9 +116,21 @@ fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Res
         .name("firewall".into())
         .spawn(move || {
             let target = trust.as_ref().map(|(index, fingerprint)| (*index, fingerprint.as_str()));
-            let result = change.map(|enable| run(enable, target));
-            let rescan = change == Some(true) && matches!(result, Some(Ok(_)));
-            let scan = if result.is_none() || rescan || trust.is_some() {
+            let result = if repair {
+                let scan = inspect().unwrap_or_default();
+                let has = |key: &str| scan.lines().any(|s| s.trim() == key);
+                if scan.lines().any(|line| line.starts_with("port-owner ")) {
+                    Some(Err(anyhow::anyhow!("端口被其他进程占用，添加防火墙规则无法释放端口")))
+                } else if has("private") && has("tcp") && has("udp") {
+                    Some(Ok("已刷新网卡、重绑监听并重新广播；本机专用网络已有 TCP/UDP 放行，无需重复修改".into()))
+                } else {
+                    Some(run(true, None).map(|msg| format!("已刷新网卡、重绑监听并重新广播；{msg}")))
+                }
+            } else {
+                change.map(|enable| run(enable, target))
+            };
+            let rescan = (change == Some(true) || repair) && matches!(result, Some(Ok(_)));
+            let scan = if result.is_none() || rescan || trust.is_some() || repair {
                 Some(inspect().unwrap_or_default())
             } else {
                 None
@@ -114,7 +143,7 @@ fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Res
                 if rescan {
                     let message = result.and_then(Result::ok).unwrap_or_default();
                     m.net_report.insert_str(0, &format!("{message}。以下是本机复查，尚未验证对端连接。\n"));
-                    m.note("设置已生效，请在手机重试连接");
+                    m.note("本机修复已完成；若仍找不到，请在对端也运行修复，或用对端 IPv4 直连");
                 } else if let Some(Err(error)) = result {
                     let message = error.to_string();
                     m.net_report.insert_str(0, &format!("{message}\n"));
@@ -127,9 +156,19 @@ fn task(app: &Shared, change: Option<bool>, trust: Option<(u32, String)>) -> Res
                 m.net_report = message.clone();
                 m.note(message);
             }
+            drop(m);
+            if rescan {
+                if let Some(Some(target)) = one_click {
+                    if let Err(e) = crate::session::connect(&app, target) {
+                        app.lock().unwrap().note(format!("本机已复查，无法重试连接：{e}"));
+                    }
+                }
+            }
         })
         .inspect_err(|_| m.net_busy = false)?;
-    m.note(if change.is_some() {
+    m.note(if repair {
+        "正在刷新网卡和监听；缺少本机专用网络规则时会请求管理员确认"
+    } else if change.is_some() {
         "请确认 Windows PowerShell 的管理员授权，等待系统返回结果"
     } else {
         "正在检查本机端口与防火墙策略，不更改设置"
@@ -153,6 +192,7 @@ fn inspect() -> Result<String> {
     let mut child = Command::new(dir.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .current_dir(&dir)
         .env("LINKLOOM_PROGRAM", std::env::current_exe()?)
+        .env("LINKLOOM_PID", std::process::id().to_string())
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -255,6 +295,15 @@ fn report(m: &crate::model::Model, raw: &str) -> String {
     if !has("checked") || !has("profiles") {
         lines.push("部分系统策略不可读或查询超时，不能据此断定防火墙阻止");
     }
+    let owners: Vec<_> = raw.lines().filter_map(|line| {
+        let (pid, name) = line.strip_prefix("port-owner ")?.split_once(' ')?;
+        let pid = pid.parse::<u32>().ok()?;
+        if name.is_empty() || name.len() > 96 || !name.bytes().all(|b|
+            b.is_ascii_alphanumeric() || b"_. ()-".contains(&b)) {return None;}
+        Some(format!("{name}（PID {pid}）"))
+    }).collect();
+    let occupied = format!("TCP/UDP 47830 发现其他占用者：{}。若是旧版 AISlope，请从托盘退出旧版；不会自动关闭其他进程。",owners.join("、"));
+    if !owners.is_empty() { lines.insert(0,&occupied); }
     lines.push(
         "以上只检查本机。请在另一台电脑也诊断；还需排除访客 Wi-Fi 隔离、地址错误或第三方安全软件。",
     );

@@ -17,6 +17,18 @@ try {
 try {
     Import-Module ($PSHOME + '\Modules\NetAdapter\NetAdapter.psd1')
     Import-Module ($PSHOME + '\Modules\NetTCPIP\NetTCPIP.psd1')
+    $ours = [int]$env:LINKLOOM_PID
+    $owners = @()
+    try { $owners += @(Get-NetTCPConnection -LocalPort 47830 -State Listen | Select-Object -ExpandProperty OwningProcess) } catch {}
+    try { $owners += @(Get-NetUDPEndpoint -LocalPort 47830 | Select-Object -ExpandProperty OwningProcess) } catch {}
+    foreach ($owner in @($owners | Sort-Object -Unique | Where-Object {$_ -and $_ -ne $ours} | Select-Object -First 4)) {
+        $proc = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if ($proc) {
+            $name = $proc.ProcessName -replace '[^a-zA-Z0-9_. ()-]',''
+            if ($name.Length -gt 96) { $name = $name.Substring(0,96) }
+            'port-owner ' + $owner + ' ' + $name
+        }
+    }
     $physical = @(Get-NetAdapter -Physical)
     foreach ($profile in @($profiles | Where-Object NetworkCategory -eq 'Public' | Select-Object -First 8)) {
         $identity = Get-LanProfileIdentity $profile $physical

@@ -11,10 +11,10 @@ AllowSkipFiles off
 
 !define PRODUCT "AISlope"
 !ifndef VERSION
-!define VERSION "0.7.0-preview.11"
+!define VERSION "0.7.0-preview.12"
 !endif
 !ifndef FILE_VERSION
-!define FILE_VERSION "0.7.0.11"
+!define FILE_VERSION "0.7.0.12"
 !endif
 Var RestartApp
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linkloom"

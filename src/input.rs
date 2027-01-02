@@ -5,12 +5,12 @@ use std::{
     ptr::null_mut,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{SyncSender, TrySendError},
         Arc,
     },
     thread,
     time::{Duration, Instant},
 };
+use crossbeam_channel::{Sender, TrySendError};
 use windows_sys::{
     core::w,
     Win32::{
@@ -332,7 +332,7 @@ impl Panel {
 /// Called on a dedicated thread *after* the peer accepts. Never block the message
 /// pump on network IO; drop excess motion under pressure, fail closed for key-up.
 pub fn capture(
-    tx: SyncSender<InputEvent>,
+    tx: Sender<InputEvent>,
     stop: Arc<AtomicBool>,
     peer: &str,
     side: &str,
@@ -342,7 +342,7 @@ pub fn capture(
 
 /// Call only for an approved edge-mode session. No background key capture.
 pub fn capture_edge(
-    tx: SyncSender<InputEvent>,
+    tx: Sender<InputEvent>,
     stop: Arc<AtomicBool>,
     peer: &str,
     side: &str,
@@ -469,7 +469,7 @@ fn wait_edge(side: &str, stop: &AtomicBool) -> Result<Option<POINT>> {
 }
 
 fn capture_impl(
-    tx: SyncSender<InputEvent>,
+    tx: Sender<InputEvent>,
     stop: Arc<AtomicBool>,
     peer: &str,
     side: &str,

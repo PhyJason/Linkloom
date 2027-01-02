@@ -238,7 +238,7 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
                 let item = m.queue.get(slot).context("共享列表已更改")?.clone();
                 let path = m.paths.get(slot).context("共享文件已移除")?.clone();
                 let mut job = crate::model::Job::new(id, vec![item.clone()])?;
-                job.from_shelf = true;
+                job.preserve_queue = true;
                 m.outgoing = Some(job);
                 return Ok(Some((item, path)));
             }

@@ -30,7 +30,8 @@ use wry::{DragDropEvent, WebContext, WebViewBuilder};
 
 enum Ui {
     Action(String),
-    Drop(Vec<PathBuf>),
+    Drop(Vec<PathBuf>, (i32, i32)),
+    Dropped(Vec<PathBuf>, u32, bool),
     Drag(bool),
     Frame,
     Tray(crate::tray::Action),
@@ -217,7 +218,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             m.screen_selection = a.value;
             m.note("已更新本次运行的共享屏幕；尚未开始共享");
         }
-        "diagnose" | "firewall" | "trustNetwork" => {
+        "diagnose" | "firewall" | "trustNetwork" | "repairConnect" => {
             {
                 let m = app.lock().unwrap();
                 ensure!(
@@ -227,6 +228,12 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             }
             if a.op == "diagnose" {
                 crate::firewall::diagnose(app)?;
+            } else if a.op == "repairConnect" {
+                let target = if a.value.trim().is_empty() { None } else {
+                    Some(Target::Direct { ip: lan::parse_direct_ip(&a.value)?,
+                        password: (!a.pin.is_empty()).then_some(a.pin) })
+                };
+                crate::firewall::one_click(app,target)?;
             } else if a.op == "trustNetwork" {
                 crate::firewall::trust_and_repair(app, a.id, a.value)?;
             } else {
@@ -755,8 +762,16 @@ fn native_ui_smoke() -> Result<()> {
                         window.addEventListener('unhandledrejection', e => window.__smokeErrors.push(String(e.reason)));
                         try {{
                             window.sync({initial_state});
-                            if (document.querySelectorAll('.layoutCell').length !== 9 || !document.querySelector('#display-home')) {{
-                                throw new Error('expected the 3x3 mouse layout on launch');
+                            if (!document.querySelector('.connectionList') || document.querySelector('.layoutGrid')) {{
+                                throw new Error('expected connection page on launch');
+                            }}
+                            go('keys');
+                            if (document.querySelectorAll('.layoutCell').length !== 9 || !document.querySelector('.layoutCell.home')) {{
+                                throw new Error('expected the 3x3 layout on the mouse page');
+                            }}
+                            act('gridSize','5');
+                            if (document.querySelectorAll('.layoutCell').length !== 25) {{
+                                throw new Error('expected the optional 5x5 layout');
                             }}
                             window.sync({ready_state});
                             go('files');
@@ -891,6 +906,7 @@ pub fn run() -> Result<()> {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let drag = proxy.clone();
+    let drop_target = proxy.clone();
     let updater = proxy.clone();
     let frame_proxy = proxy.clone();
     let wake = Arc::new(crate::video::FrameWake::new(move || {
@@ -932,8 +948,8 @@ pub fn run() -> Result<()> {
         })
         .with_drag_drop_handler(move |ev| {
             match ev {
-                DragDropEvent::Drop { paths, .. } => {
-                    let _ = drag.send_event(Ui::Drop(paths));
+                DragDropEvent::Drop { paths, position } => {
+                    let _ = drag.send_event(Ui::Drop(paths, position));
                 }
                 DragDropEvent::Enter { .. } => {
                     let _ = drag.send_event(Ui::Drag(true));
@@ -1086,10 +1102,30 @@ pub fn run() -> Result<()> {
                                 })
                         }
                     }
-                    Ui::Drop(paths) => {
-                        resize(&app, &window, &mut full, false);
-                        let _ = view.evaluate_script("drag(false);go('files')");
-                        add(&app, paths)
+                    Ui::Drop(paths, (x,y)) => {
+                        let sid = app.lock().unwrap().sid;
+                        let target = drop_target.clone();
+                        let request = format!("typeof sendDropAt==='function' && sendDropAt({x},{y},{sid})");
+                        view.evaluate_script_with_callback(&request, move |result| {
+                            let _ = target.send_event(Ui::Dropped(paths.clone(),sid,result == "true"));
+                        }).map_err(Into::into)
+                    }
+                    Ui::Dropped(paths, sid, send_now) => {
+                        let _ = view.evaluate_script("drag(false)");
+                        if send_now {
+                            (|| {
+                                let m = app.lock().unwrap();
+                                ensure!(m.sid == sid && m.link.phase == "ready" && m.link.trusted && !m.mini,
+                                    "连接已变化，请重新拖到对方设备");
+                                ensure!((1..=64).contains(&paths.len()), "一次最多拖入 64 个文件");
+                                ensure!(paths.iter().all(|p| p.is_file()), "接收格只直接发送普通文件；文件夹请在互传页添加");
+                                m.command(Cmd::SendDrop(paths))
+                            })()
+                        } else {
+                            resize(&app, &window, &mut full, false);
+                            let _ = view.evaluate_script("go('files')");
+                            add(&app, paths)
+                        }
                     }
                     Ui::Drag(b) => {
                         let _ = view.evaluate_script(&format!("drag({b})"));

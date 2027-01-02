@@ -183,6 +183,8 @@ pub enum Cmd {
     Confirm,
     Extra(crate::features::Action),
     Send,
+    #[cfg(windows)]
+    SendDrop(Vec<PathBuf>),
     Reply(u32, bool),
     Cancel(u32),
     Request(String),
@@ -234,7 +236,7 @@ pub struct Job {
     pub start: u64,
     pub clipboard: bool,
     #[serde(skip)]
-    pub from_shelf: bool,
+    pub preserve_queue: bool,
 }
 impl Job {
     pub fn new(id: u32, items: Vec<Item>) -> Result<Self> {
@@ -247,7 +249,7 @@ impl Job {
             phase: "wait",
             start: 0,
             clipboard: false,
-            from_shelf: false,
+            preserve_queue: false,
         })
     }
     pub fn start(&mut self) {
@@ -338,6 +340,8 @@ pub struct Model {
     #[cfg(windows)]
     #[serde(skip)]
     pub listening: (bool, bool),
+    #[serde(skip)]
+    pub network_epoch: u64,
     pub nics: Vec<Nic>,
     pub peers: Vec<Peer>,
     pub listen_error: String,
@@ -408,6 +412,7 @@ impl Model {
             update: Default::default(),
             #[cfg(windows)]
             listening: (false, false),
+            network_epoch: 0,
             nics: vec![],
             peers: vec![],
             listen_error: String::new(),
@@ -464,7 +469,7 @@ impl Model {
             return;
         };
         let ok = result == "完成";
-        if sent && ok && !job.clipboard && !job.from_shelf {
+        if sent && ok && !job.clipboard && !job.preserve_queue {
             self.clear();
         }
         self.note(if ok {

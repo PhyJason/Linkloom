@@ -520,10 +520,21 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
 
 /* Compact spatial controls: the host is fixed at the center. */
 .crossPage{max-width:520px;margin-inline:auto}
-.layoutGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;max-width:335px;margin:20px auto 4px}
+.layoutGrid{display:grid;grid-template-columns:repeat(var(--cells,3),minmax(0,1fr));gap:7px;max-width:460px;margin:20px auto 4px}
 .layoutCell{display:flex;justify-content:center;align-items:center;gap:5px;width:100%;height:52px;border:1px dashed var(--rim);border-radius:9px;color:var(--muted);font-size:12px;user-select:none}
 .layoutCell.occupied{border:1px solid var(--rim);background:var(--tint);color:var(--accent);font-weight:700}
 .layoutCell.home{background:var(--field);color:var(--ink)}
 .layoutCell.peer:not(:disabled){cursor:grab;touch-action:none}
 .layoutCell.dropTarget{border-color:var(--accent);background:var(--tint)}
 .layoutCell:disabled{opacity:1}
+
+.layoutCell[data-move=true]{cursor:grab;touch-action:none}
+.layoutCell:not(.occupied){background:var(--bg)}
+.layoutCell span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.layoutCell .ic{width:15px;height:15px;flex:none}
+.layoutCell.peer.connected,.dragFile [data-send-drop=true]{border:1px solid var(--accent);background:var(--tint)}
+.layoutCell.dropTarget{outline:2px solid var(--accent)}
+.layoutCell[data-cell]{padding:0 4px}
+.gridOptions{margin:12px 0}
+.inlineDrop{border:1px dashed var(--accent);background:var(--field)}
+.deviceLine{padding:9px 0;border-top:1px solid var(--line)}

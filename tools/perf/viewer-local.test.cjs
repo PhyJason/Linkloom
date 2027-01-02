@@ -75,17 +75,26 @@ img.onpointerup(pointer(50, 50));
 assert.deepEqual(events, ['point','{"mouse":{"button":"left","down":true}}','point','{"mouse":{"button":"left","down":false}}']);
 console.log('Snapshot click, drag suppression and stream input passed (synthetic, no app launched)');
 
-const gridStart = src.indexOf('const gridSides=');
+
+const gridStart = src.indexOf('let layoutSize=');
 const gridEnd = src.indexOf('function keyPage',gridStart);
 assert.ok(gridStart>=0 && gridEnd>gridStart);
-const grid = vm.runInNewContext(src.slice(gridStart,gridEnd)+'layoutDiagram', {
-  i: () => '', positions: Object.fromEntries(['top-left','top','top-right','left','right','bottom-left','bottom','bottom-right'].map(k=>[k,[k]]))
-});
-for(const [slot, order] of [['top',1],['left',3],['right',4],['bottom',6]]){
-  const markup = grid(slot, false);
-  assert.equal((markup.match(/class="layoutCell/g)||[]).length,9);
-  assert.deepEqual([...markup.matchAll(/data-id="([^"]+)"/g)].map(x=>x[1])[order],slot);
-  assert.match(markup,/id="display-home"/);
-  assert.ok(markup.includes('data-id="'+slot+'" aria-pressed="true"'));
+for(const n of [3,5]){
+  const m={link:{trusted:true,addr:'10.0.0.8',peer:'B'},peers:[{ip:'10.0.0.8',name:'B'},{ip:'10.0.0.9',name:'C'}]};
+  const {layoutDiagram,layoutState,slotSide,swapCells} = vm.runInNewContext(
+    src.slice(gridStart,gridEnd)+'({layoutDiagram,layoutState,slotSide,swapCells})',
+    {m,ready:()=>true,i:()=>'',esc:String,side:'right',preference:(k,d)=>k==='screenGridSize'?String(n):d,positions:{right:['右']}}
+  );
+  const board=layoutState(), markup=layoutDiagram(board,false);
+  const home=board.cells.indexOf('home'),remote=board.cells.indexOf(board.active);
+  assert.equal((markup.match(/class="layoutCell/g)||[]).length,n*n);
+  assert.equal(board.cells.filter(Boolean).length,3);
+  assert.equal(slotSide(home,remote,n,'bottom'),'right');
+  assert.ok(markup.includes('data-send-drop="true"'));
+  const swapped=swapCells(board.cells,home,remote);
+  assert.equal(slotSide(swapped.indexOf('home'),swapped.indexOf(board.active),n,'bottom'),'left');
+  assert.equal(slotSide(home,home-n,n,'right'),'top');
+  assert.equal(slotSide(home,home+n,n,'right'),'bottom');
+  assert.equal(swapCells(board.cells,home,home),null);
 }
-console.log('3x3 mouse screen placement passed (synthetic, no app launched)');
+console.log('3x3 / 5x5, three devices, and swapping the local screen passed (synthetic)');

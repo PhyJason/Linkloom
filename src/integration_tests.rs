@@ -370,6 +370,17 @@ fn direct_one_approval_allows_files_remote_and_clipboard_until_disconnect() -> R
     cmd(&pair.a, Cmd::Send)?;
     pair.completed(1)?;
     assert_eq!(fs::read(tmp.path().join("Beta/one-approval.txt"))?, b"ok");
+    let parked = tmp.path().join("parked.txt");
+    let dropped = tmp.path().join("dropped.txt");
+    fs::write(&parked, b"not selected for the drop")?;
+    fs::write(&dropped, b"explicit drop")?;
+    pair.a.lock().unwrap().stage(vec![parked.clone()])?;
+    cmd(&pair.a, Cmd::SendDrop(vec![dropped]))?;
+    wait(&pair.a, "drop finished", |m| m.history.len() == 2 && m.outgoing.is_none())?;
+    wait(&pair.b, "drop received", |m| m.history.len() == 2 && m.incoming.is_none())?;
+    assert_eq!(pair.a.lock().unwrap().paths, vec![parked]);
+    assert_eq!(fs::read(tmp.path().join("Beta/dropped.txt"))?, b"explicit drop");
+    assert!(!tmp.path().join("Beta/parked.txt").exists());
     cmd(&pair.a, Cmd::Request("view".into()))?;
     wait(&pair.a, "remote desktop without another approval", |m| m.frame.is_some())?;
     for app in [&pair.a, &pair.b] {
