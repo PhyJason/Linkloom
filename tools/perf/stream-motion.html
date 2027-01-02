@@ -1,0 +1,47 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Linkloom motion and input test</title>
+<style>
+body{margin:0;background:#121825;color:white;font:20px system-ui}
+header{padding:12px}canvas{display:block;width:min(100vw,1280px);height:auto}
+#flash{display:inline-block;background:#263245;padding:12px;min-width:160px}
+</style>
+<header>Use on the host. Aim a camera at both displays to measure delay.
+<span id="flash">Space / click: 0</span> <output id="rate"></output></header>
+<canvas id="pattern" width="1280" height="720"></canvas>
+<script>
+"use strict";
+const canvas=document.querySelector("#pattern"), ctx=canvas.getContext("2d");
+const flash=document.querySelector("#flash"),rate=document.querySelector("#rate");
+let inputs=0, frames=0, count=0, since=performance.now();
+function signal(){
+  inputs++;
+  flash.style.background=inputs%2?"#087741":"#263245";
+  flash.textContent="Space / click: "+inputs;
+}
+addEventListener("keydown",e=>{if(e.code==="Space"){e.preventDefault();if(!e.repeat)signal()}});
+canvas.addEventListener("pointerdown",signal);
+function draw(now){
+  count++; frames++;
+  for(let y=0;y<720;y+=40){
+    for(let x=0;x<1280;x+=40){
+      const hue=(x*2+y*3+Math.floor(now/4))%360;
+      ctx.fillStyle="hsl("+hue+", 65%, "+((x+y)%80===0?"46":"30")+"%)";
+      ctx.fillRect(x,y,40,40);
+    }
+  }
+  ctx.fillStyle="#fff";
+  ctx.fillRect(Math.floor(now*0.7)%1160,330,120,60);
+  ctx.fillStyle="#000";ctx.fillRect(0,0,420,54);
+  ctx.fillStyle="#fff";ctx.font="30px monospace";
+  ctx.fillText("Frame "+frames+" / Input "+inputs,12,37);
+  if(now-since>=1000){
+    rate.textContent=(1000*count/(now-since)).toFixed(1)+" source callbacks/s";
+    since=now;count=0;
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</html>

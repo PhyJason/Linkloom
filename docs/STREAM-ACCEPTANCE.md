@@ -31,3 +31,7 @@ Pro 的硬件编解码、零拷贝和游戏功能不是这套公开实现；仅�
 | 账号、设备码、团队权限、审计、黑名单、后端、私有化 | 自定义设备码不能撞号或作为唯一授权依据；用独立测试账号验证最小权限、跨组织隔离、封禁、离线和撤销；记录部署升级和回滚。 |
 | 虚拟显示／扩展屏、隐私屏、虚拟声卡、远程录制 | 组件明确选择安装；用户可见状态和紧急停止；拔屏、停用、断线、锁屏后恢复；录制需单独允许。 |
 | 手册、键盘与无障碍体验 | 连接为首页；授权提示可见；关键动作能用键盘与触摸操作；说明留手册；回归暗色、小尺寸、DPI 和实际连接从发起到关闭。 |
+
+## Repeatable host workload
+
+Open [stream-motion.html](../tools/perf/stream-motion.html) on the host in a foreground browser window. It works offline and sends no data. Keep the controller's decode statistics visible. Film both displays in the same shot: match the frame numbers to estimate display-to-display lag, and use the first local and remote color changes after a click or Space to isolate the return video delay. To measure full input-to-photon instead, include the physical controller key/button in the shot or use a synchronized input indicator. Record camera frame rate and measurement uncertainty. The source counter measures browser callbacks, not physical refresh; the test pattern is not a substitute for a game trial.
