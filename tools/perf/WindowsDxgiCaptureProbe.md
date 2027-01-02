@@ -24,4 +24,8 @@ cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /WX /Fo.qa\WindowsDxgiCaptureProbe.obj /
 - 区域数量、面积只输出聚合值，面积相加不是去重后的真实像素变化。DXGI 会合并矩形，保护画面和旋转显示器需要单独验收。探针不会试图还原被系统遮蔽的内容。
 - 访问丢失、会话断开或权限变化返回 2，重新采集需要本机重启此次探针；设备不支持或重置返回 3。不会自动切换显示器、复用旧纹理或访问受保护桌面。
 
+## 本机采集实测
+
+主显示器 1920×1080，运行 3.021 s，成功取回 10 个画面更新，未遇到受保护帧或无效矩形，106 次等待超时。10 个样本的呈现到取回 p95 为 0.240 ms，元数据读取 p95 为 0.026 ms。桌面没有运行持续负载，观测更新率 3.3 次/秒不是采集性能上限；样本很少，也不含像素转换、编码、传输或远端显示。
+
 后续串流应避免把探针持有的系统纹理直接交给异步编码器：帧释放前将授权内容转换到自有 NV12 池，再交给编码器并维护明确的表面生命周期。[Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) · [AcquireNextFrame](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe) · [H.264 环回](WindowsH264Loopback.md)
