@@ -717,6 +717,7 @@ fn native_ui_smoke() -> Result<()> {
             frame_rate: true,
             extended_frame_rate: true,
             picture_mode: true,
+            latency_probe: true,
         };
         m.link.extra.published = 1;
         m.link.extra.remote_id = 2;
@@ -772,6 +773,13 @@ fn native_ui_smoke() -> Result<()> {
                             act('gridSize','5');
                             if (document.querySelectorAll('.layoutCell').length !== 25) {{
                                 throw new Error('expected the optional 5x5 layout');
+                            }}
+                            act('gridSize','0');
+                            if (!document.querySelector('.layoutCanvas .canvasCell.home')) {{
+                                throw new Error('expected infinite canvas with a local device');
+                            }}
+                            if (!document.querySelector('.layoutCanvas .canvasCell.peer')) {{
+                                throw new Error('expected at least one peer or placeholder');
                             }}
                             window.sync({ready_state});
                             go('files');

@@ -74,6 +74,8 @@ pub enum Msg {
     Return(u32),
     Confirm,
     Ping,
+    LatencyProbe(u32),
+    LatencyEcho(u32),
     Offer(u32, Vec<Item>),
     Accept(u32),
     End(u32, [u8; 32]),

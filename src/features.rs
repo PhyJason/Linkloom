@@ -24,6 +24,7 @@ pub struct Capabilities {
     pub frame_rate: bool,
     pub extended_frame_rate: bool,
     pub picture_mode: bool,
+    pub latency_probe: bool,
 }
 
 impl Capabilities {
@@ -38,6 +39,7 @@ impl Capabilities {
             frame_rate: true,
             extended_frame_rate: true,
             picture_mode: true,
+            latency_probe: true,
         }
     }
 }

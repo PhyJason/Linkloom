@@ -369,6 +369,9 @@ fn direct_one_approval_allows_files_remote_and_clipboard_until_disconnect() -> R
     pair.a.lock().unwrap().stage(vec![file])?;
     cmd(&pair.a, Cmd::Send)?;
     pair.completed(1)?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "negotiated round-trip measurement", |m| m.link.round_trip_ms.is_some())?;
+    }
     assert_eq!(fs::read(tmp.path().join("Beta/one-approval.txt"))?, b"ok");
     let parked = tmp.path().join("parked.txt");
     let dropped = tmp.path().join("dropped.txt");
@@ -1140,7 +1143,9 @@ fn smart_frames_require_negotiation_and_screen_consent() -> Result<()> {
         r#"{"chat":true,"shelf":true,"desktop":true,"viewer":true}"#,
     )?;
     assert!(!old_peer.frame_pulse);
-    for caps in [old_peer, Capabilities::local(false)] {
+    let mut modern = Capabilities::local(false);
+    modern.latency_probe = false; // the raw fixture tests frame pacing, not round-trip probes
+    for caps in [old_peer, modern] {
         // Clear files still use the encrypted control/remote-picture path.
         let (host, wire) = open_raw_host_with(temp.path(), false, Some(caps))?;
         wire.send(Msg::Control(1, "view".into()))?;

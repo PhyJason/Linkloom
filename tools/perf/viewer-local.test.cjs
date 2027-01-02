@@ -98,3 +98,19 @@ for(const n of [3,5]){
   assert.equal(swapCells(board.cells,home,home),null);
 }
 console.log('3x3 / 5x5, three devices, and swapping the local screen passed (synthetic)');
+
+const canvasFixture = {link:{trusted:true,addr:'10.0.0.2',peer:'Peer'},peers:[
+  {name:'Peer',ip:'10.0.0.2'}, {name:'Third',ip:'10.0.0.3'}
+]};
+const canvas = vm.runInNewContext(src.slice(gridStart,gridEnd)+'({canvasBoard,canvasDirection,canvasDiagram})', {
+  m:canvasFixture, ready:()=>true, i:()=>'', esc:String,
+  preference:(key,fallback)=>key==='layout.free'
+    ?JSON.stringify([['home',870,-700],['peer:10.0.0.2',850,-950],['peer:10.0.0.2',-500,500]]) : fallback
+});
+const board=canvas.canvasBoard();
+assert.equal(board.points.size,3);
+assert.equal(canvas.canvasDirection(board,'left'),'top');
+const canvasHtml=canvas.canvasDiagram(false);
+assert.ok(canvasHtml.includes('layoutCanvas')&&canvasHtml.includes('data-send-drop="true"'));
+assert.equal((canvasHtml.match(/data-canvas-key/g)||[]).length,3);
+console.log('free canvas persistence, relative direction and three devices passed (synthetic)');

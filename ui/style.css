@@ -542,3 +542,11 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
 .layoutCell.layoutOrigin{opacity:.33}
 .layoutCell.layoutGhost{position:fixed;z-index:36;margin:0;pointer-events:none;outline:1px solid var(--accent);box-shadow:0 7px 16px #152d3752}
 .layoutCell.dropTarget{outline:2px solid var(--accent);outline-offset:1px}
+
+.layoutCanvas{position:relative;isolation:isolate;overflow:hidden;height:clamp(270px,53vh,620px);margin:14px 0;border:1px solid var(--line);border-radius:13px;touch-action:none;cursor:grab;background:radial-gradient(circle,var(--rim) 1px,transparent 1.3px) 0 0/16px 16px,var(--field)}
+.layoutCanvas:active{cursor:grabbing}
+.canvasWorld{position:absolute;inset:0;transform-origin:0 0;pointer-events:none}
+.layoutCell.canvasCell{position:absolute;width:132px;height:50px;transform:translate(-50%,-50%);pointer-events:auto}
+.layoutCell.canvasCell.layoutGhost{position:fixed;pointer-events:none}
+.crossPage:has(.layoutCanvas){max-width:860px}
+.gridOptions,.gridOptions>.row{flex-wrap:wrap}

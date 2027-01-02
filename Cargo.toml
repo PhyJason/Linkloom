@@ -18,6 +18,7 @@ linkloom-rtc = { path = "rtc" }
 zeroize = "1"
 dirs = "5"
 if-addrs = "0.16"
+mio = { version = "1", features = ["os-poll", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

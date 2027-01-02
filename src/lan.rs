@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use if_addrs::{IfAddr, IfOperStatus};
 use std::{
-    net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
+    net::{IpAddr, Ipv4Addr, UdpSocket},
     thread,
     time::{Duration, Instant},
 };
@@ -202,11 +202,11 @@ fn announce(ifaces: &[Adapter], name: &str) -> Result<()> {
     ensure!(!failed, "部分网卡广播失败，可手动连接");
     Ok(())
 }
-fn discover(app: &Shared, udp: &UdpSocket, ifaces: &[Adapter]) {
+fn discover(app: &Shared, udp: &mio::net::UdpSocket, ifaces: &[Adapter]) -> bool {
     let mut b = [0; 256];
     for _ in 0..32 {
         let Ok((n, from)) = udp.recv_from(&mut b) else {
-            break;
+            return false;
         };
         let IpAddr::V4(ip) = from.ip() else { continue };
         if !internal(ip) || ifaces.iter().any(|i| i.ip == ip) {
@@ -238,23 +238,35 @@ fn discover(app: &Shared, udp: &UdpSocket, ifaces: &[Adapter]) {
             m.peers.push(peer);
         }
     }
+    true // budget reached; continue draining on the next pass
 }
 pub fn start(app: Shared) {
-    start_listener(app, ("0.0.0.0", PORT), true);
+    start_listener(app, (Ipv4Addr::UNSPECIFIED, PORT), true);
 }
 
 #[cfg(all(test, windows))]
 pub(crate) fn start_local_test(app: Shared) {
-    start_listener(app, ("127.0.0.1", 0), false);
+    start_listener(app, (Ipv4Addr::LOCALHOST, 0), false);
 }
 
-fn start_listener(app: Shared, bind: (&'static str, u16), broadcast: bool) {
+fn start_listener(app: Shared, bind: (Ipv4Addr, u16), broadcast: bool) {
     thread::spawn(move || {
+        let mut poll = match mio::Poll::new() {
+            Ok(poll) => poll,
+            Err(_) => {
+                app.lock().unwrap().listen_error = "无法启动局域网监听".into();
+                return;
+            }
+        };
+        const TCP: mio::Token = mio::Token(0);
+        const UDP: mio::Token = mio::Token(1);
+        let mut events = mio::Events::with_capacity(8);
         let mut ifaces = vec![];
         let mut tcp = None;
         let mut udp = None;
         let mut next = Instant::now();
         let mut epoch = 0;
+        let mut was_visible = false;
         loop {
             let (cfg, current_epoch) = {
                 let m = app.lock().unwrap();
@@ -269,7 +281,11 @@ fn start_listener(app: Shared, bind: (&'static str, u16), broadcast: bool) {
                 epoch = current_epoch;
                 next = Instant::now();
             }
+            if cfg.visible && !was_visible { next = Instant::now(); }
+            was_visible = cfg.visible;
             if !cfg.visible {
+                if let Some(ref mut s) = udp { let _ = poll.registry().deregister(s); }
+                if let Some(ref mut s) = tcp { let _ = poll.registry().deregister(s); }
                 udp = None;
                 tcp = None;
                 app.lock().unwrap().peers.clear();
@@ -281,23 +297,20 @@ fn start_listener(app: Shared, bind: (&'static str, u16), broadcast: bool) {
                 let mut discovery_error = String::new();
                 if cfg.visible {
                     if tcp.is_none() {
-                        tcp = TcpListener::bind(bind)
-                            .and_then(|t| {
-                                t.set_nonblocking(true)?;
-                                Ok(t)
-                            })
-                            .ok();
+                        tcp = mio::net::TcpListener::bind(bind.into()).and_then(|mut socket| {
+                            poll.registry().register(&mut socket, TCP, mio::Interest::READABLE)?;
+                            Ok(socket)
+                        }).ok();
                         if tcp.is_none() {
                             listen_error = format!("无法监听 TCP {PORT}，请确认没有重复打开连屿");
                         }
                     }
                     if udp.is_none() {
-                        udp = UdpSocket::bind(bind)
-                            .and_then(|s| {
-                                s.set_nonblocking(true)?;
-                                Ok(s)
-                            })
-                            .ok();
+                        udp = mio::net::UdpSocket::bind(bind.into())
+                            .and_then(|mut socket| {
+                                poll.registry().register(&mut socket, UDP, mio::Interest::READABLE)?;
+                                Ok(socket)
+                            }).ok();
                     }
                     if udp.is_none() {
                         discovery_error = format!("UDP {PORT} 不可用，请手动连接");
@@ -321,17 +334,30 @@ fn start_listener(app: Shared, bind: (&'static str, u16), broadcast: bool) {
                 m.peers
                     .retain(|p| now.saturating_duration_since(p.seen) < Duration::from_secs(11));
             }
-            if let Some(socket) = &udp {
-                discover(&app, socket, &ifaces);
-            }
+            let mut saturated = false;
+            if let Some(socket) = &udp { saturated |= discover(&app, socket, &ifaces); }
             if let Some(listener) = &tcp {
-                if let Ok((socket, addr)) = listener.accept() {
+                let mut count = 0;
+                while count < 16 {
+                    let Ok((socket, addr)) = listener.accept() else { break; };
+                    count += 1;
                     if matches!(addr.ip(), IpAddr::V4(v) if internal(v)) {
-                        let _ = session::connect(&app, Target::Incoming(socket));
+                        let _ = session::connect(&app, Target::Incoming(socket.into()));
                     }
                 }
+                saturated |= count == 16;
             }
-            thread::sleep(Duration::from_millis(110));
+            let delay = if saturated {
+                // Avoid starvation under a burst while still draining edge-triggered sockets.
+                Duration::from_millis(1)
+            } else {
+                next.saturating_duration_since(Instant::now()).min(Duration::from_millis(100))
+            };
+            if saturated {
+                thread::sleep(delay);
+            } else {
+                let _ = poll.poll(&mut events, Some(delay));
+            }
         }
     });
 }

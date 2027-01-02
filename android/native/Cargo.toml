@@ -13,6 +13,7 @@ anyhow = "1"
 getrandom = "0.3"
 crossbeam-channel = "0.5"
 if-addrs = "0.16"
+mio = { version = "1", features = ["os-poll", "net"] }
 jni = "0.21"
 linkloom-relay = { path = "../../relay" }
 linkloom-accounts = { path = "../../accounts", default-features = false, features = ["client"] }

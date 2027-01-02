@@ -83,6 +83,8 @@ fn warp(pt: POINT) -> Result<()> {
 struct Panel {
     hwnd: HWND,
     origin: Option<POINT>,
+    previous_focus: HWND,
+    cursor_hidden: bool,
 }
 
 impl Drop for Panel {
@@ -91,10 +93,15 @@ impl Drop for Panel {
             if GetCapture() == self.hwnd {
                 ReleaseCapture();
             }
-            if let Some(origin) = self.origin {
+            if self.cursor_hidden {
+                ShowCursor(1); // exactly balance this thread's hide
                 SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            }
+            if let Some(origin) = self.origin {
                 let _ = warp(origin);
             }
+            let restore_focus = GetForegroundWindow() == self.hwnd && IsWindow(self.previous_focus) != 0;
+            if restore_focus { SetForegroundWindow(self.previous_focus); }
             DestroyWindow(self.hwnd);
         }
     }
@@ -114,7 +121,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             1
         }
-        WM_PAINT => {
+        WM_PAINT if GetWindowLongPtrW(hwnd, GWLP_USERDATA) & 4 == 0 => {
             paint(hwnd);
             0
         }
@@ -189,49 +196,18 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 impl Panel {
-    // Respect foreground-stealing prevention. If Windows declines activation,
-    // require a deliberate click in the visible prompt; consume that click here.
-    unsafe fn activate(&self, edge: bool, stop: &AtomicBool) -> Result<bool> {
+    // Only capture after normal Windows activation. Do not click on behalf
+    // of the user, attach other threads or bypass the foreground lock.
+    unsafe fn activate(&self) -> Result<()> {
         let hwnd = self.hwnd;
         ensure!(SetTimer(hwnd, 1, 25, None) != 0, "无法启动共享状态检查");
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
             SetFocus(hwnd);
-            if GetFocus() == hwnd {
-                return Ok(true);
-            }
+            if GetFocus() == hwnd { return Ok(()); }
         }
-        ensure!(edge, "请在连屿窗口前台重试");
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        ensure!(
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0,
-            "无法显示控制提示"
-        );
-        let mut msg = MSG::default();
-        let mut clicked = false;
-        while !stop.load(Ordering::Acquire) && !local_escape() {
-            let ret = GetMessageW(&mut msg, null_mut(), 0, 0);
-            ensure!(ret >= 0, "共享窗口消息异常");
-            if ret == 0 || stop.load(Ordering::Acquire) {
-                break;
-            }
-            if msg.hwnd == hwnd {
-                match msg.message {
-                    WM_CLOSE | WM_APP => break,
-                    WM_KEYDOWN | WM_SYSKEYDOWN if msg.wParam as u16 == VK_ESCAPE => break,
-                    WM_LBUTTONDOWN => clicked = true,
-                    WM_LBUTTONUP if clicked && GetForegroundWindow() == hwnd => {
-                        SetFocus(hwnd);
-                        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-                        return Ok(GetFocus() == hwnd);
-                    }
-                    _ => (),
-                }
-            }
-            DispatchMessageW(&msg);
-        }
-        Ok(false)
+        bail!("Windows 未允许静默接管焦点；请让 AISlope 位于前台再试")
     }
 
     unsafe fn open(
@@ -247,8 +223,9 @@ impl Panel {
             edge.is_some() || pid == std::process::id(),
             "请保持连屿窗口在前台，重新发起共享"
         );
+        let silent = edge.is_some();
         let class = WNDCLASSW {
-            style: CS_DROPSHADOW,
+            style: 0,
             hInstance: GetModuleHandleW(std::ptr::null()),
             lpfnWndProc: Some(window_proc),
             lpszClassName: w!("Linkloom.SharingPanel"),
@@ -273,7 +250,7 @@ impl Panel {
         };
         let dpi = GetDpiForWindow(active).max(96) as i32;
         let scale = |v: i32| v * dpi / 96;
-        let (width, height) = (scale(460), scale(190));
+        let (width, height) = if silent { (8, 8) } else { (scale(460), scale(190)) };
         let name: String = peer
             .chars()
             .filter(|c| c.is_alphanumeric() || " ._-".contains(*c))
@@ -284,7 +261,7 @@ impl Panel {
             .chain([0])
             .collect();
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            if silent { WS_EX_TOOLWINDOW | WS_EX_LAYERED } else { WS_EX_APPWINDOW },
             class.lpszClassName,
             title.as_ptr(),
             WS_POPUP,
@@ -298,23 +275,25 @@ impl Panel {
             std::ptr::null(),
         );
         ensure!(!hwnd.is_null(), "创建键鼠共享窗口失败");
-        let mut panel = Self { hwnd, origin: None };
+        let mut panel = Self { hwnd, origin: None, previous_focus: active, cursor_hidden: false };
         ImmAssociateContext(hwnd, null_mut()); // input methods run on the receiver
         let direction = (side == "left") as isize;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, direction | 2);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(32), scale(32));
-        if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
-            DeleteObject(region);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, direction | if silent { 4 } else { 2 });
+        if silent {
+            // Keep a hit-testable surface for capture, but no visible panel.
+            ensure!(SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) != 0,
+                "无法创建静默跨屏窗口");
+        } else {
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(32), scale(32));
+            if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 { DeleteObject(region); }
         }
-        if !panel.activate(edge.is_some(), stop)? || stop.load(Ordering::Acquire) || local_escape()
-        {
-            return Ok(None);
-        }
+        panel.activate()?;
+        if stop.load(Ordering::Acquire) || local_escape() { return Ok(None); }
         ensure!(
             GetForegroundWindow() == hwnd && GetFocus() == hwnd,
             "共享窗口已失去焦点"
         );
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, direction);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, direction | if silent { 4 } else { 0 });
         InvalidateRect(hwnd, std::ptr::null(), 0);
         SetCapture(hwnd);
         ensure!(GetCapture() == hwnd, "鼠标正被其他窗口占用");
@@ -322,6 +301,8 @@ impl Panel {
             Some(pt) => pt,
             None => cursor()?,
         });
+        ShowCursor(0);
+        panel.cursor_hidden = true;
         SetCursor(null_mut());
         warp(center)?;
         UpdateWindow(hwnd);

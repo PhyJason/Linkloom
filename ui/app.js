@@ -177,6 +177,7 @@ window.sync=(data,meters)=>{
   if(data.sid!==lastSid){chatDraft='';directDraft='';lastSid=data.sid;lastChatSig=''}
   if(data.link.phase!=='ready'){chatDraft='';directDraft=''}
   if(live(data.sharing)&&!live(m?.sharing)&&!data.mini&&!leaving){tab='remote';panel='';window.scrollTo(0,0)}
+  if(screenSwap&&(data.sid!==screenSwap.sid||data.sharing?.id!==screenSwap.id||!live(data.sharing)))finishScreenSwap();
   if(live(m?.sharing)&&(!live(data.sharing)||data.mini||data.sid!==m.sid||data.sharing?.id!==m.sharing?.id)){resetView();put('page','')}
   const first=!m,connected=m?.link.phase!=='ready'&&data.link.phase==='ready';
   const found=!!m&&!m.link.phase&&!data.link.phase&&data.peers.some(p=>!m.peers.some(prev=>prev.ip===p.ip));
@@ -299,15 +300,66 @@ function filePage(){
  return `<div class="grid"><article class="card">${rowTitle('发送文件','send',has&&!out&&!m.packing?`<div class="row">${btn('pick','添加','plus','text',0)}${btn('clear','清空','','text',0)}</div>`:'')}${left}${actions}</article>
  <article class="card">${rowTitle('接收文件','recv',btn('history','记录','history','text'))}${receive}</article></div>`
 }
-let layoutSize=preference('screenGridSize','3')==='5'?5:3,gridDrag=null;
+let layoutSize=({3:3,5:5,free:0})[preference('screenGridSize','3')]??3,gridDrag=null,canvasPan=null;
+let canvasView={x:0,y:0,z:1};
 const peerKey=ip=>'peer:'+ip;
-function slotSide(home,peer,size,fallback){
- if(!Number.isInteger(home)||!Number.isInteger(peer)||home<0||peer<0||home===peer)return fallback;
- let x=peer%size-home%size,y=Math.floor(peer/size)-Math.floor(home/size);
+function relativeSide(x,y,fallback){
+ if(!Number.isFinite(x)||!Number.isFinite(y)||Math.hypot(x,y)<1)return fallback;
  if(Math.abs(x)*2<Math.abs(y))x=0;
  if(Math.abs(y)*2<Math.abs(x))y=0;
  const h=x<0?'left':x>0?'right':'',v=y<0?'top':y>0?'bottom':'';
  return [v,h].filter(Boolean).join('-')||fallback
+}
+function slotSide(home,peer,size,fallback){
+ if(!Number.isInteger(home)||!Number.isInteger(peer)||home<0||peer<0||home===peer)return fallback;
+ return relativeSide(peer%size-home%size,Math.floor(peer/size)-Math.floor(home/size),fallback)
+}
+const canvasLimit=v=>Math.round(Math.max(-1000000,Math.min(1000000,v)));
+function canvasBoard(){
+ const devices=layoutDevices(),points=new Map();
+ let saved=[];
+ try{saved=JSON.parse(preference('layout.free','[]'))}catch{}
+ if(Array.isArray(saved)) for(const entry of saved.slice(0,240)){
+   if(!Array.isArray(entry)||entry.length!==3)continue;
+   const [id,x,y]=entry;
+   if(typeof id==='string'&&id.length<=280&&(id==='home'||id==='placeholder'||id.startsWith('peer:'))
+      &&Number.isFinite(x)&&Number.isFinite(y)&&!points.has(id)
+      &&(id!=='placeholder'||devices.has(id)))points.set(id,[canvasLimit(x),canvasLimit(y)])
+ }
+ if(!points.has('home'))points.set('home',[0,0]);
+ const active=ready()?peerKey(m.link.addr):null, home=points.get('home');
+ let index=0;
+ for(const id of devices.keys()){
+   if(points.has(id))continue;
+   let x,y;
+   do{x=home[0]+170+(index%4)*160;y=home[1]+Math.floor(index++/4)*90}
+   while([...points.values()].some(([a,b])=>Math.abs(a-x)<132&&Math.abs(b-y)<62));
+   points.set(id,[x,y])
+ }
+ return {devices,points,active}
+}
+function canvasDirection(board,fallback){
+ const home=board.points.get('home'),peer=board.points.get(board.active);
+ return peer?relativeSide(peer[0]-home[0],peer[1]-home[1],fallback):fallback
+}
+function canvasTransform(){
+ const {x,y,z}=canvasView;
+ return `translate(calc(50% + ${x}px),calc(50% + ${y}px)) scale(${z})`
+}
+function canvasDiagram(locked){
+ const {devices,points,active}=canvasBoard();
+ return `<div class="layoutCanvas" aria-label="无限画布：拖动空白平移，滚轮缩放">
+ <div class="canvasWorld" style="transform:${canvasTransform()}">
+ ${[...points].map(([id,[x,y]])=>{
+   const name=id==='home'?'本机':devices.get(id)||id.slice(5);
+   return `<div class="layoutCell canvasCell occupied ${id==='home'?'home':id===active?'peer connected':'peer'}"
+     style="left:${x}px;top:${y}px" data-canvas-key="${esc(id)}" ${!locked?'data-move="true"':''}
+     ${id===active&&m.link.trusted?'data-send-drop="true"':''} title="${esc(name)}">${i('pc')}<span>${esc(name)}</span></div>`
+ }).join('')}</div></div>`
+}
+function updateCanvas(){
+ const canvas=document.querySelector('.canvasWorld');
+ if(canvas)canvas.style.transform=canvasTransform()
 }
 function swapCells(cells,from,to){
  if(from===to||!cells[from]||from<0||to<0||from>=cells.length||to>=cells.length)return null;
@@ -375,17 +427,27 @@ function layoutDiagram(board,locked){
 function keyPage(){
  const k=m.sharing,l=m.link,edge=k?.side?.startsWith('edge-');
  const locked=!!k,passive=k?.phase==='receiving';
- const enabled=!l.mobile&&ready()&&(!k||edge&&!passive),board=layoutState();
+ const enabled=!l.mobile&&ready()&&(!k||edge&&!passive);
  return `<section class="sheet keySheet crossPage"><div class="space"><b>鼠标跨屏</b>
  <button class="toggle big" role="switch" aria-checked="${!!edge}" aria-label="鼠标跨屏" data-op="${edge?'stop':'edge'}" data-id="${k?.id||0}" ${enabled?'':'disabled'}><span></span></button>
- </div>${layoutDiagram(board,locked)}
- <div class="space gridOptions"><small>${ready()?'当前连接：'+esc(l.peer):'先到「连接」选择一台设备'}</small><div class="row">${[3,5].map(n=>btn('gridSize',n+'×'+n,'',n===layoutSize?'primary tiny':'white tiny',n,locked)).join('')}</div></div>
- <p class="fine muted">${locked?'停止共享后可拖动布局。':'拖动本机或对方交换格子。拖文件到已授权的对方格可发送。'}</p></section>`
+ </div>${layoutSize?layoutDiagram(layoutState(),locked):canvasDiagram(locked)}
+ <div class="space gridOptions"><small>${ready()?'当前连接：'+esc(l.peer):'先到「连接」选择一台设备'}</small>
+ <div class="row">${[[3,'3×3'],[5,'5×5'],[0,'无限画布']].map(([n,label])=>btn('gridSize',label,'',n===layoutSize?'primary tiny':'white tiny',n,locked)).join('')}
+ ${!layoutSize?btn('canvasReset','归位','','white tiny'):''}</div></div>
+ <p class="fine muted">${locked?'停止共享后可移动设备。':layoutSize?'拖动本机或对方交换格子。拖文件到已授权的对方格可发送。':'拖动设备自由摆放。拖空白处平移，滚轮缩放。两台设备相对位置决定跨屏方向。'}</p></section>`
 }
 document.addEventListener('pointerdown',e=>{
+ if(e.button!==0||!e.isPrimary)return;
  const from=e.target.closest('.layoutCell[data-move]');
- if(!from||m?.sharing||e.button!==0||!e.isPrimary)return;
- gridDrag={id:e.pointerId,from:Number(from.dataset.cell),element:from,snapshot:layoutState(),
+ const canvas=e.target.closest('.layoutCanvas');
+ if(!from&&canvas&&!e.target.closest('.layoutCell')){
+   canvasPan={id:e.pointerId,canvas,x:e.clientX,y:e.clientY,view:{...canvasView}};
+   canvas.setPointerCapture(e.pointerId);return
+ }
+ if(!from||m?.sharing)return;
+ const free=Boolean(canvas);
+ gridDrag={id:e.pointerId,from:Number(from.dataset.cell),element:from,
+     snapshot:free?canvasBoard():layoutState(),free, key:from.dataset.canvasKey,scale:canvasView.z,
      x:e.clientX,y:e.clientY,rect:from.getBoundingClientRect(),frame:0};
  from.setPointerCapture(e.pointerId)
 });
@@ -404,7 +466,7 @@ function dragPreview(state,x,y){
    state.element.classList.add('layoutOrigin');
  }
  state.ghost.style.transform='translate3d('+(x-state.x)+'px,'+(y-state.y)+'px,0)';
- const target=gridSlot(x,y);
+ const target=state.free?null:gridSlot(x,y);
  if(target===state.hover)return;
  state.hover?.classList.remove('dropTarget');
  state.hover=target;target?.classList.add('dropTarget')
@@ -417,6 +479,12 @@ function finishGridDrag(){
  if(d.element.hasPointerCapture(d.id))d.element.releasePointerCapture(d.id)
 }
 document.addEventListener('pointermove',e=>{
+ const p=canvasPan;
+ if(p?.id===e.pointerId){
+   canvasView.x=canvasLimit(p.view.x+e.clientX-p.x);
+   canvasView.y=canvasLimit(p.view.y+e.clientY-p.y);
+   updateCanvas();return
+ }
  const d=gridDrag;if(d?.id!==e.pointerId)return;
  d.latest=[e.clientX,e.clientY];
  if(!d.frame)d.frame=requestAnimationFrame(()=>{
@@ -425,8 +493,19 @@ document.addEventListener('pointermove',e=>{
  })
 });
 for(const type of ['pointerup','pointercancel','lostpointercapture'])document.addEventListener(type,e=>{
+ if(canvasPan?.id===e.pointerId){canvasPan=null;return}
  const start=gridDrag;
  if(start?.id!==e.pointerId)return;
+ if(start.free){
+   const canvas=start.element.closest('.layoutCanvas'),box=canvas?.getBoundingClientRect();
+   const inside=box&&e.clientX>=box.left&&e.clientX<=box.right&&e.clientY>=box.top&&e.clientY<=box.bottom;
+   if(type==='pointerup'&&inside&&!m?.sharing&&Math.hypot(e.clientX-start.x,e.clientY-start.y)>5){
+     const [x,y]=start.snapshot.points.get(start.key);
+     start.snapshot.points.set(start.key,[canvasLimit(x+(e.clientX-start.x)/start.scale),canvasLimit(y+(e.clientY-start.y)/start.scale)]);
+     savePreference('layout.free',JSON.stringify([...start.snapshot.points].slice(0,240).map(([id,point])=>[id,...point])))
+   }
+   finishGridDrag();render();return
+ }
  const target=gridSlot(e.clientX,e.clientY);
  const changed=type==='pointerup'&&target&&!m?.sharing&&Math.hypot(e.clientX-start.x,e.clientY-start.y)>5
    ?swapCells(start.snapshot.cells,start.from,Number(target.dataset.cell)):null;
@@ -448,7 +527,17 @@ for(const type of ['pointerup','pointercancel','lostpointercapture'])document.ad
    }
  }
 },true);
-window.addEventListener('blur',()=>{if(gridDrag){finishGridDrag();render()}});
+document.addEventListener('wheel',e=>{
+ const canvas=e.target.closest('.layoutCanvas');
+ if(!canvas||gridDrag||canvasPan||e.ctrlKey)return;
+ e.preventDefault();
+ const box=canvas.getBoundingClientRect(),x=e.clientX-box.left-box.width/2,y=e.clientY-box.top-box.height/2;
+ const z=Math.max(.25,Math.min(2.5,canvasView.z*Math.exp(-Math.max(-100,Math.min(100,e.deltaY))*.003)));
+ const scale=z/canvasView.z;
+ canvasView={z,x:canvasLimit(x-(x-canvasView.x)*scale),y:canvasLimit(y-(y-canvasView.y)*scale)};
+ updateCanvas()
+},{passive:false});
+window.addEventListener('blur',()=>{if(gridDrag||canvasPan){canvasPan=null;finishGridDrag();render()}});
 function connectPage(){
  const peers=m.peers||[];
  return `<div class="rows"><section class="sheet connectionList">
@@ -513,7 +602,7 @@ function remotePage(){
  <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div><div id="viewerMode"></div><div id="viewerRate"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
  ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
  <div class="viewport"><p>等待对方共享画面…</p><div class="frameStage"><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div></div>
- <div id="viewerStats" class="viewerStats" aria-label="接收统计" title="统计本端解码更新与对应 JPEG 负载，不含心跳、协议开销或往返延迟。" hidden></div>
+ <div id="viewerStats" class="viewerStats" aria-label="接收统计" title="往返延迟为应用会话探测，不等于画面延迟。JPEG 负载不含协议开销。" hidden></div>
  <div class="row remoteHint">${i(phone?'phone':'keys')}<span class="grow">${phone?(k.touch?'左键点按或拖动；聚焦画面后可用滚轮滑动。敏感页面请由手机本人操作。':'手机只允许查看画面。若要操作，请结束后重新请求并在手机上允许触控。'):'截图模式只发送点按；流式模式支持移动和拖动。移开焦点即暂停输入。'} 按 <kbd>Esc</kbd> 结束会话。</span><div class="viewerLocalActions" role="group" aria-label="本地观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false" title="按原始像素显示，超出窗口可用滚动条查看">1:1</button>${phone?'':'<button class="white tiny" data-op="viewTools" aria-pressed="false">收起工具</button>'}<button class="white tiny" data-op="viewStats" aria-pressed="false">接收统计</button></div></div></section>`;
  const ask=remotePending(k)&&k.phase==='asking',receiving=k?.side==='view'&&k.phase==='receiving';
  const main=ask?btn('stop','取消请求','stop','white',k.id):receiving?btn('stop','停止共享','stop','danger',k.id):!ready()?btn('connect','连接设备','link','primary',0,!!l.phase):btn('viewRequest',l.mobile?'查看手机':'开始远控',l.mobile?'phone':'remote','primary',0,!!k);
@@ -523,7 +612,7 @@ function remotePage(){
  ${l.mobile?'':`<section class="sheet remoteNotes">${screenOption()}</section>`}</div>`
 }
 let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,queuedFrame=null,leaving=false;
-let statsTimer=0;
+let statsTimer=0,screenSwap=null;
 // BEGIN VIEWER MEASUREMENT
 class ViewerMeter {
  reset(now){this.since=now;this.frames=0;this.bytes=0}
@@ -547,15 +636,15 @@ function viewGeometry(img){
 function paintViewerStats(now=performance.now()){
  const stats=$('viewerStats'),img=$('displayFrame');
  if(!stats||stats.hidden||!img?.meter)return;
- const route=m?.link?.route||'当前连接';
+ const route=[m?.link?.route||'当前连接',m?.link?.round_trip_ms==null?'':m.link.round_trip_ms+' ms 往返'].filter(Boolean).join(' · ');
  const sampled=img.meter.sample(now);
  stats.textContent=$('viewer')?.classList.contains('loaded')&&img.naturalHeight
    ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s JPEG':'采样中'].join(' · ')
    :route+' · 等待有效画面';
 }
 const pointQueue=[];
-const focusLive=()=>live(m?.sharing)&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
-const viewerReady=()=>!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
+const focusLive=()=>live(m?.sharing)&&!screenSwap&&!leaving&&tab==='remote'&&!m.mini&&document.hasFocus()&&!document.hidden&&document.activeElement===$('displayFrame')&&!dialogKey&&$('viewer')?.classList.contains('loaded');
+const viewerReady=()=>!screenSwap&&!leaving&&live(m?.sharing)&&m.sharing.side==='view'&&tab==='remote'&&!m.mini&&!dialogKey&&!!$('viewer')?.classList.contains('loaded');
 function inputMsg(event){
  if(!leaving&&live(m?.sharing)&&m.sharing.side==='view')send('viewInput',{id:m.sharing.id,value:JSON.stringify(event)})
 }
@@ -568,8 +657,11 @@ function finishFrame(load){
    queueMicrotask(()=>window.frame(...next))
  }
 }
+function finishScreenSwap(){
+ if(screenSwap){clearTimeout(screenSwap.timer);screenSwap=null}
+}
 function resetView(){
- queuedFrame=null;
+ finishScreenSwap();queuedFrame=null;
  clearTimeout(scheduled);scheduled=0;pointQueue.length=0;
  clearTimeout(frameTimer);
   clearInterval(statsTimer);statsTimer=0;
@@ -750,7 +842,7 @@ function bindViewer(){
  };
  img.onkeydown=key;img.onkeyup=key
 }
-const wantsFrame=(sid,id)=>m?.sid===sid&&m.sharing?.id===id&&live(m.sharing)&&!m.mini&&tab==='remote'&&!leaving;
+const wantsFrame=(sid,id)=>!screenSwap&&m?.sid===sid&&m.sharing?.id===id&&live(m.sharing)&&!m.mini&&tab==='remote'&&!leaving;
 // The native slot contains only the most recent frame. One request/decode at
 // a time; a slower renderer skips intervening frames instead of queuing them.
 window.frame=async(sid,id)=>{
@@ -970,6 +1062,7 @@ function connectionFailure(){
 function render(){
  if(!m)return;
  if(gridDrag&&(tab!=='keys'||m.mini||m.sharing))finishGridDrag();
+ if(canvasPan&&(tab!=='keys'||m.mini))canvasPan=null;
  if(m.mini){put('widget',widget());return}
  put('widget','');
  let nav=k=>btn(k,titles[k],k,tab===k?'on':'');
@@ -996,7 +1089,7 @@ function render(){
  const prevShelf=$('page').querySelector('.shelfList');
  const prevShelfTop=prevShelf?prevShelf.scrollTop:null;
  const keepViewer=tab==='remote'&&live(k)&&$('viewer')?.dataset.session===`${m.sid}-${k.id}`;
- if(tab==='keys'&&gridDrag){
+ if(tab==='keys'&&(gridDrag||canvasPan)){
    // Keep pointer capture while LAN beacons update the model.
  }else if(keepViewer){
    syncViewerControls(k);
@@ -1385,13 +1478,17 @@ function act(op,id){
   }
   case 'request':send('request',{value:side});break;
   case 'edge':if(ready()&&!m.sharing){
-   const board=layoutState();
-   const direction=slotSide(board.cells.indexOf('home'),board.cells.indexOf(board.active),board.n,side);
+   const board=layoutSize?layoutState():canvasBoard();
+   const direction=layoutSize?slotSide(board.cells.indexOf('home'),board.cells.indexOf(board.active),board.n,side):canvasDirection(board,side);
    send('request',{value:'edge-'+direction})
   }break;
-  case 'gridSize':if(!m.sharing&&[3,5].includes(Number(id))){
-   layoutSize=Number(id);savePreference('screenGridSize',String(layoutSize))
+  case 'gridSize':if(!m.sharing&&['0','3','5'].includes(String(id))){
+   layoutSize=Number(id);savePreference('screenGridSize',layoutSize?String(layoutSize):'free')
   }break;
+  case 'canvasReset':{
+   const [x,y]=canvasBoard().points.get('home');
+   canvasView={x:-x,y:-y,z:1};updateCanvas();return
+  }
   case 'quality':{
    const k=m.sharing;
    if(live(k)&&k.side==='view'&&m.link.extra?.caps?.desktop&&['saver','balanced','sharp'].includes(id)&&(m.link.extra?.view?.quality||'balanced')!==id){
@@ -1492,6 +1589,19 @@ document.addEventListener('change',e=>{
    const slot=Number(e.target.value),list=ex.view?.displays||[];
    if(!Number.isInteger(slot)||slot<0||slot>=list.length||slot===ex.view?.current)return;
    releaseView();
+   if(screenSwap)return;
+   const img=$('displayFrame'),viewer=$('viewer');
+   if(img&&viewer){
+     img.blur();
+     if(frameLoad){queuedFrame=null;frameLoad.abort.abort();finishFrame(frameLoad)}
+     clearTimeout(frameTimer);
+     img.removeAttribute('src');img.jpegTag=null;
+     viewer.classList.remove('loaded');
+     viewer.querySelector('.viewport p').textContent='等待新屏幕画面…';
+     $('frameState').textContent='切换中';
+     const previous={sid:m.sid,id:k.id};
+     screenSwap={...previous,timer:setTimeout(()=>{finishScreenSwap();window.frame(previous.sid,previous.id)},5000)}
+   }
    send('switchDisplay',{id:k.id,value:String(slot)});
    toast('正在切换到「'+list[slot]+'」')
  }

@@ -164,6 +164,7 @@ pub struct Link {
     pub phase: &'static str,
     pub addr: String,
     pub route: String,
+    pub round_trip_ms: Option<u32>,
     pub peer: String,
     pub code: String,
     pub confirmed: bool,

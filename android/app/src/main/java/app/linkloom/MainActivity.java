@@ -1417,7 +1417,8 @@ public final class MainActivity extends Activity {
     private void refreshVideoStats(){
         if(!videoStatsShown||videoStats==null||desktop==null)return;
         String route=link.optString("route");
-        set(videoStats,(route.isEmpty()?"当前连接":route)+" · "+desktop.metricsText());
+        String ping=link.isNull("round_trip_ms")?"":" · "+link.optInt("round_trip_ms")+" ms 往返";
+        set(videoStats,(route.isEmpty()?"当前连接":route)+ping+" · "+desktop.metricsText());
     }
     private void chooseDisplay(){
         if(!foreground||closing||!showVideo||controlId<=0||requestSid!=seenSid||!supports("desktop"))return;

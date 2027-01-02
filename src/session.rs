@@ -341,6 +341,9 @@ pub(crate) fn run_session(
     let start = Instant::now();
     let mut last = Instant::now();
     let mut ping = Instant::now();
+    let mut sample_number = 0u32;
+    let mut latency_supported = false;
+    let mut latency_sample = None;
     let mut transfers = Transfers::default();
     let (worker_tx, worker_rx) = bounded(4);
     // Also clear the UI when the channel dies during a request.
@@ -358,7 +361,13 @@ pub(crate) fn run_session(
         );
         ensure!(last.elapsed() < Duration::from_secs(7), "对方网络无响应");
         if ping.elapsed() > Duration::from_secs(1) {
-            wire.send(Msg::Ping)?;
+            if ready && latency_supported && wire.input_room()>0 {
+                sample_number = sample_number.wrapping_add(1);
+                latency_sample = Some((sample_number, Instant::now()));
+                wire.send(Msg::LatencyProbe(sample_number))?;
+            } else {
+                wire.send(Msg::Ping)?;
+            }
             transfers.check_timeouts(app, &wire)?;
             ping = Instant::now();
         }
@@ -590,6 +599,17 @@ pub(crate) fn run_session(
                         }
                     }
                     Msg::Ping if hello=>{},
+                    Msg::LatencyProbe(seq) if negotiated && latency_supported=>{
+                        if wire.input_room()>0 { wire.send(Msg::LatencyEcho(seq))?; }
+                    }
+                    Msg::LatencyEcho(seq) if negotiated && latency_supported=>{
+                        if latency_sample.is_some_and(|(expected,_)| expected==seq) {
+                            if let Some((_,sent)) = latency_sample.take() {
+                                app.lock().unwrap().link.round_trip_ms =
+                                    Some(sent.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
+                            }
+                        }
+                    },
                     Msg::AuthPassword(pw) if !dial && encrypted && hello && !approving && !ready && !auth_checked=>{
                         auth_checked = true;
                         if usable_password(&local_password) && eq_secret(&pw, &local_password) {
@@ -635,6 +655,7 @@ pub(crate) fn run_session(
                         let mut m=app.lock().unwrap();
                         caps.shelf &= encrypted;
                         caps.desktop &= !m.link.mobile;
+                        latency_supported=caps.latency_probe;
                         m.link.extra.caps=caps;
                         negotiated=true;
                     }
