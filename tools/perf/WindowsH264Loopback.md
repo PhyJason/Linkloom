@@ -1,6 +1,6 @@
 # Windows H.264 串流可行性探针
 
-这不是远控客户端或游戏性能报告。探针把活动图案转成 NV12，经 Windows Media Foundation 编成 H.264 Annex B，再从实有码流解出 NV12，并检查每帧时间戳、首个 IDR、帧数和抽样亮度。不采集屏幕，不访问网络或音频设备，默认没有输出文件，不需要管理员或第三方编解码器。
+这不是远控客户端或游戏性能报告。默认探针把活动图案转成 NV12，经 Windows Media Foundation 编成 H.264 Annex B，再从实有码流解出 NV12，并检查每帧时间戳、首个 IDR、帧数和抽样亮度。默认不采集屏幕，没有输出文件，不访问网络或音频设备，不需要管理员或第三方编解码器。
 
 ## 运行
 
@@ -48,3 +48,18 @@ AMD Radeon(TM) Graphics，驱动 `27.20.14026.0`；硬编 MFT：`AMDh264Encoder`
 1. 用受授权的实际采屏接入编解码，记录采集、编码、网络、解码、送显和输入各阶段，按 FPS / 码率 / 分辨率测实际值。分开报主机和来宾 CPU/GPU、采样帧率及连续稳定帧率。
 2. 走真正独立的媒体通道，测试拥塞、乱序、损失与关键帧恢复。在 H.264 上不能像独立 JPEG 画面一样不加区分丢弃参考帧；必须让编码器或传输栈在截止时间后恢复同步。异步 MFT 在正式路径应采用事件唤醒，避免探针的主动轮询。
 3. 用两台实体设备、可重复游戏片段和已授权的输入路径测端到端延迟、P95 卡顿、键鼠状态收尾、直播音画同步和断线回收。低延迟模式下应保持系统安保边界，不安装输入绕过驱动。这些项目不是该探针的通过项。
+
+## BGRA 桥接和测试
+
+参考路径把同设备的 `DXGI_FORMAT_B8G8R8A8_UNORM` 纹理复制进可读 staging，在 CPU 按对齐后的行距读取，使用 BT.709 矩阵转换为 studio-range NV12，色度取 2×2 方块平均。像素在本进程内存中，释放 Windows 自有纹理后才把自有 NV12 数据交给异步编码器。此实现**不是零拷贝**，也不处理 HDR、旋转、缩放或跨 GPU 拷贝。
+
+```powershell
+cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /WX /Fo.qa\WindowsBgraNv12Test.obj /Fe.qa\WindowsBgraNv12Test.exe tools\perf\WindowsBgraNv12Test.cpp
+.\.qa\WindowsBgraNv12Test.exe
+.\.qa\WindowsH264Loopback.exe software 1280 720 60 8000 120 --bgra
+.\.qa\WindowsH264Loopback.exe hardware 1280 720 60 8000 120 --bgra
+```
+
+`--bgra` 从合成 D3D11 纹理读回，不用桌面内容。本机 720p60 的软件、AMD 硬件编码均解出 120/120；以上模块串接吞吐分别为 67.7 和 72.0 fps，合成、上传、读回与色彩转换合计约 9.4 ms/帧。结果不包括网络和客户端送显，不代表远程游戏帧率。纯转换测试独立检查三原色、4:2:0 色度采样、行填充、最短合法缓冲和异常尺寸。
+
+仅为本机用户主动发起的诊断提供独立 `--desktop ENCODER OUTPUT SECONDS FPS KBPS` 路径；需先用 [DXGI 探针](WindowsDxgiCaptureProbe.md) 的 `--list` 指定确切屏幕。它最多运行 10 秒，不提供文件或网络出口，拒绝旋转、超出 1080p、访问丢失与标记为受保护内容的采样，不会切换到其他屏幕。桌面桥接编译通过；真实屏幕像素编码未在本次运行。此前的 DXGI 实测只采集时序和区域元数据。

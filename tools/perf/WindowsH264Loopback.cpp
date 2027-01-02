@@ -1,5 +1,6 @@
-// Real, in-memory Media Foundation H.264 encode/decode with synthetic NV12.
-// No screen, audio device, network, renderer or driver installation.
+// Real in-memory Media Foundation H.264 encode/decode with synthetic frames.
+// Only the visibly opted-in --desktop mode samples one desktop output.
+// That mode has no file, network, renderer or audio destination.
 #define NOMINMAX
 #include <windows.h>
 #include <mfapi.h>
@@ -17,10 +18,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+#include "WindowsNv12Readback.h"
+#include "WindowsDesktopNv12Source.h"
+
+// Preserve existing MSVC acceptance-script link commands.
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -295,21 +304,67 @@ static BYTE luma(UINT32 x, UINT32 y, UINT32 frame) {
     return ((x / 64 + y / 64 + frame / 2) & 1) ? 192 : 48;
 }
 
-static Sample makeInput(const Config& c, UINT32 index) {
+struct SourceTexture {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> texture;
+    std::unique_ptr<bgra_nv12::Readback> readback;
+    std::vector<BYTE> bytes;
+    std::size_t pitch = 0;
+
+    explicit SourceTexture(const Config& c) {
+        // Only synthetic graphics are submitted. No desktop duplication,
+        // swap chain, display enumeration or read of the user's screen.
+        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                &device, nullptr, &context), "create synthetic D3D11 device");
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = c.width;
+        desc.Height = c.height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        check(device->CreateTexture2D(&desc, nullptr, &texture), "create synthetic BGRA texture");
+        readback = std::make_unique<bgra_nv12::Readback>(*device.Get());
+        pitch = static_cast<std::size_t>(c.width) * 4 + 32;
+        bytes.resize(pitch * c.height);
+    }
+
+    static BYTE pixel(UINT32 x, UINT32 y, UINT32 index) {
+        return luma(x, y, index) == 192 ? 230 : 32;
+    }
+
+    void load(const Config& c, UINT32 index) {
+        for (UINT32 y = 0; y < c.height; ++y) {
+            BYTE* row = bytes.data() + y * pitch;
+            for (UINT32 x = 0; x < c.width; ++x, row += 4) {
+                const BYTE component = pixel(x, y, index);
+                row[0] = row[1] = row[2] = component;
+                row[3] = 255;
+            }
+        }
+        context->UpdateSubresource(texture.Get(), 0, nullptr, bytes.data(), static_cast<UINT>(pitch), 0);
+    }
+};
+
+template<typename Fill>
+static Sample makeSample(const Config& c, UINT32 index, Fill fill) {
     const DWORD pixels = c.width * c.height;
     const DWORD size = pixels + pixels / 2;
     ComPtr<IMFMediaBuffer> buffer;
     check(MFCreateMemoryBuffer(size, &buffer), "allocate input NV12");
     BYTE* bytes = nullptr;
     check(buffer->Lock(&bytes, nullptr, nullptr), "lock input buffer");
-    for (UINT32 y = 0; y < c.height; ++y) {
-        for (UINT32 x = 0; x < c.width; ++x) bytes[y * c.width + x] = luma(x, y, index);
-    }
-    for (DWORD i = pixels; i < size; i += 2) {
-        bytes[i] = static_cast<BYTE>(88 + index % 20);
-        bytes[i + 1] = static_cast<BYTE>(166 - index % 20);
+    bool ready = false;
+    try {
+        ready = fill(bytes, pixels, size);
+    } catch (...) {
+        buffer->Unlock();
+        throw;
     }
     check(buffer->Unlock(), "unlock input buffer");
+    if (!ready) return {};
     check(buffer->SetCurrentLength(size), "set input buffer length");
     Sample sample;
     check(MFCreateSample(&sample), "create input sample");
@@ -317,6 +372,25 @@ static Sample makeInput(const Config& c, UINT32 index) {
     check(sample->SetSampleTime(pts(c, index)), "input timestamp");
     check(sample->SetSampleDuration(pts(c, index + 1) - pts(c, index)), "input duration");
     return sample;
+}
+
+static Sample makeInput(const Config& c, UINT32 index, SourceTexture* source) {
+    return makeSample(c, index, [&](BYTE* bytes, DWORD pixels, DWORD size) {
+        if (source) {
+            source->load(c, index);
+            source->readback->convertTexture(*source->texture.Get(),
+                {bytes, pixels, c.width}, {bytes + pixels, pixels / 2, c.width});
+        } else {
+            for (UINT32 y = 0; y < c.height; ++y) {
+                for (UINT32 x = 0; x < c.width; ++x) bytes[y * c.width + x] = luma(x, y, index);
+            }
+            for (DWORD i = pixels; i < size; i += 2) {
+                bytes[i] = static_cast<BYTE>(88 + index % 20);
+                bytes[i + 1] = static_cast<BYTE>(166 - index % 20);
+            }
+        }
+        return true;
+    });
 }
 
 static BYTE decodedPixel(IMFSample* sample) {
@@ -371,13 +445,15 @@ class OutputFile {
     ~OutputFile() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 };
 
-static void run(const Config& c, const char* path, bool recover) {
+static void run(const Config& c, const char* path, bool recover, bool bgra) {
     Foundation mf;
     Codec encoder(c, false);
     Codec decoder(c, true);
     encoder.start();
     decoder.start();
     OutputFile dump(path);
+    auto source = bgra ? std::make_unique<SourceTexture>(c) : nullptr;
+    if (source) std::puts("input=synthetic D3D11 BGRA -> staging -> BT.709 NV12");
     std::printf("encoder=%s ", c.hardware ? "hardware" : "Microsoft software");
     if (!encoder.hardwareName.empty()) std::printf("mft=%ls ", encoder.hardwareName.c_str());
     std::printf("decoder=Microsoft software NV12 low_latency(enc/dec)=%d/%d no_b_frames=%d cbr=%d\n",
@@ -392,6 +468,7 @@ static void run(const Config& c, const char* path, bool recover) {
     UINT32 encoded = 0;
     std::uint64_t totalBytes = 0;
     unsigned keyframes = 0;
+    double inputStageMs = 0;
     const UINT32 resume = recover ? c.frames / 2 : 0;
     bool resumed = false;
     const auto receive = [&](IMFSample* s) {
@@ -401,7 +478,9 @@ static void run(const Config& c, const char* path, bool recover) {
         const auto index = static_cast<UINT32>((time * c.fps + 5'000'000) / 10'000'000);
         require(index < c.frames && !decoded[index], "duplicated decoded frame");
         const int pixel = decodedPixel(s);
-        require(std::abs(pixel - luma(0, 0, index)) < 28, "decoded luma did not match source pattern");
+        const int channel = SourceTexture::pixel(0, 0, index);
+        const int expected = source ? bgra_nv12::luma(channel, channel, channel) : luma(0, 0, index);
+        require(std::abs(pixel - expected) < 28, "decoded luma did not match source pattern");
         decoded[index] = true;
         latency.push_back(std::chrono::duration<double, std::milli>(Clock::now() - submitted[index]).count());
     };
@@ -424,8 +503,10 @@ static void run(const Config& c, const char* path, bool recover) {
     const auto start = Clock::now();
     for (UINT32 i = 0; i < c.frames; ++i) {
         if (recover && i == resume) encoder.requestKeyframe();
-        const auto sample = makeInput(c, i);
+        const auto beforeInput = Clock::now();
+        const auto sample = makeInput(c, i, source.get());
         submitted[i] = Clock::now();
+        inputStageMs += std::chrono::duration<double, std::milli>(submitted[i] - beforeInput).count();
         encoder.process(sample.Get(), forward);
     }
     const size_t decodedBeforeDrain = latency.size();
@@ -434,6 +515,8 @@ static void run(const Config& c, const char* path, bool recover) {
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     require(encoded == c.frames && latency.size() == c.frames - resume && keyframes && (!recover || resumed), "incomplete H.264 round trip");
     if (recover) std::printf("recovery: skipped %u prior frames and decoded from forced IDR\n", resume);
+    if (source) std::printf("synthetic input generation, upload, readback and color conversion mean=%.3f ms/frame\n",
+                            inputStageMs / c.frames);
     std::sort(latency.begin(), latency.end());
     const auto percentile = [&](size_t p) { return latency[(p * latency.size() + 99) / 100 - 1]; };
     std::printf("%ux%u @%u target %.3f Mb/s: encoded=%u decoded=%zu before_drain=%zu IDR_slices=%u\n",
@@ -451,17 +534,84 @@ static UINT32 number(const char* text, UINT32 min, UINT32 max) {
             "invalid numeric argument");
     return v;
 }
+
+static void runDesktop(bool hardware, std::wstring name, UINT32 seconds, UINT32 fps, UINT32 bitrate) {
+    Foundation mf;
+    bgra_nv12::DesktopSource source(name.c_str());
+    const Config c{hardware, source.width, source.height, fps, bitrate, fps * seconds};
+    Codec encoder(c, false);
+    Codec decoder(c, true);
+    encoder.start();
+    decoder.start();
+    UINT32 captured = 0, encoded = 0, decoded = 0, keyframes = 0;
+    std::uint64_t totalBytes = 0;
+    const auto receive = [&](IMFSample*) { ++decoded; };
+    const auto forward = [&](IMFSample* s) {
+        DWORD count = 0;
+        keyframes += idrs(s, count, INVALID_HANDLE_VALUE);
+        totalBytes += count;
+        ++encoded;
+        decoder.process(s, receive);
+    };
+    std::printf("Local DXGI probe: %ls %ux%u; no images are saved or transmitted.\n",
+                name.c_str(), c.width, c.height);
+    const auto start = Clock::now();
+    const auto until = start + std::chrono::seconds(seconds);
+    auto next = start;
+    while (Clock::now() < until && captured < c.frames) {
+        if (const auto now = Clock::now(); now < next) {
+            std::this_thread::sleep_until(std::min(next, until));
+            continue;
+        }
+        auto sample = makeSample(c, captured, [&](BYTE* bytes, DWORD pixels, DWORD) {
+            return source.read({bytes, pixels, c.width}, {bytes + pixels, pixels / 2, c.width});
+        });
+        if (!sample) continue;
+        const auto acquired = Clock::now();
+        encoder.process(sample.Get(), forward);
+        ++captured;
+        next = acquired + std::chrono::nanoseconds(1'000'000'000 / c.fps);
+    }
+    if (!captured) {
+        std::puts("no qualifying desktop presents; codec not evaluated");
+        return;
+    }
+    const auto beforeDrain = Clock::now();
+    encoder.drain(forward);
+    decoder.drain(receive);
+    require(encoded == captured && decoded == captured && keyframes, "incomplete desktop H.264 roundtrip");
+    const auto elapsed = std::chrono::duration<double>(beforeDrain - start).count();
+    std::printf("desktop_updates=%u encoded=%u decoded=%u observed_update_rate=%.1f/s h264_payload=%llu B\n",
+                captured, encoded, decoded, captured / elapsed, static_cast<unsigned long long>(totalBytes));
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 7 && std::string_view(argv[1]) == "--desktop") {
+            // Exact display names are simple ASCII. Never infer a default
+            // screen or reuse a previous source if selection fails.
+            const auto encoding = std::string_view(argv[2]);
+            require(encoding == "software" || encoding == "hardware", "choose software or hardware encoder");
+            const auto name = std::string_view(argv[3]);
+            constexpr std::string_view pref = R"(\\.\DISPLAY)";
+            const auto accepted = name.size() > pref.size() && name.size() <= pref.size() + 3 &&
+                name.substr(0, pref.size()) == pref &&
+                std::all_of(name.begin() + pref.size(), name.end(), [](char c){ return c >= '0' && c <= '9'; });
+            require(accepted, "specify the exact Windows display name from --list");
+            runDesktop(encoding == "hardware", std::wstring(name.begin(), name.end()),
+                       number(argv[4], 1, 10), number(argv[5], 1, 120), number(argv[6], 128, 60'000) * 1000);
+            return 0;
+        }
         require(argc == 7 || argc == 8,
-                "usage: WindowsH264Loopback.exe software|hardware WIDTH HEIGHT FPS KBPS FRAMES [new.h264|--recover]");
+                "usage: WindowsH264Loopback.exe software|hardware WIDTH HEIGHT FPS KBPS FRAMES [new.h264|--recover|--bgra]");
         const auto encoder = std::string_view(argv[1]);
         require(encoder == "software" || encoder == "hardware", "choose software or hardware encoder");
         const Config c{encoder == "hardware", number(argv[2], 128, 1920), number(argv[3], 128, 1080),
                        number(argv[4], 1, 120), number(argv[5], 128, 60'000) * 1000, number(argv[6], 2, 1800)};
         require(!(c.width % 2 || c.height % 2), "NV12 dimensions must be even");
         const bool recover = argc == 8 && std::string_view(argv[7]) == "--recover";
-        run(c, argc == 8 && !recover ? argv[7] : nullptr, recover);
+        const bool bgra = argc == 8 && std::string_view(argv[7]) == "--bgra";
+        run(c, argc == 8 && !recover && !bgra ? argv[7] : nullptr, recover, bgra);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
