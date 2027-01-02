@@ -304,9 +304,14 @@ impl Sender {
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let config = *selected.lock().unwrap();
-                if last_image.is_some_and(|(sent, bytes)| tick < sent + config.bitrate.cost(bytes)) {
-                    thread::sleep(config.interval(quick).saturating_sub(tick.elapsed()));
-                    continue;
+                if let Some((sent, bytes)) = last_image {
+                    let remaining = config.bitrate.cost(bytes).saturating_sub(tick.duration_since(sent));
+                    if !remaining.is_zero() {
+                        // Follow the bitrate deadline instead of rounding it to a whole
+                        // frame period. Recheck settings and cancellation during a long wait.
+                        thread::sleep(remaining.min(Duration::from_millis(10)));
+                        continue;
+                    }
                 }
                 let result = capture.capture_at(&target, config.quality, config.resolution).and_then(|frame| {
                     if signal.stopped() {
