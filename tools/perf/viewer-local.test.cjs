@@ -23,6 +23,16 @@ sample = meter.sample(2510);
 assert.equal(sample.fps, 0);
 assert.equal(sample.kib, 0);
 
+meter.reset(0);
+for(let i=0;i<20;i++)meter.record(1024,i*20);
+meter.record(1024,500);
+assert.equal(meter.sample(510).gap95,20);
+meter.record(1024,560);
+assert.equal(meter.sample(600).gap95,60);
+meter.reset(601);
+meter.record(1024,602);
+assert.equal(meter.sample(603).gap95,undefined);
+
 assert.equal(nativeFrameWidth(1280, 2), 640); // one CSS pixel covers two device pixels
 assert.equal(nativeFrameWidth(1000, 1.25), 800);
 assert.equal(nativeFrameWidth(1280, NaN), 1280);

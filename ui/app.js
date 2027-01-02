@@ -624,13 +624,23 @@ let lastPoint=-Infinity,scheduled=0,frameTimer=0,frameLoad=null,queuedFrame=null
 let statsTimer=0,screenSwap=null;
 // BEGIN VIEWER MEASUREMENT
 class ViewerMeter {
- reset(now){this.since=now;this.frames=0;this.bytes=0}
- record(bytes){this.frames++;this.bytes+=bytes}
+ reset(now){this.since=now;this.frames=0;this.bytes=0;this.last=null;this.gaps=[]}
+ record(bytes,now){
+   this.frames++;this.bytes+=bytes;
+   if(!Number.isFinite(now))return;
+   if(this.last!==null&&now>=this.last&&this.gaps.length<256)this.gaps.push(now-this.last);
+   this.last=now;
+ }
  sample(now){
    const elapsed=now-this.since;
    if(!Number.isFinite(elapsed)||elapsed<=0)return null;
    const result={fps:this.frames*1000/elapsed,kib:this.bytes*1000/(1024*elapsed)};
-   this.reset(now);
+   if(this.gaps.length){
+     this.gaps.sort((a,b)=>a-b);
+     result.gap95=this.gaps[Math.ceil(this.gaps.length*.95)-1];
+   }
+   const last=this.last;
+   this.reset(now);this.last=last;
    return result;
  }
 }
@@ -648,7 +658,7 @@ function paintViewerStats(now=performance.now()){
  const route=[m?.link?.route||'当前连接',m?.link?.round_trip_ms==null?'':m.link.round_trip_ms+' ms 往返'].filter(Boolean).join(' · ');
  const sampled=img.meter.sample(now);
  stats.textContent=$('viewer')?.classList.contains('loaded')&&img.naturalHeight
-   ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s JPEG':'采样中'].join(' · ')
+   ?[route,img.naturalWidth+'×'+img.naturalHeight,sampled?sampled.fps.toFixed(1)+' fps 解码 · '+sampled.kib.toFixed(1)+' KiB/s JPEG'+(sampled.gap95==null?'':' · 解码间隔 P95 '+sampled.gap95.toFixed(1)+' ms'):'采样中'].join(' · ')
    :route+' · 等待有效画面';
 }
 const pointQueue=[];
@@ -752,7 +762,7 @@ function bindViewer(){
    if(load?.img!==img||load.url!==img.src||!img.isConnected||!img.naturalHeight)return;
    finishFrame(load);
    img.jpegTag=load.tag;
-   if(statsTimer)img.meter.record(load.bytes);
+   if(statsTimer)img.meter.record(load.bytes,performance.now());
    img.frameSeen(load.x,load.y)
  };
  let clickPress=null;
