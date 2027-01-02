@@ -11,10 +11,10 @@ AllowSkipFiles off
 
 !define PRODUCT "连屿"
 !ifndef VERSION
-!define VERSION "0.7.0-preview.16"
+!define VERSION "0.7.0-preview.17"
 !endif
 !ifndef FILE_VERSION
-!define FILE_VERSION "0.7.0.16"
+!define FILE_VERSION "0.7.0.17"
 !endif
 Var RestartApp
 !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Linkloom"

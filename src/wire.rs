@@ -1,6 +1,6 @@
 //! Noise protects control, input, text, names and final file digests in BOTH modes.
 //! Only bulk file chunks can use the explicitly negotiated direct clear channel.
-use crate::{files::Item, input::InputEvent, video};
+use crate::{audio_queue, files::Item, input::InputEvent, video};
 use anyhow::{ensure, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
@@ -57,8 +57,11 @@ pub enum Msg {
     SwitchDisplay(u32, u32, u8),
     Quality(u32, crate::video::Quality),
     FrameRate(u32, crate::video::FrameRate),
+    Bitrate(u32, crate::video::Bitrate),
     Resolution(u32, crate::video::Resolution),
     PictureMode(u32, crate::video::PictureMode),
+    AudioWant(u32, bool),
+    AudioStatus(u32, bool),
     ConfirmUdp,
     UdpOffer(Option<linkloom_nat::Offer>, Option<[u8; 32]>),
     UdpReady(bool),
@@ -105,6 +108,10 @@ pub enum Msg {
         x: u16,
         y: u16,
     },
+    // Binary audio is carried by its own bounded wire lane, not JSON or files.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[serde(skip)]
+    AudioFrame(u32, Zeroizing<Vec<u8>>),
     Stop(u32),
     #[serde(skip)]
     Chunk(u32, Vec<u8>),
@@ -148,6 +155,13 @@ fn encode_video(part: video::Part<'_>, mut dst: &mut [u8]) -> Result<usize> {
     }
     Ok(size - dst.len())
 }
+fn encode_audio(id: u32, data: &[u8], mut dst: &mut [u8]) -> Result<usize> {
+    ensure!(id != 0 && data.len() == audio_queue::PACKET_BYTES, "音频分片无效");
+    dst.write_all(&[4])?;
+    dst.write_all(&id.to_be_bytes())?;
+    dst.write_all(data)?;
+    Ok(data.len() + 5)
+}
 fn decode(b: &[u8]) -> Result<Msg> {
     if b.first() == Some(&0) {
         ensure!((6..=61445).contains(&b.len()), "无效数据块");
@@ -172,6 +186,11 @@ fn decode(b: &[u8]) -> Result<Msg> {
             x: u16::from_be_bytes(b[5..7].try_into()?),
             y: u16::from_be_bytes(b[7..9].try_into()?),
         })
+    } else if b.first() == Some(&4) {
+        ensure!(b.len() == 5 + audio_queue::PACKET_BYTES, "音频分片长度无效");
+        let id = u32::from_be_bytes(b[1..5].try_into()?);
+        ensure!(id != 0, "音频会话错误");
+        Ok(Msg::AudioFrame(id, Zeroizing::new(b[5..].to_vec())))
     } else {
         Ok(serde_json::from_slice(b)?)
     }
@@ -217,6 +236,8 @@ pub struct Wire {
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub(crate) video: video::MediaTx,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) audio: audio_queue::MediaTx,
     pub(crate) tcp_ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
     control: Sender<Msg>,
     #[cfg(windows)]
@@ -227,6 +248,7 @@ pub struct Wire {
 enum Work {
     Message(Msg),
     Video,
+    Audio(audio_queue::Packet),
 }
 
 struct WriteQueues {
@@ -234,6 +256,8 @@ struct WriteQueues {
     bulk: Receiver<Msg>,
     video: video::MediaRx,
     file_turn: bool,
+    audio_turn: bool,
+    audio: audio_queue::MediaRx,
     #[cfg(windows)]
     input_wake: Sender<()>,
 }
@@ -253,25 +277,46 @@ impl WriteQueues {
                 Err(TryRecvError::Disconnected) => anyhow::bail!("控制通道已关闭"),
                 Err(TryRecvError::Empty) => {}
             }
+            // Audio has a small independent budget and gets at most one turn
+            // between other media. Always check urgent control first.
+            if self.audio_turn {
+                if let Some(packet) = self.audio.next() {
+                    self.audio_turn = false;
+                    return Ok(Work::Audio(packet));
+                }
+            }
             // Files retain FIFO order. When both lanes are busy, send one
             // fragment from each before taking another turn; never delay Stop.
             if self.file_turn {
                 if let Ok(msg) = self.bulk.try_recv() {
                     self.file_turn = false;
+                    self.audio_turn = true;
                     return Ok(Work::Message(msg));
                 }
             }
             if self.video.ready() {
                 self.file_turn = true;
+                self.audio_turn = true;
                 return Ok(Work::Video);
+            }
+            if let Ok(msg) = self.bulk.try_recv() {
+                self.file_turn = false;
+                self.audio_turn = true;
+                return Ok(Work::Message(msg));
+            }
+            if let Some(packet) = self.audio.next() {
+                self.audio_turn = false;
+                return Ok(Work::Audio(packet));
             }
             crossbeam_channel::select_biased! {
                 recv(self.control) -> m => return Ok(self.take_control(m?)),
                 recv(self.bulk) -> m => {
                     self.file_turn = false;
+                    self.audio_turn = true;
                     return Ok(Work::Message(m?));
                 }
                 recv(self.video.wake) -> wake => { wake?; }
+                recv(self.audio.wake) -> wake => { wake?; }
             }
         }
     }
@@ -401,6 +446,7 @@ impl Wire {
         let (input_credit, input_wake) = bounded(1);
         let (incoming, rx) = bounded(12);
         let (video, media) = video::mailbox();
+        let (audio, audio_packets) = audio_queue::mailbox();
         let close_writer = close.clone();
         let close_reader = close.clone();
         thread::spawn(move || {
@@ -412,6 +458,8 @@ impl Wire {
                     bulk: outgoing,
                     video: media,
                     file_turn: false,
+                    audio_turn: true,
+                    audio: audio_packets,
                     #[cfg(windows)]
                     input_wake: input_credit,
                 };
@@ -431,6 +479,12 @@ impl Wire {
                             has_pairing_secret(&msg),
                             false,
                         ),
+                        Work::Audio(packet) => {
+                            if !packet.stream.active() {
+                                continue;
+                            }
+                            (encode_audio(packet.id, &packet.data, &mut plain)?, true, false)
+                        }
                         Work::Video => {
                             let Some(part) = queues.video.part() else { continue };
                             (encode_video(part, &mut plain)?, false, true)
@@ -464,7 +518,7 @@ impl Wire {
                         1 => {
                             let m = cipher.lock().unwrap().read_message(&b[1..n], &mut plain)?;
                             let message = decode(&plain[..m])?;
-                            if has_pairing_secret(&message) {
+                            if has_pairing_secret(&message) || matches!(message, Msg::AudioFrame(..)) {
                                 plain[..m].zeroize();
                             }
                             message
@@ -483,6 +537,7 @@ impl Wire {
             tx,
             rx,
             video,
+            audio,
             tcp_ipv4: None,
             close,
             control,
@@ -507,6 +562,7 @@ impl Wire {
             .context("控制消息尚未发送")
     }
     pub fn send(&self, m: Msg) -> Result<()> {
+        ensure!(!matches!(m, Msg::AudioFrame(..)), "音频必须使用受限通道");
         if matches!(m, Msg::Chunk(..) | Msg::End(..)) {
             return self
                 .tx
@@ -530,7 +586,8 @@ mod tests {
         let (_bulk_tx,bulk)=bounded(8);
         let (_video_tx,video)=video::mailbox();
         let (input_wake,notice)=bounded(1);
-        let mut queues=WriteQueues{control,bulk,video,file_turn:false,input_wake};
+        let (_audio_tx,audio)=audio_queue::mailbox();
+        let mut queues=WriteQueues{control,bulk,video,file_turn:false,audio_turn:true,audio,input_wake};
         for _ in 0..INPUT_WINDOW { tx.try_send(Msg::Ping)?; }
         assert!(notice.is_empty());
         assert!(matches!(queues.next()?,Work::Message(Msg::Ping)));
@@ -584,7 +641,10 @@ mod tests {
         let (file, bulk) = bounded(8);
         let (screen, video) = video::mailbox();
         let stream = Arc::default();
-        let mut queues = WriteQueues { control, bulk, video, file_turn: false,
+        let (sound, audio) = audio_queue::mailbox();
+        let audio_stream = Arc::<audio_queue::Stream>::default();
+        audio_stream.enable();
+        let mut queues = WriteQueues { control, bulk, video, file_turn: false, audio_turn: true, audio,
             #[cfg(windows)]
             input_wake: bounded(1).0,
         };
@@ -593,10 +653,14 @@ mod tests {
         file.send(Msg::Chunk(2, vec![20]))?;
         file.send(Msg::End(2, [30; 32]))?;
 
+        assert!(sound.offer(&audio_stream, 1, vec![55; audio_queue::PACKET_BYTES]));
+        assert!(matches!(queues.next()?, Work::Audio(packet) if packet.data[0] == 55));
         assert!(matches!(queues.next()?, Work::Video));
         queues.video.written();
+        assert!(sound.offer(&audio_stream, 1, vec![56; audio_queue::PACKET_BYTES]));
         urgent.send(Msg::Stop(9))?;
         assert!(matches!(queues.next()?, Work::Message(Msg::Stop(9))));
+        assert!(matches!(queues.next()?, Work::Audio(packet) if packet.data[0] == 56));
         for byte in [10, 20] {
             assert!(matches!(queues.next()?, Work::Message(Msg::Chunk(2, data)) if data == [byte]));
             assert!(matches!(queues.next()?, Work::Video));
@@ -606,6 +670,30 @@ mod tests {
         assert!(matches!(queues.next()?, Work::Video));
         queues.video.written();
         assert!(stream.last_written().is_some());
+        Ok(())
+    }
+    #[test]
+    fn audio_binary_validates_lengths_and_travels_the_media_lane() -> Result<()> {
+        let mut bytes = vec![0; audio_queue::PACKET_BYTES + 6];
+        let packet = vec![0x27; audio_queue::PACKET_BYTES];
+        let n = encode_audio(3, &packet, &mut bytes)?;
+        assert!(decode(&bytes[..n-1]).is_err());
+        assert!(decode(&bytes).is_err());
+        assert!(encode_audio(0, &packet, &mut bytes).is_err());
+        assert!(matches!(decode(&bytes[..n])?, Msg::AudioFrame(3, data) if *data == packet));
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listen.local_addr()?;
+        let server = thread::spawn(move || Wire::connect(listen.accept()?.0, false, true));
+        let a = Wire::connect(TcpStream::connect(addr)?, true, true)?;
+        let b = server.join().unwrap()?;
+        let stream = Arc::<audio_queue::Stream>::default();
+        assert!(!a.audio.offer(&stream, 3, packet.clone()));
+        assert!(a.send(Msg::AudioFrame(3, Zeroizing::new(packet.clone()))).is_err());
+        stream.enable();
+        a.send(Msg::AudioStatus(3, true))?;
+        assert!(a.audio.offer(&stream, 3, packet.clone()));
+        assert!(matches!(b.rx.recv_timeout(Duration::from_secs(2))?, Msg::AudioStatus(3, true)));
+        assert!(matches!(b.rx.recv_timeout(Duration::from_secs(2))?, Msg::AudioFrame(3, data) if *data == packet));
         Ok(())
     }
     #[test]

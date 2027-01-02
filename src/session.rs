@@ -440,6 +440,18 @@ pub(crate) fn run_session(
                                 kvm.request(app,&wire,id,"view".into(),Some((old,slot)))?;
                             }
                         }
+                        #[cfg(windows)]
+                        Cmd::Extra(Action::AudioConsent(id,on))=>{
+                            if kvm.id==Some(id) && kvm.sender.is_some() && !kvm.lease.armed() {
+                                kvm.audio.consent(app,&wire,id,on)?;
+                            }
+                        }
+                        #[cfg(windows)]
+                        Cmd::Extra(Action::AudioPlayback(id,on))=>{
+                            if kvm.id==Some(id) && kvm.viewing && !kvm.lease.armed() {
+                                kvm.audio.want_playback(app,&wire,id,on)?;
+                            }
+                        }
                         Cmd::Extra(a)=>{
                             if let Some((item,path))=features::command(app,&wire,id,a)? {
                                 transfers.sent=Some(id);
@@ -655,6 +667,7 @@ pub(crate) fn run_session(
                         let mut m=app.lock().unwrap();
                         caps.shelf &= encrypted;
                         caps.desktop &= !m.link.mobile;
+                        caps.audio &= cfg!(windows) && encrypted && caps.desktop;
                         latency_supported=caps.latency_probe;
                         m.link.extra.caps=caps;
                         negotiated=true;
@@ -716,6 +729,19 @@ pub(crate) fn run_session(
                     Msg::Quality(..) if negotiated=>{},
                     Msg::FrameRate(id,rate) if negotiated=> kvm.set_frame_rate(app,id,rate),
                     #[cfg(windows)]
+                    Msg::Bitrate(id, rate) if negotiated=>{
+                        if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
+                            let mut m = app.lock().unwrap();
+                            if !m.stopped && m.link.extra.caps.video_bitrate
+                                && m.sharing.as_ref().is_some_and(|s| s.id == id && s.side == "view" && s.phase == "receiving")
+                            {
+                                sender.set_bitrate(rate);
+                                m.link.extra.view.bitrate = rate;
+                            }
+                        }
+                    }
+                    Msg::Bitrate(..) if negotiated=>{},
+                    #[cfg(windows)]
                     Msg::Resolution(id, resolution) if negotiated=>{
                         if let Some(sender) = kvm.sender.as_ref().filter(|_| kvm.id == Some(id)) {
                             let mut m = app.lock().unwrap();
@@ -738,6 +764,26 @@ pub(crate) fn run_session(
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    Msg::AudioWant(id,on) if negotiated=>{
+                        if kvm.id==Some(id) && kvm.sender.is_some() && !kvm.lease.armed() {
+                            kvm.audio.peer_wants(app,&wire,id,on)?;
+                        }
+                    }
+                    #[cfg(windows)]
+                    Msg::AudioStatus(id,on) if negotiated=>{
+                        if kvm.id==Some(id) && kvm.viewing && !kvm.lease.armed() {
+                            kvm.audio.peer_status(app,&wire,id,on)?;
+                        }
+                    }
+                    #[cfg(windows)]
+                    Msg::AudioFrame(id,data) if negotiated=>{
+                        if kvm.id==Some(id) && kvm.viewing && !kvm.lease.armed() {
+                            kvm.audio.packet(app,id,data)?;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    Msg::AudioWant(..) | Msg::AudioStatus(..) | Msg::AudioFrame(..) if negotiated=>{},
                     Msg::Clip(on)=>if !clip_sync::permissions(app,&wire,false,on)?{transfers.disable_clip(app,&wire)?;},
                     Msg::Text(s)=>clip_sync::received_text(app,s),
                     Msg::Return(id)=>kvm.rearm(app,&wire,id)?,
@@ -1255,6 +1301,7 @@ struct Kvm {
     viewing: bool,
     decoder: crate::video::Decoder,
     sender: Option<crate::video::Sender>,
+    audio: crate::audio_session::AudioSession,
     displays: Vec<crate::screen::MonitorChoice>,
     requested: Option<crate::screen::MonitorChoice>,
     id: Option<u32>,
@@ -1615,6 +1662,9 @@ impl Kvm {
             }
         }
         let Some(id) = self.id else { return Ok(()) };
+        if !self.lease.armed() {
+            self.audio.poll(app, w, id)?;
+        }
         if let Some(problem) = self.sender.as_ref().and_then(|s| s.failure()) {
             self.stop(app, w, id, true)?;
             app.lock().unwrap().note(problem);

@@ -66,44 +66,86 @@ impl Resolution {
     }
 }
 
-/// Opt-in capture ceiling, independent of the dimensions and JPEG quality.
+/// A capture ceiling, independent of dimensions and JPEG quality.
 #[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
-pub enum FrameRate {
-    #[default]
-    #[serde(rename = "auto")]
-    Auto,
-    #[serde(rename = "5")]
-    Fps5,
-    #[serde(rename = "10")]
-    Fps10,
-    #[serde(rename = "15")]
-    Fps15,
-    #[serde(rename = "24")]
-    Fps24,
-    #[serde(rename = "30")]
-    Fps30,
-    #[serde(rename = "45")]
-    Fps45,
-    #[serde(rename = "60")]
-    Fps60,
-}
+#[serde(try_from = "String", into = "String")]
+pub struct FrameRate(u8);
 
 impl FrameRate {
-    pub fn extended(self) -> bool {
-        matches!(self, Self::Fps24 | Self::Fps30 | Self::Fps45 | Self::Fps60)
+    pub(crate) const MAX: u8 = 120;
+    pub(crate) const AUTO: Self = Self(0);
+
+    pub(crate) fn supported(self, custom: bool, extended: bool) -> bool {
+        match self.0 {
+            0 | 5 | 10 | 15 => true,
+            24 | 30 | 45 | 60 => custom || extended,
+            _ => custom,
+        }
     }
+
+    // Integral milliseconds are required by the Android native bridge.
+    #[cfg(any(test, target_os = "android"))]
     fn interval_ms(self) -> Option<u16> {
-        let fps = match self {
-            Self::Auto => return None,
-            Self::Fps5 => 5,
-            Self::Fps10 => 10,
-            Self::Fps15 => 15,
-            Self::Fps24 => 24,
-            Self::Fps30 => 30,
-            Self::Fps45 => 45,
-            Self::Fps60 => 60,
-        };
-        Some(1000u16.div_ceil(fps))
+        (self.0 != 0).then(|| 1000u16.div_ceil(u16::from(self.0)))
+    }
+
+    #[cfg(windows)]
+    fn interval(self) -> Option<Duration> {
+        (self.0 != 0).then(|| Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(self.0))))
+    }
+}
+
+impl TryFrom<String> for FrameRate {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if value == "auto" {
+            return Ok(Self::AUTO);
+        }
+        if !value.is_empty() && value.len() <= 3 && !value.starts_with('0')
+            && value.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Ok(n) = value.parse::<u8>() {
+                if (1..=Self::MAX).contains(&n) {
+                    return Ok(Self(n));
+                }
+            }
+        }
+        Err("invalid frame-rate ceiling")
+    }
+}
+
+impl From<FrameRate> for String {
+    fn from(rate: FrameRate) -> Self {
+        if rate == FrameRate::AUTO { "auto".into() } else { rate.0.to_string() }
+    }
+}
+
+/// Application JPEG payload ceiling in decimal kilobits per second; 0 is auto.
+#[derive(Serialize, Deserialize, Default, Debug, Copy, Clone, PartialEq, Eq)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct Bitrate(u32);
+
+impl TryFrom<u32> for Bitrate {
+    type Error = &'static str;
+
+    fn try_from(kbps: u32) -> std::result::Result<Self, Self::Error> {
+        (kbps == 0 || (1000..=50000).contains(&kbps))
+            .then_some(Self(kbps)).ok_or("invalid video bitrate ceiling")
+    }
+}
+
+impl From<Bitrate> for u32 {
+    fn from(rate: Bitrate) -> Self { rate.0 }
+}
+
+#[cfg(windows)]
+impl Bitrate {
+    /// Media pacing charges the size of a single JPEG, allowing just one
+    /// frame of burst; no old images are held to satisfy the budget.
+    fn cost(self, bytes: usize) -> Duration {
+        if self.0 == 0 { return Duration::ZERO; }
+        Duration::from_nanos((bytes as u64 * 8_000_000).div_ceil(u64::from(self.0)))
     }
 }
 
@@ -222,18 +264,18 @@ struct CaptureSettings {
     mode: PictureMode,
     quality: Quality,
     frame_rate: FrameRate,
+    bitrate: Bitrate,
     resolution: Resolution,
 }
 
 #[cfg(windows)]
 impl CaptureSettings {
     fn interval(self, quick: bool) -> Duration {
-        self.frame_rate.interval_ms().map_or_else(
+        self.frame_rate.interval().unwrap_or_else(
             || match self.mode {
                 PictureMode::Stream => Duration::from_millis(if quick { 34 } else { 42 }),
                 PictureMode::Snapshot => self.quality.interval(quick),
             },
-            |ms| Duration::from_millis(u64::from(ms)),
         )
     }
 }
@@ -256,11 +298,16 @@ impl Sender {
         thread::spawn(move || {
             let mut capture = screen::EncodeCache::default();
             let mut adaptive = Adaptive::default();
+            let mut last_image: Option<(Instant, usize)> = None;
             while !signal.stopped() {
                 let tick = Instant::now();
                 // Take exactly one snapshot per frame. Never hold the lock
                 // through capture, JPEG encoding, backpressure or sleep.
                 let config = *selected.lock().unwrap();
+                if last_image.is_some_and(|(sent, bytes)| tick < sent + config.bitrate.cost(bytes)) {
+                    thread::sleep(config.interval(quick).saturating_sub(tick.elapsed()));
+                    continue;
+                }
                 let result = capture.capture_at(&target, config.quality, config.resolution).and_then(|frame| {
                     if signal.stopped() {
                         return Ok(());
@@ -271,7 +318,10 @@ impl Sender {
                         Update::Image
                     };
                     match update {
-                        Update::Image => tx.frame(&signal, id, frame),
+                        Update::Image => {
+                            last_image = Some((Instant::now(), frame.jpeg.len()));
+                            tx.frame(&signal, id, frame)
+                        }
                         Update::Cursor => tx.pulse(&signal, id, frame.x, frame.y),
                         Update::None => Ok(()),
                     }
@@ -297,6 +347,9 @@ impl Sender {
     }
     pub fn set_frame_rate(&self, rate: FrameRate) {
         self.settings.lock().unwrap().frame_rate = rate;
+    }
+    pub fn set_bitrate(&self, rate: Bitrate) {
+        self.settings.lock().unwrap().bitrate = rate;
     }
     pub fn set_resolution(&self, resolution: Resolution) {
         self.settings.lock().unwrap().resolution = resolution;
@@ -399,8 +452,8 @@ mod tests {
 
     #[test]
     fn phone_cadence_requires_negotiation_and_a_nonrelay_path() {
-        assert_eq!(phone_interval_ms(false, FrameRate::Auto), 200);
-        assert_eq!(phone_interval_ms(true, FrameRate::Auto), 83);
+        assert_eq!(phone_interval_ms(false, FrameRate::AUTO), 200);
+        assert_eq!(phone_interval_ms(true, FrameRate::AUTO), 83);
         let mut link = crate::model::Link::default();
         assert!(!link.quick_video());
         link.extra.caps.quick_video = true;
@@ -415,13 +468,13 @@ mod tests {
     #[test]
     fn manual_frame_rates_are_bounded_and_ignore_the_automatic_cadence() {
         for (rate, label, interval) in [
-            (FrameRate::Fps5, "5", 200),
-            (FrameRate::Fps10, "10", 100),
-            (FrameRate::Fps15, "15", 67),
-            (FrameRate::Fps24, "24", 42),
-            (FrameRate::Fps30, "30", 34),
-            (FrameRate::Fps45, "45", 23),
-            (FrameRate::Fps60, "60", 17),
+            (FrameRate(5), "5", 200),
+            (FrameRate(10), "10", 100),
+            (FrameRate(15), "15", 67),
+            (FrameRate(24), "24", 42),
+            (FrameRate(30), "30", 34),
+            (FrameRate(45), "45", 23),
+            (FrameRate(60), "60", 17),
         ] {
             assert_eq!(serde_json::to_value(rate).unwrap(), label);
             for quick in [false, true] {
@@ -429,12 +482,38 @@ mod tests {
                 #[cfg(windows)]
                 for quality in [Quality::Saver, Quality::Balanced, Quality::Sharp] {
                     let settings = CaptureSettings { quality, frame_rate: rate, ..Default::default() };
-                    assert_eq!(settings.interval(quick).as_millis(), interval as u128);
+                    assert_eq!(settings.interval(quick), rate.interval().unwrap());
                 }
             }
         }
-        assert!(serde_json::from_str::<FrameRate>(r#""120""#).is_err());
+        let custom = FrameRate::try_from("119".to_owned()).unwrap();
+        assert_eq!(phone_interval_ms(true, custom), 9);
+        assert!(!custom.supported(false, false) && !custom.supported(false, true));
+        assert!(custom.supported(true, false));
+        assert!(FrameRate(10).supported(false, false));
+        assert!(!FrameRate(60).supported(false, false) && FrameRate(60).supported(false, true));
+        let maximum = serde_json::from_str::<FrameRate>(r#""120""#).unwrap();
+        assert_eq!(maximum, FrameRate(120));
+        #[cfg(windows)]
+        assert_eq!(maximum.interval().unwrap().as_nanos(), 8_333_334);
+        for invalid in ["0", "121", "15.0", "+15", "015", " 15", "", "999", "１５"] {
+            assert!(FrameRate::try_from(invalid.to_owned()).is_err(), "{invalid}");
+        }
         assert!(serde_json::from_str::<FrameRate>("15").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jpeg_budget_is_based_on_payload_not_capture_cadence() {
+        let minimum = Bitrate::try_from(1000).unwrap();
+        assert_eq!(minimum.cost(125_000), Duration::from_secs(1));
+        assert_eq!(minimum.cost(MAX_FRAME), Duration::from_nanos(3_276_800_000));
+        assert_eq!(Bitrate::try_from(16_000).unwrap().cost(50_000), Duration::from_millis(25));
+        assert_eq!(Bitrate::default().cost(MAX_FRAME), Duration::ZERO);
+        for invalid in [1, 999, 50_001, u32::MAX] {
+            assert!(Bitrate::try_from(invalid).is_err());
+            assert!(serde_json::from_str::<Bitrate>(&invalid.to_string()).is_err());
+        }
     }
 
     #[cfg(windows)]
@@ -556,25 +635,26 @@ mod tests {
     #[test]
     #[ignore = "synthetic loopback timing; run explicitly"]
     fn local_jpeg_frame_rate_probe() -> Result<()> {
-        let (a, b) = pair(true)?;
-        let sender = Sender::start(1, a.video.clone(), screen::Target::resolve("")?, false, true);
-        let next_frame = || -> Result<()> {
-            loop {
-                if matches!(b.rx.recv_timeout(Duration::from_secs(3))?, Msg::Picture { last: true, .. }) {
-                    return Ok(());
+        for (rate, requested) in [(FrameRate(15), 15), (FrameRate(73), 73), (FrameRate(120), 120)] {
+            let (a, b) = pair(true)?;
+            let sender = Sender::start(1, a.video.clone(), screen::Target::resolve("")?, false, true);
+            let next_frame = || -> Result<()> {
+                loop {
+                    if matches!(b.rx.recv_timeout(Duration::from_secs(3))?, Msg::Picture { last: true, .. }) {
+                        return Ok(());
+                    }
                 }
-            }
-        };
-        for (rate, requested) in [(FrameRate::Fps5, 5), (FrameRate::Fps10, 10), (FrameRate::Fps15, 15)] {
+            };
             sender.set_frame_rate(rate);
             // Exclude the frame that may already be on the wire when switching.
             next_frame()?;
             next_frame()?;
             let start = Instant::now();
-            for _ in 0..10 {
+            let samples = requested * 2;
+            for _ in 0..samples {
                 next_frame()?;
             }
-            println!("requested={requested} fps, synthetic loopback={:.2} fps", 10.0 / start.elapsed().as_secs_f64());
+            println!("requested={requested} fps, synthetic loopback={:.2} fps", f64::from(samples) / start.elapsed().as_secs_f64());
         }
         Ok(())
     }

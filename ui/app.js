@@ -48,8 +48,19 @@ const unicodeBad=/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const utf8Len=s=>new TextEncoder().encode(s).length;
 const qualities=[['saver','省流'],['balanced','均衡'],['sharp','清晰']];
 const resolutions=[['auto','自动'],['480','480p'],['720','720p'],['1080','1080p']];
-const frameRates=[['auto','自动'],['5','5 fps'],['10','10 fps'],['15','15 fps'],['24','24 fps'],['30','30 fps'],['45','45 fps'],['60','60 fps']];
-const supportedRates=caps=>caps.extended_frame_rate?frameRates:frameRates.slice(0,4);
+function frameRateValue(input,caps){
+ const value=input.trim();
+ if(!value)return 'auto';
+ if(!/^[1-9][0-9]{0,2}$/.test(value)||Number(value)>120)return null;
+ if(caps.custom_frame_rate||['5','10','15'].includes(value)
+   ||caps.extended_frame_rate&&['24','30','45','60'].includes(value))return value;
+ return null;
+}
+function videoBitrateValue(input){
+ const value=input.trim();
+ if(!value)return 'auto';
+ return /^[1-9][0-9]{3,4}$/.test(value)&&Number(value)>=1000&&Number(value)<=50000?value:null;
+}
 const snapshotMode=()=>m?.sharing?.side==='view'&&m.link.extra?.caps?.picture_mode&&m.link.extra.view?.picture_mode!=='stream';
 const remoteShortcuts=[
  ['copy','Ctrl+C',[[162,false],[67,false]]],
@@ -555,23 +566,32 @@ function screenOption(){
 }
 function syncViewerControls(k){
  if(!live(k))return;
- const caps=m.link.extra?.caps||{},view=m.link.extra?.view||{},rates=supportedRates(caps);
+ const caps=m.link.extra?.caps||{},view=m.link.extra?.view||{};
  put('viewerMode',k.side==='view'&&caps.picture_mode?`<label class="ratePicker"><span>传输</span><select id="remotePicture" aria-label="画面模式"><option value="snapshot">截图 · 点按</option><option value="stream">流式 · MJPEG</option></select></label>`:'');
  const mode=$('remotePicture'),snapshot=snapshotMode();
  const selected=snapshot?'snapshot':'stream';
  if(mode&&mode.dataset.applied!==selected){mode.dataset.applied=selected;mode.value=selected}
  $('viewer')?.classList.toggle('snapshot',!!snapshot);
- put('viewerRate',caps.frame_rate?`<label class="ratePicker"><span>帧率</span><select id="remoteFps" aria-label="帧率上限" title="手动限制发送端采样频率，不保证实际帧率">${rates.map(([rate,label])=>`<option value="${rate}">${label}</option>`).join('')}</select></label>`:'');
- const select=$('remoteFps');
- const rate=rates.some(([value])=>value===view.frame_rate)?view.frame_rate:'auto';
+ put('viewerRate',caps.frame_rate?`<form id="remoteFrameRate" class="ratePicker"><label for="remoteFps">帧率</label><input id="remoteFps" type="text" inputmode="numeric" maxlength="3" placeholder="自动" aria-label="帧率上限，留空为自动" autocomplete="off"><span>fps</span><button type="submit" class="white tiny">应用</button></form>`:'');
+ const select=$('remoteFps'),rate=view.frame_rate||'auto';
  if(select&&select.dataset.applied!==rate){
    select.dataset.applied=rate;
-   select.value=rate;
+   select.value=rate==='auto'?'':rate;
+   select.removeAttribute('aria-invalid');
  }
  if(k.side!=='view')return;
  put('viewerResolution',caps.desktop&&caps.resolution?`<label class="ratePicker"><span>分辨率</span><select id="remoteResolution" aria-label="发送分辨率">${resolutions.map(([value,label])=>`<option value="${value}">${label}</option>`).join('')}</select></label>`:'');
  const res=$('remoteResolution'),applied=view.resolution||'auto';
  if(res&&res.dataset.applied!==applied){res.dataset.applied=applied;res.value=applied}
+ put('viewerBitrate',caps.desktop&&caps.video_bitrate?'<form id="remoteVideoBitrate" class="ratePicker"><label for="remoteBitrate">码率</label><input id="remoteBitrate" type="text" inputmode="numeric" maxlength="5" placeholder="自动" aria-label="JPEG 码率上限，留空为自动" autocomplete="off"><span>kbps</span><button type="submit" class="white tiny">应用</button></form>':'');
+ const bitrate=$('remoteBitrate'),appliedBitrate=String(view.bitrate||'');
+ if(bitrate&&bitrate.dataset.applied!==appliedBitrate){
+   bitrate.dataset.applied=appliedBitrate;
+   bitrate.value=appliedBitrate;
+   bitrate.removeAttribute('aria-invalid');
+ }
+ const audioStatus=view.audio_active?'关闭声音':view.audio_requested?'取消听声请求':'听声音';
+ put('viewerAudio',caps.audio?btn('audioPlayback',audioStatus,'','white tiny'):'' );
  const quality=view.quality||'balanced';
  const qualityHtml=caps.desktop?`<div class="qualityGroup" role="group" aria-label="画质模式">${qualities.map(([q,label])=>`<button data-op="quality" data-id="${q}" class="${quality===q?'on':''}" aria-pressed="${quality===q}" title="画质：${label}">${label}</button>`).join('')}</div>`:'';
  if($('viewerQuality'))put('viewerQuality',qualityHtml);
@@ -588,11 +608,11 @@ function syncViewerControls(k){
 function remotePage(){
  const k=m.sharing,l=m.link,phone=k?.side==='phone',caps=l.extra?.caps||{};
  if(live(k))return `<section class="remote" id="viewer" data-session="${m.sid}-${k.id}">
- <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div><div id="viewerMode"></div><div id="viewerRate"></div><div id="viewerResolution"></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
- ${phone?'':`<div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div></div><div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号（不经剪贴板）" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div></div>`}
+ <div class="space viewerTop"><div class="row grow"><span class="dot"></span>${text(l.peer,'grow')}<small id="frameState">等待首帧</small></div>${phone&&k.touch?`<div class="phoneNav">${btn('phoneNav','返回','back','white tiny','back',true)}${btn('phoneNav','主页','home','white tiny','home',true)}</div>`:''}<div id="viewerAudio"></div>${btn('fullscreen','放大画面','restore','white tiny')}${btn('stop','结束远控','stop','danger tiny',k.id)}</div>
+ <div class="viewerBar" id="viewerControls"><div class="remoteTools"><div id="viewerMode"></div><div id="viewerRate"></div>${phone?'':`<div id="viewerResolution"></div><div id="viewerBitrate"></div><div id="viewerQuality" class="qualityWrap"></div><div id="viewerDisplay" class="displayWrap"></div><div class="shortcutGroup" role="group" aria-label="常用快捷键">${remoteShortcuts.map(([id,label])=>btn('remoteKey',label,'','white tiny',id,true)).join('')}</div>`}</div>${phone?'':`<div class="directRow" id="viewerDirect" ${caps.desktop?'':'hidden'}><input id="directText" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="直接输入中文或符号" aria-label="直接输入中文或符号">${btn('sendDirect','直接输入','','primary tiny',0,true)}</div>`}</div>
  <div class="viewport"><p>等待对方共享画面…</p><div class="frameStage"><div class="surface" id="surface"><img id="displayFrame" tabindex="-1" alt="远程画面" draggable="false"><svg id="cursor" width="18" height="23" viewBox="0 0 18 23"><path d="M1 1V19L6 15L10 22L14 20L10 13H17Z" stroke="white" stroke-width="1.5" fill="#17282e"/></svg></div></div></div>
  <div id="viewerStats" class="viewerStats" aria-label="接收统计" title="往返延迟为应用会话探测，不等于画面延迟。JPEG 负载不含协议开销。" hidden></div>
- <div class="viewerFooter"><div class="viewerLocalActions" role="group" aria-label="观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false">1:1</button>${(!phone||k.touch)?'<button class="white tiny" data-op="viewOnly" aria-pressed="false">仅观看</button>':''}${phone?'':'<button class="white tiny" data-op="viewCursor" aria-pressed="false">隐藏光标</button><button class="white tiny" data-op="viewTools" aria-pressed="true">工具</button>'}<button class="white tiny" data-op="viewStats" aria-pressed="false">统计</button></div></div></section>`;
+ <div class="viewerFooter"><div class="viewerLocalActions" role="group" aria-label="观看选项"><button class="white tiny" data-op="viewScale" aria-pressed="false">1:1</button>${(!phone||k.touch)?'<button class="white tiny" data-op="viewOnly" aria-pressed="false">仅观看</button>':''}${phone?'':'<button class="white tiny" data-op="viewCursor" aria-pressed="false">隐藏光标</button>'}<button class="white tiny" data-op="viewTools" aria-pressed="true">工具</button><button class="white tiny" data-op="viewStats" aria-pressed="false">统计</button></div></div></section>`;
  const ask=remotePending(k)&&k.phase==='asking',receiving=k?.side==='view'&&k.phase==='receiving';
  const main=ask?btn('stop','取消请求','stop','white',k.id):receiving?btn('stop','停止共享','stop','danger',k.id):!ready()?btn('connect','连接设备','link','primary',0,!!l.phase):btn('viewRequest',l.mobile?'查看手机':'开始远控',l.mobile?'phone':'remote','primary',0,!!k);
  const title=ask?'正在打开…':receiving?'共享中':ready()?l.peer:'远程桌面';
@@ -1068,7 +1088,9 @@ function render(){
  const warn=m.listen_error||m.discovery_error;
  const k=m.sharing;
  const broadcasting=k?.side==='view'&&k.phase==='receiving';
- const bar=k&&k.phase!=='offer'&&!live(k)?`<div class="activebar space ${broadcasting?'broadcasting':''}"><span>${i(k.side==='view'?'remote':'keys')}　${shareTitle(k)}${broadcasting?' · '+esc(m.link.peer):''}${k.phase==='receiving'?' · Esc 停止':''}</span>${btn('stop','停止','stop','white tiny',k.id)}</div>`:'';
+ const audio=m.link.extra?.view||{};
+ const audioSwitch=broadcasting&&m.link.extra?.caps?.audio?btn('audioHost',audio.audio_allowed?'停止声音':audio.audio_requested?'允许共享声音':'共享声音','','white tiny',k.id):'';
+ const bar=k&&k.phase!=='offer'&&!live(k)?`<div class="activebar space ${broadcasting?'broadcasting':''}"><span>${i(k.side==='view'?'remote':'keys')}　${shareTitle(k)}${broadcasting?' · '+esc(m.link.peer):''}${k.phase==='receiving'?' · Esc 停止':''}</span><div class="buttons">${audioSwitch}${btn('stop','停止','stop','white tiny',k.id)}</div></div>`:'';
  const lease=m.unattended_seconds?`<div class="activebar space broadcasting"><span>${i('lock')}　临时无人值守 · ${esc(m.link.peer)} · 剩余约 ${Math.ceil(m.unattended_seconds/60)} 分钟</span>${btn('unattendedOff','立即撤销','stop','white tiny')}</div>`:'';
  put('control',bar+lease);
  put('hero',tab==='keys'?'':(warn?`<div class="alert">${esc(warn)}</div>`:'')+connectionFailure());
@@ -1150,6 +1172,10 @@ function modal(){
    close=false;title='发送取件？';key='pick'+m.sid+'-'+pick.id+'-'+pick.slot;
    body=`<p><b>${esc(l.peer)}</b> · ${esc(label)}</p>`;
    actions=btn('denyFetch','拒绝','','white',pick.id)+btn('allowFetch','发送','send','primary',pick.id)
+ }else if(panel===('audioConsent:'+m.sid+':'+s?.id)&&s?.side==='view'&&s.phase==='receiving'&&l.extra?.caps?.audio&&!l.extra.view.audio_allowed){
+   title='共享此电脑的声音？';key='audioConsent'+m.sid+'-'+s.id;
+   body='<p>对方会听到此电脑播放的声音。不采集麦克风。</p>';
+   actions=btn('close','取消')+btn('audioAllow','共享声音','','primary',s.id)
  }else if(panel==='hostPassword'&&!l.phase){
    title='本机连接密码';key='hostPassword';
    body=`<label>连接密码<input id="hostPassword" maxlength="64" value="${esc(m.config.password||'')}" placeholder="留空使用手动授权" autocomplete="off" spellcheck="false"></label><p>密码通过后自动拥有远控、文件与剪贴板权限。</p>`;
@@ -1421,6 +1447,23 @@ function act(op,id){
   case 'show':case 'hide':send('visible',{ok:op==='show'});break;
   case 'updateCheck':case 'updateInstall':send(op);break;
   case 'autostart':send('autostart',{ok:!m.autostart});break;
+  case 'audioHost':case 'audioAllow':{
+   const k=m?.sharing,extra=m?.link.extra;
+   if(!extra?.caps?.audio||k?.side!=='view'||k.phase!=='receiving'||k.id!==Number(id))return;
+   if(op==='audioAllow'){
+     if(panel!==('audioConsent:'+m.sid+':'+k.id)||extra.view.audio_allowed)return;
+     send('audioConsent',{id:k.id,ok:true});panel='';
+   }else if(extra.view.audio_allowed){send('audioConsent',{id:k.id,ok:false})}
+   else panel='audioConsent:'+m.sid+':'+k.id;
+   break
+  }
+  case 'audioPlayback':{
+   const k=m?.sharing,extra=m?.link.extra;
+   if(tab==='remote'&&!leaving&&!m.mini&&!dialogKey&&live(k)&&k.side==='view'&&extra?.caps?.audio){
+     send('audioPlayback',{id:k.id,ok:!extra.view.audio_requested});
+   }
+   return
+  }
   case 'viewRequest':if(ready()&&!m.sharing)send('request',{value:m.link.mobile?'phone':'view'});break;
   case 'mini':if(remotePending(m.sharing))leaveView();send('mini');break;
   case 'stop':if(remotePending(m.sharing))leaveView();else send('stop',{id:+id});break;
@@ -1435,6 +1478,11 @@ function act(op,id){
   case 'fullscreen':{
    const viewer=$('viewer');if(!viewer)return;
    const full=viewer.classList.toggle('wide');
+   if(full){
+     viewer.dataset.foldedBeforeFull=viewer.classList.contains('foldTools')?'1':'0';
+     viewer.classList.add('foldTools');
+   }else viewer.classList.toggle('foldTools',viewer.dataset.foldedBeforeFull==='1');
+   viewer.querySelector('[data-op=viewTools]')?.setAttribute('aria-pressed',String(!viewer.classList.contains('foldTools')));
    const b=viewer.querySelector('[data-op=fullscreen]');
    b.innerHTML=i(full?'mini':'restore')+(full?'还原画面':'放大画面');b.title=b.ariaLabel=full?'还原画面':'放大画面';
    break
@@ -1561,6 +1609,28 @@ document.addEventListener('input',e=>{
  if(e.target.id==='connectPassword')dialPassword=e.target.value;
 });
 document.addEventListener('submit',e=>{
+ if(e.target.id==='remoteFrameRate'){
+   e.preventDefault();
+   const k=m?.sharing,caps=m?.link.extra?.caps;
+   if(tab!=='remote'||m?.mini||leaving||dialogKey||!live(k)||!caps?.frame_rate)return;
+   const input=$('remoteFps'),value=frameRateValue(input.value,caps);
+   if(value===null){input.setAttribute('aria-invalid','true');toast(caps.custom_frame_rate?'请输入 1–120 的整数，留空为自动':'对端版本不支持此帧率');return}
+   input.removeAttribute('aria-invalid');
+   input.value=value==='auto'?'':value;
+   if(value!==(m.link.extra.view.frame_rate||'auto'))send('frameRate',{id:k.id,value});
+   return;
+ }
+ if(e.target.id==='remoteVideoBitrate'){
+   e.preventDefault();
+   const k=m?.sharing,caps=m?.link.extra?.caps;
+   if(tab!=='remote'||m?.mini||leaving||dialogKey||!live(k)||k.side!=='view'||!caps?.desktop||!caps.video_bitrate)return;
+   const input=$('remoteBitrate'),value=videoBitrateValue(input.value);
+   if(value===null){input.setAttribute('aria-invalid','true');toast('请输入 1000–50000 kbps，留空为自动');return}
+   input.removeAttribute('aria-invalid');
+   input.value=value==='auto'?'':value;
+   if(Number(value==='auto'?0:value)!==(m.link.extra.view.bitrate||0))send('bitrate',{id:k.id,value});
+   return;
+ }
  if(e.target.id!=='directConnect')return;
  e.preventDefault();
  if(m?.link.phase||dialogKey)return;
@@ -1577,13 +1647,6 @@ document.addEventListener('change',e=>{
  if(e.target.id==='screenChoice'&&!m.sharing&&!m.unattended_seconds){
    const value=e.target.value;
    if(!value||m.screens?.some(s=>s.id===value))send('screenSelect',{value})
- }
- if(e.target.id==='remoteFps'){
-   const k=m?.sharing,value=e.target.value;
-   if(tab==='remote'&&!m.mini&&!leaving&&!dialogKey&&live(k)&&m.link.extra?.caps?.frame_rate
-      &&supportedRates(m.link.extra.caps).some(([rate])=>rate===value)){
-     send('frameRate',{id:k.id,value});
-   }
  }
  if(e.target.id==='remoteResolution'){
    const k=m?.sharing,value=e.target.value;

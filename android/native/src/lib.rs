@@ -5,6 +5,9 @@ mod update;
 mod account;
 #[path = "../../../src/address_book.rs"]
 mod address_book;
+#[allow(dead_code)]
+#[path = "../../../src/audio_queue.rs"]
+mod audio_queue;
 #[path = "../../../src/clip_sync.rs"]
 mod clip_sync;
 #[path = "../../../src/features.rs"]
@@ -337,7 +340,7 @@ fn dispatch(app: &Shared, a: Action) -> Result<()> {
                 "请先完成配对"
             );
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "resolution" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "bitrate" | "pictureMode" | "resolution" | "switchDisplay" =>
                     features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "send" => m.command(Cmd::Send)?,
                 "reply" => m.command(Cmd::Reply(a.id, a.ok))?,
@@ -538,7 +541,7 @@ pub extern "system" fn Java_app_linkloom_BridgeService_nativeHostInterval(
     sid: jlong,
     id: jlong,
 ) -> jint {
-    let fallback = video::phone_interval_ms(false, video::FrameRate::Auto);
+    let fallback = video::phone_interval_ms(false, video::FrameRate::AUTO);
     guarded(env, fallback, |_| {
         let interval = current().map_or(fallback, |app| {
             let m = app.lock().unwrap();

@@ -114,3 +114,21 @@ const canvasHtml=canvas.canvasDiagram(false);
 assert.ok(canvasHtml.includes('layoutCanvas')&&canvasHtml.includes('data-send-drop="true"'));
 assert.equal((canvasHtml.match(/data-canvas-key/g)||[]).length,3);
 console.log('free canvas persistence, relative direction and three devices passed (synthetic)');
+
+const frameRateStart = src.indexOf('function frameRateValue(');
+const frameRateEnd = src.indexOf('const snapshotMode',frameRateStart);
+const {frameRateValue,videoBitrateValue} = vm.runInNewContext(src.slice(frameRateStart,frameRateEnd)+'({frameRateValue,videoBitrateValue})');
+assert.equal(frameRateValue('120',{custom_frame_rate:true}),'120');
+assert.equal(frameRateValue('73',{custom_frame_rate:true}),'73');
+assert.equal(frameRateValue('  ',{}),'auto');
+assert.equal(frameRateValue('60',{extended_frame_rate:true}),'60');
+assert.equal(frameRateValue('15',{}),'15');
+for(const value of ['121','-1','7.5','0','015','1e2','４５'])assert.equal(frameRateValue(value,{custom_frame_rate:true}),null);
+assert.equal(frameRateValue('73',{extended_frame_rate:true}),null);
+console.log('Custom FPS accepts arbitrary integer targets and respects legacy peer capabilities');
+
+assert.equal(videoBitrateValue('12457'),'12457');
+assert.equal(videoBitrateValue('1000'),'1000');
+assert.equal(videoBitrateValue('50000'),'50000');
+assert.equal(videoBitrateValue(''),'auto');
+for(const value of ['999','01000','50001','7.5','1e4','+1500'])assert.equal(videoBitrateValue(value),null);

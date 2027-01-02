@@ -1,0 +1,46 @@
+# Windows H.264 串流可行性探针
+
+这不是远控客户端或游戏性能报告。探针把活动图案转成 NV12，经 Windows Media Foundation 编成 H.264 Annex B，再从实有码流解出 NV12，并检查每帧时间戳、首个 IDR、帧数和抽样亮度。不采集屏幕，不访问网络或音频设备，默认没有输出文件，不需要管理员或第三方编解码器。
+
+## 运行
+
+在 Visual Studio x64 开发者 PowerShell，从仓库根目录运行（需安装 C++ 工具和 Windows SDK）：
+
+```powershell
+New-Item -ItemType Directory -Force .qa | Out-Null
+cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /Fo.qa\WindowsH264Loopback.obj /Fe.qa\WindowsH264Loopback.exe tools\perf\WindowsH264Loopback.cpp /link ole32.lib mfplat.lib mf.lib mfuuid.lib
+.\.qa\WindowsH264Loopback.exe software 1280 720 60 8000 120
+.\.qa\WindowsH264Loopback.exe hardware 1280 720 120 12000 240
+.\.qa\WindowsH264Loopback.exe hardware 1920 1080 60 12000 120
+```
+
+参数是编码器、宽、高、目标 FPS、目标 kb/s、帧数，可选 `new.h264` 会写入真实的合成码流（拒绝覆盖已有文件）。例如：
+
+```powershell
+.\.qa\WindowsH264Loopback.exe software 320 192 60 1500 2 .qa\rtc-h264-fixture.h264
+```
+
+硬件模式会激活 `MFTEnumEx` 返回的硬件 H.264 编码器；没有时失败，不静默退到软件。解码使用微软的 H.264→NV12 MFT；此探针不配置 GPU 解码设备。使用低延迟设置、关闭 B 帧、申请 CBR，程序分别打印 API 是否接受。输入测试不会按帧率休眠，吞吐包含图案生成和本地两端处理；延迟从提交编码到验证解码，不含源采集、网络、显示和输入。码率是输出字节按媒体时间除得，非网卡吞吐；`before_drain` 表示在终止输入和清空缓冲前已经得到的帧数。
+
+## 本机实测
+
+AMD Radeon(TM) Graphics，驱动 `27.20.14026.0`；硬编 MFT：`AMDh264Encoder`。以下为单轮合成测试，不以最高一次外推游戏表现：
+
+| 输入目标 | 编码 | 解码/清空前 | 吞吐 | 提交到解码 P95 |
+| --- | --- | ---: | ---: | ---: |
+| 720p60 / 8 Mb/s | 软件 | 120/120 | 94.9 fps | 10.54 ms |
+| 720p60 / 8 Mb/s | AMD 硬编 | 120/119 | 87.2 fps | 20.84 ms |
+| 720p120 / 12 Mb/s | 软件 | 240/240 | 140.3 fps | 7.11 ms |
+| 720p120 / 12 Mb/s | AMD 硬编 | 240/239 | 96.4 fps | 19.44 ms |
+| 1080p60 / 12 Mb/s | 软件 | 120/120 | 56.4 fps | 20.90 ms |
+| 1080p60 / 12 Mb/s | AMD 硬编 | 120/119 | 58.1 fps | 32.02 ms |
+
+未启用解码器的 `MF_LOW_LATENCY` 属性时，720p60 软件测试有 36/120 帧留到结束清空才输出，同样量法的 P95 在这一轮由约 224 ms 降到 10.54 ms。仅看编解码器是否注册、平均速度或设置项里的帧率，会错过这类积压。硬编并不自动更快：在这台机器上，硬编 720p120 和 1080p60 的连通成功不代表达到对应吞吐。正式游戏档不能仅凭本地环回打勾。
+
+## 对照与正式验收
+
+[BilldDesk 开源媒体路径](https://github.com/galaxy-s10/billd-desk/blob/ad7c2f98609ed36718029a734872a0ce91265907/src/utils/network/webRTC.ts)接收原生 WebRTC 音视频轨，通过发送端参数调整视频码率，控制消息走独立 DataChannel；不是在可靠消息通道不断推送 JPEG。这里验证的是未来原生视频轨的编解码之一，不复制上游凭据、商用实现或服务。Windows API 依据：[H.264 编码器](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)、[解码器](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)、[低延迟属性](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-low-latency)。
+
+1. 用受授权的实际采屏接入编解码，记录采集、编码、网络、解码、送显和输入各阶段，按 FPS / 码率 / 分辨率测实际值。分开报主机和来宾 CPU/GPU、采样帧率及连续稳定帧率。
+2. 走真正独立的媒体通道，测试拥塞、乱序、损失与关键帧恢复。在 H.264 上不能像独立 JPEG 画面一样不加区分丢弃参考帧；必须让编码器或传输栈在截止时间后恢复同步。异步 MFT 在正式路径应采用事件唤醒，避免探针的主动轮询。
+3. 用两台实体设备、可重复游戏片段和已授权的输入路径测端到端延迟、P95 卡顿、键鼠状态收尾、直播音画同步和断线回收。低延迟模式下应保持系统安保边界，不安装输入绕过驱动。这些项目不是该探针的通过项。

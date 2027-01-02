@@ -362,7 +362,7 @@ fn action(app: &Shared, a: Action, window: &Window) -> Result<()> {
             let m = app.lock().unwrap();
             ensure!(m.sid == a.sid, "连接已更换，请重新确认");
             match a.op.as_str() {
-                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "pictureMode" | "resolution" | "switchDisplay" =>
+                "chat" | "publish" | "fetch" | "answerFetch" | "quality" | "frameRate" | "bitrate" | "audioConsent" | "audioPlayback" | "pictureMode" | "resolution" | "switchDisplay" =>
                     crate::features::action(&m, &a.op, a.id, a.value, a.ok)?,
                 "quit" => {
                     m.link.cancel.store(true, Ordering::Release);
@@ -727,6 +727,9 @@ fn native_ui_smoke() -> Result<()> {
             quick_video: true,
             frame_rate: true,
             extended_frame_rate: true,
+            custom_frame_rate: true,
+            video_bitrate: true,
+            audio: true,
             picture_mode: true,
             resolution: true,
             latency_probe: true,
@@ -753,7 +756,11 @@ fn native_ui_smoke() -> Result<()> {
         });
         m.link.extra.view = crate::features::View {
             quality: crate::video::Quality::Balanced,
-            frame_rate: crate::video::FrameRate::Auto,
+            frame_rate: crate::video::FrameRate::AUTO,
+            bitrate: crate::video::Bitrate::default(),
+            audio_allowed: false,
+            audio_requested: false,
+            audio_active: false,
             picture_mode: crate::video::PictureMode::Snapshot,
             resolution: crate::video::Resolution::Auto,
             displays: vec!["Display 1".into(), "Display 2".into()],
@@ -812,9 +819,10 @@ fn native_ui_smoke() -> Result<()> {
                                     const resolution = document.querySelector('#remoteResolution');
                                     const direct = document.querySelector('#directText');
                                     const directRow = document.querySelector('#viewerDirect');
-                                    if (!viewer || !quality || !fps || fps.value!=='auto' || fps.options.length!==8
+                                    if (!viewer || !quality || !fps || fps.value!=='' || fps.inputMode!=='numeric'
                                         || !display || !direct || !directRow || directRow.hidden
-                                        || !resolution || resolution.value !== 'auto' || resolution.options.length !== 4) {{
+                                        || !resolution || resolution.value !== 'auto' || resolution.options.length !== 4
+                                        || !viewer.querySelector('#remoteBitrate') || !viewer.querySelector('[data-op=audioPlayback]')) {{
                                         throw new Error('missing live remote viewer controls');
                                     }}
                                     act('viewOnly');

@@ -5,7 +5,7 @@ use crate::{
     files::{self, Item},
     model::{Cmd, Model, Shared},
     input::InputEvent,
-    video::{FrameRate, PictureMode, Quality, Resolution},
+    video::{Bitrate, FrameRate, PictureMode, Quality, Resolution},
     wire::{Msg, Wire},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -23,9 +23,12 @@ pub struct Capabilities {
     pub quick_video: bool,
     pub frame_rate: bool,
     pub extended_frame_rate: bool,
+    pub custom_frame_rate: bool,
+    pub video_bitrate: bool,
     pub picture_mode: bool,
     pub resolution: bool,
     pub latency_probe: bool,
+    pub audio: bool,
 }
 
 impl Capabilities {
@@ -39,9 +42,12 @@ impl Capabilities {
             quick_video: true,
             frame_rate: true,
             extended_frame_rate: true,
+            custom_frame_rate: true,
+            video_bitrate: true,
             picture_mode: true,
             resolution: true,
             latency_probe: true,
+            audio: cfg!(windows) && encrypted,
         }
     }
 }
@@ -62,11 +68,15 @@ pub struct Pick {
 pub struct View {
     pub quality: Quality,
     pub frame_rate: FrameRate,
+    pub bitrate: Bitrate,
     pub picture_mode: PictureMode,
     pub resolution: Resolution,
     pub displays: Vec<String>,
     pub current: u8,
     pub requested: String,
+    pub audio_allowed: bool,
+    pub audio_requested: bool,
+    pub audio_active: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -89,9 +99,14 @@ pub enum Action {
     AnswerFetch(u32, bool),
     Quality(u32, Quality),
     FrameRate(u32, FrameRate),
+    Bitrate(u32, Bitrate),
     PictureMode(u32, PictureMode),
     Resolution(u32, Resolution),
     Switch(u32, u8),
+    #[cfg(windows)]
+    AudioConsent(u32, bool),
+    #[cfg(windows)]
+    AudioPlayback(u32, bool),
 }
 
 fn valid_line(text: &str) -> bool {
@@ -117,8 +132,12 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
         }),
         "frameRate" => Action::FrameRate(
             id,
-            serde_json::from_value(serde_json::Value::String(value)).context("不支持的帧率")?,
+            FrameRate::try_from(value).map_err(|_| anyhow::anyhow!("帧率上限须为 1–120 的整数或自动"))?,
         ),
+        "bitrate" => {
+            let rate = if value == "auto" { 0 } else { value.parse::<u32>()? };
+            Action::Bitrate(id, Bitrate::try_from(rate).map_err(|_| anyhow::anyhow!("码率上限为 1000–50000 kbps 或自动"))?)
+        }
         "pictureMode" => Action::PictureMode(
             id,
             serde_json::from_value(serde_json::Value::String(value)).context("不支持的画面模式")?,
@@ -128,6 +147,10 @@ pub fn action(m: &Model, op: &str, id: u32, value: String, ok: bool) -> Result<(
             serde_json::from_value(serde_json::Value::String(value)).context("不支持的分辨率")?,
         ),
         "switchDisplay" => Action::Switch(id, value.parse()?),
+        #[cfg(windows)]
+        "audioConsent" => Action::AudioConsent(id, ok),
+        #[cfg(windows)]
+        "audioPlayback" => Action::AudioPlayback(id, ok),
         _ => bail!("不支持的会话操作"),
     };
     m.command(Cmd::Extra(a))
@@ -156,7 +179,7 @@ pub fn desktop_input_allowed(m: &Model, event: &InputEvent) -> bool {
 
 pub fn frame_rate_host(m: &Model, id: u32, side: &str, rate: FrameRate) -> bool {
     !m.stopped && m.link.phase == "ready" && m.link.extra.caps.frame_rate
-        && (!rate.extended() || m.link.extra.caps.extended_frame_rate)
+        && rate.supported(m.link.extra.caps.custom_frame_rate, m.link.extra.caps.extended_frame_rate)
         && m.sharing.as_ref().is_some_and(|s| {
             s.id == id && s.phase == "receiving" && s.side == side
         })
@@ -258,10 +281,14 @@ pub fn command(app: &Shared, w: &Wire, id: u32, a: Action) -> Result<Option<(Ite
             m.link.extra.view.quality = quality;
         }
         Action::FrameRate(i, rate)
-            if frame_rate_viewer(&m, i) && (!rate.extended() || m.link.extra.caps.extended_frame_rate) =>
+            if frame_rate_viewer(&m, i) && rate.supported(m.link.extra.caps.custom_frame_rate, m.link.extra.caps.extended_frame_rate) =>
         {
             w.send(Msg::FrameRate(i, rate))?;
             m.link.extra.view.frame_rate = rate;
+        }
+        Action::Bitrate(i, rate) if viewer(&m, i) && m.link.extra.caps.video_bitrate => {
+            w.send(Msg::Bitrate(i, rate))?;
+            m.link.extra.view.bitrate = rate;
         }
         Action::Resolution(i, resolution) if viewer(&m, i) && m.link.extra.caps.resolution => {
             w.send(Msg::Resolution(i, resolution))?;
@@ -285,7 +312,7 @@ mod tests {
         let old: Capabilities =
             serde_json::from_str(r#"{"viewer":true,"desktop":true,"quick_video":true}"#).unwrap();
         assert!(old.quick_video && old.viewer);
-        assert!(!old.frame_rate && !old.resolution);
+        assert!(!old.frame_rate && !old.custom_frame_rate && !old.resolution);
         assert!(Capabilities::local(false).frame_rate);
     }
 

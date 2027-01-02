@@ -91,6 +91,10 @@ rustc --edition 2021 -O -o .qa\WindowsVideoProbe.exe tools\perf\WindowsVideoProb
 .\.qa\WindowsVideoProbe.exe
 ```
 
+## 串流续办
+
+[功能和实机验收清单](STREAM-ACCEPTANCE.md)单独记录音视频与游戏迁移证据；下面保留预览 16 当时的状态。
+
 ## 预览 16 对齐验收
 
 另下载了[移动端仓库档案](https://github.com/galaxy-s10/billd-desk-flutter/tree/3e026b4841e9a44453cc4e56bd581352c6da63a0)，含 23 个文件，没有 Dart `lib/` 或 `pubspec.yaml`；无法从该版本构建上游移动客户端。官方素材和下载页作界面参考，未运行上游安装包。

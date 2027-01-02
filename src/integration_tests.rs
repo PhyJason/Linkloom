@@ -845,8 +845,10 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
     let next = || -> Result<Msg> {
         loop {
             let msg = wire.rx.recv_timeout(Duration::from_secs(3))?;
-            if !matches!(msg, Msg::Ping) {
-                return Ok(msg);
+            match msg {
+                Msg::Ping => {}
+                Msg::LatencyProbe(seq) => wire.send(Msg::LatencyEcho(seq))?,
+                msg => return Ok(msg),
             }
         }
     };
@@ -904,8 +906,8 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
         assert!(matches!(next()?, Msg::FramePulse { id: 1, x: 123, y: 456, .. }));
     }
     if frame_rate {
-        crate::features::command(&phone, &wire, 3, Action::FrameRate(1, FrameRate::Fps15))?;
-        wait(&pc, "phone selects Windows frame rate", |m| m.link.extra.view.frame_rate == FrameRate::Fps15)?;
+        crate::features::command(&phone, &wire, 3, Action::FrameRate(1, FrameRate::try_from("15".to_owned()).unwrap()))?;
+        wait(&pc, "phone selects Windows frame rate", |m| m.link.extra.view.frame_rate == FrameRate::try_from("15".to_owned()).unwrap())?;
     }
     wire.send(Msg::Event(1, InputEvent::Point { x: 42, y: 74 }))?;
     wire.send(Msg::Event(1, InputEvent::Release))?;
@@ -923,8 +925,8 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
             }
         };
         mobile.incoming(&phone, &wire, id, "phone".into())?;
-        mobile.set_frame_rate(&phone, id, FrameRate::Fps10);
-        assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
+        mobile.set_frame_rate(&phone, id, FrameRate::try_from("10".to_owned()).unwrap());
+        assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::AUTO);
         let g = Gesture {
             x: 11000,
             y: 43000,
@@ -948,16 +950,16 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
                     s.phase == "sending" && s.side == "phone" && s.touch == control
                 })
         })?;
-        cmd(&pc, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps10)))?;
+        cmd(&pc, Cmd::Extra(Action::FrameRate(id, FrameRate::try_from("10".to_owned()).unwrap())))?;
         if frame_rate {
             let Msg::FrameRate(received, rate) = next()? else {
                 anyhow::bail!("missing phone FPS setting")
             };
-            assert_eq!((received, rate), (id, FrameRate::Fps10));
+            assert_eq!((received, rate), (id, FrameRate::try_from("10".to_owned()).unwrap()));
             mobile.set_frame_rate(&phone, id + 2, rate);
-            assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
+            assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::AUTO);
             mobile.set_frame_rate(&phone, received, rate);
-            assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::Fps10);
+            assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::try_from("10".to_owned()).unwrap());
         }
         // An ordinary key packet must never generate a touch.
         mobile.event(&phone, &wire, id, InputEvent::Begin)?;
@@ -986,7 +988,7 @@ fn mobile_round_trip(upgraded: bool, frame_rate: bool) -> Result<()> {
         }
         assert!(matches!(next()?,Msg::Stop(n) if n==id));
         mobile.stop(&phone, &wire, id, false)?;
-        assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
+        assert_eq!(phone.lock().unwrap().link.extra.view.frame_rate, FrameRate::AUTO);
         mobile.touch(&phone, id, g);
         assert!(phone.lock().unwrap().gesture.is_none());
         assert!(pc.lock().unwrap().frame.is_none());
@@ -1437,7 +1439,7 @@ fn negotiated_chat_and_file_shelf_preserve_queue_and_require_consent() -> Result
 
 #[test]
 fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
-    use crate::{features::Action, input::{Button, InputEvent}, video::{FrameRate, PictureMode, Quality, Resolution}, wire::Msg};
+    use crate::{features::Action, input::{Button, InputEvent}, video::{Bitrate, FrameRate, PictureMode, Quality, Resolution}, wire::Msg};
 
     let tmp = tempfile::tempdir()?;
     let expected_displays: Vec<String> = crate::screen::choices()
@@ -1466,16 +1468,19 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
         assert!(m.link.extra.view.requested.is_empty());
         m.sharing.as_ref().unwrap().id
     };
-    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps5)))?;
+    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::try_from("5".to_owned()).unwrap())))?;
     cmd(&pair.a, Cmd::Extra(Action::Resolution(id, Resolution::R480)))?;
+    cmd(&pair.a, Cmd::Extra(Action::Bitrate(id, Bitrate::try_from(4000).unwrap())))?;
     cmd(&pair.a, Cmd::Extra(Action::Chat("rate-before-approval".into())))?;
     wait(&pair.b, "pre-approval rate barrier", |m| {
         m.link.extra.messages.back().is_some_and(|l| l.text == "rate-before-approval")
     })?;
-    assert_eq!(pair.a.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
-    assert_eq!(pair.b.lock().unwrap().link.extra.view.frame_rate, FrameRate::Auto);
+    assert_eq!(pair.a.lock().unwrap().link.extra.view.frame_rate, FrameRate::AUTO);
+    assert_eq!(pair.b.lock().unwrap().link.extra.view.frame_rate, FrameRate::AUTO);
     for app in [&pair.a, &pair.b] {
-        assert_eq!(app.lock().unwrap().link.extra.view.resolution, Resolution::Auto);
+        let m = app.lock().unwrap();
+        assert_eq!(m.link.extra.view.resolution, Resolution::Auto);
+        assert_eq!(m.link.extra.view.bitrate, Bitrate::default());
     }
     cmd(&pair.b, Cmd::Permit(id, true))?;
     wait(&pair.a, "initial displays and frame", |m| {
@@ -1494,12 +1499,16 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
     cmd(&pair.a, Cmd::ViewInput(id, InputEvent::Click { x: 4, y: 5, button: Button::Left }))?;
     // Independent quality, picture-mode and extended frame-rate changes reach the authorized host.
     cmd(&pair.a, Cmd::Extra(Action::PictureMode(id, PictureMode::Stream)))?;
-    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, FrameRate::Fps60)))?;
+    let rate = FrameRate::try_from("73".to_owned()).unwrap();
+    let bitrate = Bitrate::try_from(12457).unwrap();
+    cmd(&pair.a, Cmd::Extra(Action::FrameRate(id, rate)))?;
+    cmd(&pair.a, Cmd::Extra(Action::Bitrate(id, bitrate)))?;
     cmd(&pair.a, Cmd::Extra(Action::Quality(id, Quality::Sharp)))?;
     cmd(&pair.a, Cmd::Extra(Action::Resolution(id, Resolution::R1080)))?;
     for app in [&pair.a, &pair.b] {
         wait(app, "quality changed to Sharp", |m| {
-            m.link.extra.view.quality == Quality::Sharp && m.link.extra.view.frame_rate == FrameRate::Fps60
+            m.link.extra.view.quality == Quality::Sharp && m.link.extra.view.frame_rate == rate
+                && m.link.extra.view.bitrate == bitrate
                 && m.link.extra.view.picture_mode == PictureMode::Stream
                 && m.link.extra.view.resolution == Resolution::R1080
         })?;
@@ -1538,8 +1547,9 @@ fn remote_desktop_display_switch_quality_and_unicode_input() -> Result<()> {
     let new_id = {
         let m = pair.b.lock().unwrap();
         assert_eq!(m.link.extra.view.requested, expected_displays[1]);
-        assert_eq!(m.link.extra.view.frame_rate, FrameRate::Auto);
+        assert_eq!(m.link.extra.view.frame_rate, FrameRate::AUTO);
         assert_eq!(m.link.extra.view.resolution, Resolution::Auto);
+        assert_eq!(m.link.extra.view.bitrate, Bitrate::default());
         m.sharing.as_ref().unwrap().id
     };
     assert_ne!(new_id, id);

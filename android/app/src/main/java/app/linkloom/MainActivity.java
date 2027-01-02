@@ -46,8 +46,6 @@ public final class MainActivity extends Activity {
     private static final int PAD_HEIGHT=198;
     private static final String[] TABS={"设备","互传","遥控","教程"};
     private static final String[] QUALITIES={"saver","balanced","sharp"};
-    private static final String[] FRAME_RATES={"auto","5","10","15","24","30","45","60"};
-    private static final String[] FRAME_RATE_LABELS={"自动","5 fps","10 fps","15 fps","24 fps","30 fps","45 fps","60 fps"};
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final ScrollView[] panes=new ScrollView[4];
     private final TextView[] tabs=new TextView[4];
@@ -1345,25 +1343,63 @@ public final class MainActivity extends Activity {
                         }).setNegativeButton("关闭",null),()->videoSession(session)&&seenSid==connection);
         if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
     }
-    private int frameRateIndex(){
-        String rate=obj(extra(),"view").optString("frame_rate","auto");
-        for(int i=0;i<FRAME_RATES.length;i++)if(FRAME_RATES[i].equals(rate))return i;
-        return 0;
+    private String currentFrameRate(){
+        return obj(extra(),"view").optString("frame_rate","auto");
     }
     private void chooseFrameRate(){
         final long session=controlId,connection=seenSid;
-        if(!videoSession(session)||!supports("frame_rate"))return;
         BooleanSupplier same=()->seenSid==connection&&videoSession(session)&&supports("frame_rate");
-        int count=supports("extended_frame_rate")?FRAME_RATES.length:4;
-        CharSequence[] labels=java.util.Arrays.copyOf(FRAME_RATE_LABELS,count);
-        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("帧率上限（实际帧率视设备和网络）")
-                        .setSingleChoiceItems(labels,Math.min(frameRateIndex(),count-1),(d,i)->{
-                            d.dismiss();
-                            if(i>=0&&i<count&&same.getAsBoolean()){
-                                emit("frameRate",session,FRAME_RATES[i],false);
-                            }
-                        }).setNegativeButton("关闭",null),same);
-        if(dialog.getListView()!=null)dialog.getListView().setFilterTouchesWhenObscured(true);
+        if(!same.getAsBoolean())return;
+        LinearLayout content=stack(false);content.setPadding(dp(24),0,dp(24),0);
+        EditText fps=field(content,"1–120 fps（留空为自动）",false);
+        fps.setInputType(InputType.TYPE_CLASS_NUMBER);
+        fps.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(3)});
+        String current=currentFrameRate();
+        if(!"auto".equals(current))fps.setText(current);
+        fps.setSelectAllOnFocus(true);
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("帧率上限").setView(content)
+                .setNegativeButton("取消",null).setPositiveButton("应用",null),same);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(!same.getAsBoolean()){dialog.dismiss();return;}
+            String value=fps.getText().toString().trim();
+            if(!value.isEmpty()){
+                if(!value.matches("[1-9][0-9]{0,2}")||Integer.parseInt(value)>120){
+                    fps.setError("请输入 1–120 的整数");return;
+                }
+                boolean classic=value.matches("5|10|15");
+                boolean extended=supports("extended_frame_rate")&&value.matches("24|30|45|60");
+                if(!supports("custom_frame_rate")&&!classic&&!extended){
+                    fps.setError("对端版本不支持此帧率");return;
+                }
+            }
+            dialog.dismiss();
+            emit("frameRate",session,value.isEmpty()?"auto":value,false);
+        });
+    }
+    private int currentVideoBitrate(){
+        return obj(extra(),"view").optInt("bitrate");
+    }
+    private void chooseVideoBitrate(){
+        final long session=controlId,connection=seenSid;
+        BooleanSupplier same=()->seenSid==connection&&videoSession(session)&&supports("desktop")&&supports("video_bitrate");
+        if(!same.getAsBoolean())return;
+        LinearLayout content=stack(false);content.setPadding(dp(24),0,dp(24),0);
+        EditText limit=field(content,"1000–50000 kbps（留空为自动）",false);
+        limit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        limit.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(5)});
+        if(currentVideoBitrate()!=0)limit.setText(Integer.toString(currentVideoBitrate()));
+        limit.setSelectAllOnFocus(true);
+        AlertDialog dialog=sessionOptions(new AlertDialog.Builder(this).setTitle("JPEG 码率上限").setView(content)
+                .setNegativeButton("取消",null).setPositiveButton("应用",null),same);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(!same.getAsBoolean()){dialog.dismiss();return;}
+            String value=limit.getText().toString().trim();
+            if(!value.isEmpty()&&(!value.matches("[1-9][0-9]{3,4}")||Integer.parseInt(value)>50000)){
+                limit.setError("请输入 1000–50000 的整数");return;
+            }
+            dialog.dismiss();
+            emit("bitrate",session,value.isEmpty()?"auto":value,false);
+        });
     }
     private static final String[] RESOLUTIONS={"auto","480","720","1080"};
     private static final String[] RESOLUTION_LABELS={"自动","480p","720p","1080p"};
@@ -1411,10 +1447,15 @@ public final class MainActivity extends Activity {
             labels.add(snapshotMode()?"传输 · 截图点按":"传输 · 流式 MJPEG");actions.add(this::choosePictureMode);
         }
         if(supports("frame_rate")){
-            labels.add("帧率上限 · "+FRAME_RATE_LABELS[frameRateIndex()]);actions.add(this::chooseFrameRate);
+            String ceiling=currentFrameRate();
+            labels.add("帧率上限 · "+("auto".equals(ceiling)?"自动":ceiling+" fps"));actions.add(this::chooseFrameRate);
         }
         if(supports("desktop")){
             labels.add("画质");actions.add(this::chooseQuality);
+            if(supports("video_bitrate")){
+                int kbps=currentVideoBitrate();
+                labels.add("码率上限 · "+(kbps==0?"自动":kbps+" kbps"));actions.add(this::chooseVideoBitrate);
+            }
             if(supports("resolution")){
                 labels.add("分辨率 · "+RESOLUTION_LABELS[resolutionIndex()]);actions.add(this::chooseResolution);
             }
