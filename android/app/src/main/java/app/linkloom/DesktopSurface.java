@@ -187,7 +187,8 @@ final class DesktopSurface extends View {
     String metricsText(){
         if(frame==null||displayedJpeg==null)return "等待有效画面";
         return frame.getWidth()+"×"+frame.getHeight()+" · "+(sample==null?"JPEG 采样中":
-                String.format(Locale.ROOT,"%.1f KiB/s JPEG",sample.kib));
+                String.format(Locale.ROOT,"%.1f KiB/s JPEG",sample.kib)
+                +(sample.gap95<0?"":" · 解码间隔 P95 "+sample.gap95+" ms"));
     }
     private boolean snapshot;
     boolean mouseMode(){return mouseMode;}
