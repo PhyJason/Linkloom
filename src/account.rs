@@ -3,16 +3,16 @@ use crate::model::Shared;
 use anyhow::{ensure, Result};
 use linkloom_accounts::{Client, Session};
 use serde::{Serialize, Serializer};
-use std::thread;
+use std::{sync::Arc, thread, time::Duration};
 
 #[derive(Default)]
 pub struct State {
-    signed_in: Option<Identity>,
+    signed_in: Option<Arc<Identity>>,
     busy: bool,
     status: &'static str,
 }
 
-struct Identity {
+pub(crate) struct Identity {
     client: Client,
     origin: String,
     session: Session,
@@ -45,6 +45,34 @@ impl Serialize for State {
     }
 }
 
+impl State {
+    pub(crate) fn for_pair(&self) -> Option<Arc<Identity>> {
+        self.signed_in.as_ref().filter(|i| i.session.expires_in_secs() > 0).cloned()
+    }
+}
+
+pub(crate) fn verify_pair(app: &Shared, identity: Arc<Identity>, channel: String, dial: bool) -> crossbeam_channel::Receiver<bool> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let app = app.clone();
+    let _ = thread::Builder::new().name("aislope-account-pair".into()).spawn(move || {
+        let mut matched = false;
+        for _ in 0..8 {
+            if !app.lock().unwrap().account.for_pair().is_some_and(|i| Arc::ptr_eq(&i, &identity)) {
+                break;
+            }
+            match identity.client.match_pair(&identity.session, channel.clone(), dial) {
+                Ok(true) => { matched = true; break; }
+                Ok(false) if !dial => thread::sleep(Duration::from_millis(320)),
+                _ => break,
+            }
+        }
+        let still_signed_in = app.lock().unwrap().account.for_pair()
+            .is_some_and(|i| Arc::ptr_eq(&i, &identity));
+        let _ = tx.send(matched && still_signed_in);
+    });
+    rx
+}
+
 enum Job {
     Login {
         client: Client,
@@ -52,12 +80,12 @@ enum Job {
         username: String,
         password: zeroize::Zeroizing<String>,
     },
-    Refresh(Identity),
-    Logout(Identity),
+    Refresh(Arc<Identity>),
+    Logout(Arc<Identity>),
 }
 
 impl Job {
-    fn run(self) -> (Option<Identity>, &'static str) {
+    fn run(self) -> (Option<Arc<Identity>>, &'static str) {
         match self {
             Self::Login {
                 client,
@@ -66,11 +94,11 @@ impl Job {
                 password,
             } => match client.login(&username, &password) {
                 Ok(session) => (
-                    Some(Identity {
+                    Some(Arc::new(Identity {
                         client,
                         origin,
                         session,
-                    }),
+                    })),
                     "已登录自建账号",
                 ),
                 Err(_) => (None, "登录失败，请核对账号、密码、服务器证书和网络"),

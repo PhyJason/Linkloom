@@ -4,6 +4,7 @@ use crate::{files::Item, input::InputEvent, video};
 use anyhow::{ensure, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
@@ -43,6 +44,8 @@ pub enum Msg {
     Hello(String, bool, bool),
     RequestAccess(String, bool, bool), // device name, mobile, path upgrade
     PasswordAccess(String, bool),
+    RequestAccountAccess(String, bool, bool),
+    CheckAccount,
     Invite(String, String),
     Granted,
     Capabilities(crate::features::Capabilities),
@@ -205,6 +208,7 @@ fn write_frame(s: &mut impl Write, b: &mut [u8], n: usize) -> Result<()> {
 
 pub struct Wire {
     pub code: String,
+    pub(crate) account_channel: String,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub(crate) video: video::MediaTx,
@@ -369,6 +373,10 @@ impl Wire {
             "{:02X}{:02X} {:02X}{:02X} {:02X}{:02X}",
             hash[0], hash[1], hash[2], hash[3], hash[4], hash[5]
         );
+        let mut binding = Sha256::new();
+        binding.update(b"AISlope v1 same-account channel binding\0");
+        binding.update(hash);
+        let account_channel = format!("{:x}", binding.finalize());
         let cipher = Arc::new(Mutex::new(noise.into_transport_mode()?));
         let enc = cipher.clone();
         let (tx, outgoing) = bounded(8);
@@ -451,6 +459,7 @@ impl Wire {
         });
         Ok(Self {
             code,
+            account_channel,
             tx,
             rx,
             video,

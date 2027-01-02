@@ -440,7 +440,7 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
  .dialog .buttons{margin-top:14px}
 }
 :root[data-motion=no] *,:root[data-motion=no] *::before,:root[data-motion=no] *::after{animation:none!important;transition:none!important}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
 .bookTools{display:flex;align-items:center;gap:13px;margin:15px 0;flex-wrap:wrap}
 .bookSearch,.bookFilter{display:flex;align-items:center;gap:8px}
 .bookSearch{flex:1;min-width:210px;max-width:460px}
@@ -517,3 +517,13 @@ aside button:not(.labelOff):hover>.ic{transform:scale(1.08)}
 .nicChip b{font:600 12px/1 Consolas,monospace;letter-spacing:.2px}
 .nicChip .ic{width:13px;height:13px;color:var(--muted)}
 .nicChip:hover{background:var(--panel);border-color:var(--accent)}
+
+/* Compact spatial controls: the host is fixed at the center. */
+.crossPage{max-width:520px;margin-inline:auto}
+.layoutGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;max-width:335px;margin:20px auto 4px}
+.layoutCell{display:flex;justify-content:center;align-items:center;gap:5px;width:100%;height:52px;border:1px dashed var(--rim);border-radius:9px;color:var(--muted);font-size:12px;user-select:none}
+.layoutCell.occupied{border:1px solid var(--rim);background:var(--tint);color:var(--accent);font-weight:700}
+.layoutCell.home{background:var(--field);color:var(--ink)}
+.layoutCell.peer:not(:disabled){cursor:grab;touch-action:none}
+.layoutCell.dropTarget{border-color:var(--accent);background:var(--tint)}
+.layoutCell:disabled{opacity:1}

@@ -42,3 +42,11 @@ pub struct SignedIn {
 pub struct Me {
     pub username: String,
 }
+
+/// Digest of the established device-channel transcript, never its short UI code.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairCheck {
+    pub channel: String,
+    pub dial: bool,
+}

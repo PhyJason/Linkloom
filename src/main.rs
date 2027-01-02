@@ -21,6 +21,7 @@ mod model;
 mod rtc_session;
 mod screen;
 mod session;
+mod tray;
 mod udp_session;
 mod unattended;
 mod video;

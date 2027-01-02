@@ -108,6 +108,22 @@ impl Client {
         })
     }
 
+    /// Register one end of a device connection. The same origin must see
+    /// both roles using distinct live sessions of the same account.
+    pub fn match_pair(&self, session: &Session, channel: String, dial: bool) -> Result<bool> {
+        ensure!(self.origin == session.origin && session.expires_in_secs() > 0, "登录已失效");
+        let auth = Zeroizing::new(format!("Bearer {}", session.token.as_str()));
+        let target = format!("{}{BASE}/pair", self.origin);
+        let response = self.agent.post(&target)
+            .header("authorization", auth.as_str())
+            .send_json(&PairCheck { channel, dial })?;
+        match response.status().as_u16() {
+            204 => Ok(true),
+            202 => Ok(false),
+            _ => bail!("无法自动验证连接"),
+        }
+    }
+
     pub fn whoami(&self, session: &Session) -> Result<String> {
         ensure!(
             session.valid_until > Instant::now(),
@@ -216,6 +232,7 @@ mod tests {
         let db = Database::init(&path).unwrap();
         let password = "local mock password";
         db.add_user("sample", password).unwrap();
+        db.add_user("different", password).unwrap();
         assert!(db.add_user("sample", password).is_err());
         let app = app(db).unwrap().layer(middleware::from_fn(
             |mut req: Request, next: Next| async move {
@@ -281,6 +298,13 @@ mod tests {
             assert!(old.expires_in_secs() <= SESSION_TTL);
             assert_eq!(client.whoami(&old).unwrap(), "sample");
             let current = client.login("sample", password).unwrap();
+            let outsider = client.login("different", password).unwrap();
+            let channel = "a".repeat(64);
+            assert!(!client.match_pair(&old, channel.clone(), true).unwrap());
+            assert!(client.match_pair(&old, channel.clone(), false).is_err());
+            assert!(!client.match_pair(&outsider, channel.clone(), false).unwrap());
+            assert!(!client.match_pair(&current, "b".repeat(64), false).unwrap());
+            assert!(client.match_pair(&current, channel.clone(), false).unwrap());
             assert_eq!(client.whoami(&old).unwrap(), "sample");
             assert!(Client::new("https://other.example.test")
                 .unwrap()
@@ -289,6 +313,7 @@ mod tests {
             client.logout(&current).unwrap();
             client.logout(&current).unwrap();
             assert!(client.whoami(&current).is_err());
+            assert!(!client.match_pair(&old, channel, true).unwrap());
             assert_eq!(client.whoami(&old).unwrap(), "sample");
             let current = client.login("sample", password).unwrap();
             let admin = Database::open(&path).unwrap();

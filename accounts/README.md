@@ -50,4 +50,4 @@ account.example.com {
 cargo test --manifest-path accounts/Cargo.toml --locked --all-features
 ```
 
-测试使用临时 SQLite 和随机回环端口，不启动外部服务、不输入真实密码。测试模拟本机 HTTPS 代理标记，未部署实际 TLS 证书。三个 JSON API 位于 `/linkloom-account/v1` 下：`POST /login`、`GET /me`、`POST /logout`；后两者使用 `Authorization: Bearer ...`。仅供本应用原生客户端使用，不开放 CORS。
+测试使用临时 SQLite 和随机回环端口，不启动外部服务、不输入真实密码。测试模拟本机 HTTPS 代理标记，未部署实际 TLS 证书。四个 API 位于 `/linkloom-account/v1` 下：`POST /login`、`GET /me`、`POST /logout`、`POST /pair`；除登录外均使用 `Authorization: Bearer ...`。同局域网免确认时，两个独立的有效登录会话向同一服务提交本次设备连接的绑定值；只有同一账号的两个相反角色匹配才授权。仅供本应用原生客户端使用，不开放 CORS。

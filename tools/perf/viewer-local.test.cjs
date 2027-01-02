@@ -74,3 +74,18 @@ img.onpointermove(pointer(50, 50));
 img.onpointerup(pointer(50, 50));
 assert.deepEqual(events, ['point','{"mouse":{"button":"left","down":true}}','point','{"mouse":{"button":"left","down":false}}']);
 console.log('Snapshot click, drag suppression and stream input passed (synthetic, no app launched)');
+
+const gridStart = src.indexOf('const gridSides=');
+const gridEnd = src.indexOf('function keyPage',gridStart);
+assert.ok(gridStart>=0 && gridEnd>gridStart);
+const grid = vm.runInNewContext(src.slice(gridStart,gridEnd)+'layoutDiagram', {
+  i: () => '', positions: Object.fromEntries(['top-left','top','top-right','left','right','bottom-left','bottom','bottom-right'].map(k=>[k,[k]]))
+});
+for(const [slot, order] of [['top',1],['left',3],['right',4],['bottom',6]]){
+  const markup = grid(slot, false);
+  assert.equal((markup.match(/class="layoutCell/g)||[]).length,9);
+  assert.deepEqual([...markup.matchAll(/data-id="([^"]+)"/g)].map(x=>x[1])[order],slot);
+  assert.match(markup,/id="display-home"/);
+  assert.ok(markup.includes('data-id="'+slot+'" aria-pressed="true"'));
+}
+console.log('3x3 mouse screen placement passed (synthetic, no app launched)');

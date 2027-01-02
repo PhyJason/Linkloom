@@ -332,6 +332,8 @@ pub struct Model {
     #[cfg(windows)]
     pub net_busy: bool,
     #[cfg(windows)]
+    pub autostart: bool,
+    #[cfg(windows)]
     #[serde(skip)]
     pub listening: (bool, bool),
     pub nics: Vec<Nic>,
@@ -398,6 +400,8 @@ impl Model {
             net_candidates: Vec::new(),
             #[cfg(windows)]
             net_busy: false,
+            #[cfg(windows)]
+            autostart: false,
             #[cfg(windows)]
             listening: (false, false),
             nics: vec![],

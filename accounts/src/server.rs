@@ -22,6 +22,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+
+const PAIR_TTL: Duration = Duration::from_secs(12);
+const MAX_PAIRS: usize = 256;
+
+struct PairRecord {
+    since: Instant,
+    roles: [Option<TokenId>; 2],
+}
 use zeroize::Zeroizing;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -214,6 +222,7 @@ struct StateInner {
     db_slots: Arc<Semaphore>,
     budget: Mutex<Budget>,
     sessions: Mutex<HashMap<TokenId, ActiveSession>>,
+    pairs: Mutex<HashMap<(String, String), PairRecord>>,
 }
 
 pub fn app(db: Database) -> Result<Router> {
@@ -229,10 +238,12 @@ pub fn app(db: Database) -> Result<Router> {
             per_user: HashMap::new(),
         }),
         sessions: Mutex::new(HashMap::new()),
+        pairs: Mutex::new(HashMap::new()),
     });
     Ok(Router::new()
         .route(&format!("{BASE}/login"), post(login))
         .route(&format!("{BASE}/me"), get(me))
+        .route(&format!("{BASE}/pair"), post(pair))
         .route(&format!("{BASE}/logout"), post(logout))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(front_door))
@@ -387,6 +398,60 @@ async fn me(State(state): State<Arc<StateInner>>, headers: HeaderMap) -> Respons
         Ok(Some(username)) => Json(Me { username }).into_response(),
         Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn pair(
+    State(state): State<Arc<StateInner>>,
+    headers: HeaderMap,
+    body: Result<Json<PairCheck>, axum::extract::rejection::JsonRejection>,
+) -> StatusCode {
+    let (Some(id), Ok(Json(body))) = (token_id(&headers), body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if !valid_token(&body.channel) {
+        return StatusCode::BAD_REQUEST;
+    }
+    let Some(session) = state.sessions.lock().unwrap().get(&id).cloned() else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(slot) = state.db_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS;
+    };
+    let Ok(active) = tokio::task::spawn_blocking({
+        let state = state.clone();
+        let username = session.username.clone();
+        move || {
+            let _slot = slot;
+            state.db.active(&username, session.generation)
+        }
+    }).await else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let now = Instant::now();
+    let sessions = state.sessions.lock().unwrap();
+    if !active || !sessions.get(&id).is_some_and(|s| s.until > now) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut pairs = state.pairs.lock().unwrap();
+    pairs.retain(|_, entry| now.duration_since(entry.since) < PAIR_TTL);
+    let key = (session.username.clone(), body.channel);
+    if !pairs.contains_key(&key) && pairs.len() >= MAX_PAIRS {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+    let entry = pairs.entry(key).or_insert_with(|| PairRecord { since: now, roles: [None; 2] });
+    let role = usize::from(body.dial);
+    let other = entry.roles[1-role];
+    if other == Some(id) {
+        return StatusCode::FORBIDDEN;
+    }
+    entry.roles[role] = Some(id);
+    if other.and_then(|token| sessions.get(&token))
+        .is_some_and(|s| s.until > now && s.username == session.username && s.generation == session.generation)
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::ACCEPTED
     }
 }
 

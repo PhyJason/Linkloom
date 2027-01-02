@@ -116,6 +116,12 @@ fn adapters() -> Vec<Adapter> {
     list
 }
 
+pub(crate) fn on_local_subnet(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    (peer.is_private() || peer.is_link_local()) && adapters().iter().any(|a| {
+        a.beacon.is_some() && a.ip == local && u32::from(local) & a.mask == u32::from(peer) & a.mask
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn wake_packet(mac: &str) -> Result<[u8; 102]> {
     const ERROR: &str = "请输入目标设备网卡的 48 位单播 MAC，例如 02:11:22:33:44:55";

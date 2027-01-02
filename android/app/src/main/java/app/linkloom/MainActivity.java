@@ -330,7 +330,7 @@ public final class MainActivity extends Activity {
         top=row(root,0);
         top.setPadding(dp(12),dp(11),dp(16),dp(8));
         top.addView(new IslandArt(this,IslandArt.BRAND,palette),lp(dp(47),dp(34)));
-        TextView brand=title("连屿  Linkloom",18,INK,true);
+        TextView brand=title("AISlope",18,INK,true);
         brand.setSingleLine();brand.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(brand,new LinearLayout.LayoutParams(0,WRAP,1));
         appearance=title("外观",14,SEA,true);
@@ -595,7 +595,8 @@ public final class MainActivity extends Activity {
         ip.setText(prefs.getString("lastIp",""));
         dialPassword=field(manual,"连接密码（留空由对方确认）",false);
         dialPassword.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        dialPassword.setText(prefs.getString("dialPassword","admin"));
+        String savedPassword=prefs.getString("dialPassword","");
+        dialPassword.setText("admin".equalsIgnoreCase(savedPassword.trim())?"":savedPassword);
         dialPassword.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
         dialPassword.setOnEditorActionListener((v,action,event)->{dial(ip.getText().toString());return true;});
         action(manual,"连接电脑",true,()->dial(ip.getText().toString()));
@@ -891,6 +892,7 @@ public final class MainActivity extends Activity {
         EditText host=field(form,"HTTPS 服务器地址",false);
         host.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
         EditText username=field(form,"用户名",false);
+        username.setText("admin");
         EditText secret=field(form,"密码",false);
         secret.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         secret.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
@@ -916,7 +918,7 @@ public final class MainActivity extends Activity {
         if(!phase().isEmpty()){toast("请先断开当前连接");return;}
         String ipText=addr.trim();
         if(!ipText.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}(:47830)?")){toast("请输入有效的 IPv4 地址");return;}
-        String pw=dialPassword==null?"admin":dialPassword.getText().toString();
+        String pw=dialPassword==null?"":dialPassword.getText().toString();
         getSharedPreferences("profile",MODE_PRIVATE).edit()
                 .putString("lastIp",ipText).putString("dialPassword",pw).apply();
         BridgeService.dial(ipText,pw);
@@ -1035,7 +1037,7 @@ public final class MainActivity extends Activity {
     }
     private void renderChat(){
         boolean on=supports("chat");
-        show(chatCard,on);
+        show(chatCard,false);
         if(!on){clearChat();return;}
         JSONArray messages=arr(extra(),"messages");
         int count=messages.length();
@@ -1106,7 +1108,7 @@ public final class MainActivity extends Activity {
     }
     private void renderShelf(){
         boolean on=supports("shelf");
-        show(shelfCard,on);
+        show(shelfCard,false);
         if(!on)return;
         long published=extra().optLong("published");
         long remoteId=extra().optLong("remote_id");
@@ -1548,7 +1550,7 @@ public final class MainActivity extends Activity {
         viewMode=cell(choices,"看画面",true,()->chooseRemote(true));
         padMode=cell(choices,"仅键鼠",false,()->chooseRemote(false));
         remoteHint=line(status,"",10);
-        request=action(status,"请求远程桌面",true,this::remoteAction);
+        request=action(status,"开始远控",true,this::remoteAction);
         controls=stack(false);add(p,controls,0);
         LinearLayout touch=card(controls);
         displaySlot=stack(false);add(touch,displaySlot,0);
@@ -1636,7 +1638,7 @@ public final class MainActivity extends Activity {
         lesson(p,IslandArt.PAIR,"04  自建中继",
                 "跨网无法直连时使用中继地址、密钥与 9 位设备 ID。");
         action(p,"添加桌面小组件",true,()->BridgeService.pin(this));
-        line(p,"连屿 Linkloom · 0.7.0",14).setGravity(Gravity.CENTER);
+        line(p,"AISlope · 预览 10",14).setGravity(Gravity.CENTER);
     }
     private void refresh(){
         try{
@@ -1857,7 +1859,7 @@ public final class MainActivity extends Activity {
         set(padTitle,peer.isEmpty()?"横屏触控板":peer+" · 触控板");
         show(request,!host);
         enable(request,live||asking||unlocked&&!link.optBoolean("mobile"));
-        set(request,live?"结束遥控":asking?"取消请求":!ready?"先连接电脑":showVideo?"请求远程桌面":"申请键鼠遥控");
+        set(request,live?"结束遥控":asking?"取消请求":!ready?"先连接电脑":showVideo?"开始远控":"开始键鼠控制");
         set(remoteHint,host?"手机正在处理投屏请求或共享画面。停止后才能遥控电脑。":
                 live?"正在控制 "+peer+" · 离开本页即停止":asking?(link.optBoolean("trusted")?"正在启用远控…":"请在电脑上同意本次控制"):
                 link.optBoolean("mobile")?"遥控需要连接 Windows 电脑。":
@@ -1956,7 +1958,7 @@ public final class MainActivity extends Activity {
         modalKey=key;
         String peer=link.optString("peer");
         String trust=link.optBoolean("encrypted")?"文件内容已加密。":"文件内容明文传输，仅在可信网络使用。";
-        String content=verify?peer+"  ·  "+link.optString("addr")+"\n\n"+link.optString("code")+(approve?"\n\n仅同意你认识的设备。允许后，本次连接可互相远控、传文件和共享剪贴板，断开即失效。":""):
+        String content=verify?peer+"  ·  "+link.optString("addr")+"\n\n"+link.optString("code")+(approve?"\n\n仅同意你认识的设备。允许后可互相远控和传文件，剪贴板也会默认开启；断开即失效。":""):
                 peer+"  ·  "+bytes(incoming.optLong("total"))+"\n\n"+brief(arr(incoming,"items"),64);
         AlertDialog.Builder dialog=new AlertDialog.Builder(this)
                 .setTitle(approve?"允许连接？":verify?"核对验证码":"接收文件？")

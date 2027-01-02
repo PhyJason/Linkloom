@@ -372,8 +372,9 @@ fn direct_one_approval_allows_files_remote_and_clipboard_until_disconnect() -> R
     assert_eq!(fs::read(tmp.path().join("Beta/one-approval.txt"))?, b"ok");
     cmd(&pair.a, Cmd::Request("view".into()))?;
     wait(&pair.a, "remote desktop without another approval", |m| m.frame.is_some())?;
-    cmd(&pair.a, Cmd::Clip(true))?;
-    wait(&pair.b, "clipboard opened without another approval", |m| m.clip.enabled)?;
+    for app in [&pair.a, &pair.b] {
+        wait(app, "clipboard enabled by default after one approval", |m| m.clip.enabled)?;
+    }
     cmd(&pair.b, Cmd::Clip(false))?;
     wait(&pair.a, "remote clipboard off", |m| !m.clip.remote)?;
     cmd(&pair.a, Cmd::Clip(true))?;

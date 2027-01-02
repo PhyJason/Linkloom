@@ -308,7 +308,19 @@ pub(crate) fn run_session(
     let password_access = dial && encrypted && request_access && password.is_some();
     let upgrade = udp.is_some() || rtc.is_some();
     let mobile = cfg!(target_os = "android");
-    wire.send(if requesting {
+    let account = if encrypted && (requesting || !dial)
+        && app.lock().unwrap().link.route != "中继"
+        && wire.tcp_ipv4.is_some_and(|(a,b)| lan::on_local_subnet(a,b))
+    {
+        app.lock().unwrap().account.for_pair()
+    } else {
+        None
+    };
+    let ask_account = requesting && account.is_some();
+    let mut account_check = None;
+    wire.send(if ask_account {
+        Msg::RequestAccountAccess(name, mobile, upgrade)
+    } else if requesting {
         Msg::RequestAccess(name, mobile, upgrade)
     } else if password_access {
         Msg::PasswordAccess(name, mobile)
@@ -353,12 +365,30 @@ pub(crate) fn run_session(
             ping = Instant::now();
         }
         kvm.poll(app, &wire)?;
+        if let Some(result) = account_check.as_ref().and_then(|rx: &Receiver<bool>| match rx.try_recv() {
+            Ok(matched) => Some(matched),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(false),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+        }) {
+            if !dial && !local_ok && !ready {
+                let mut m = app.lock().unwrap();
+                if result && account.as_ref().zip(m.account.for_pair()).is_some_and(|(a,b)| Arc::ptr_eq(a, &b)) {
+                    wire.send(if upgrade { Msg::ConfirmUdp } else { Msg::Confirm })?;
+                    local_ok = true;
+                    m.link.trusted = true;
+                    m.link.confirmed = true;
+                } else {
+                    m.link.phase = "approve";
+                }
+            }
+            if !dial { account_check = None; }
+        }
         select! {
             recv(pulse)->_=>{},
             recv(cmd)->action=>{
                 let action=action.context("会话已关闭")?;
                 if !ready{
-                    if hello && !password_only && matches!(action,Cmd::Confirm) && !local_ok && !auth_sent{
+                    if hello && !password_only && matches!(action,Cmd::Confirm) && !local_ok && !auth_sent {
                         wire.send(if upgrade { Msg::ConfirmUdp } else { Msg::Confirm })?;
                         local_ok=true;
                         let mut m = app.lock().unwrap();
@@ -483,12 +513,19 @@ pub(crate) fn run_session(
                 let msg=msg.context("对方已断开连接")?;
                 last=Instant::now();
                 match msg{
-                    Msg::RequestAccess(name, mobile, upgrade) if !dial && encrypted && !hello && valid_name(&name)=>{
+                    Msg::RequestAccess(ref name, mobile, upgrade) | Msg::RequestAccountAccess(ref name, mobile, upgrade)
+                        if !dial && encrypted && !hello && valid_name(name)=>{
+                        let try_account = account.as_ref()
+                            .filter(|_| matches!(msg, Msg::RequestAccountAccess(..)));
+                        if let Some(identity) = try_account {
+                            wire.send(Msg::CheckAccount)?;
+                            account_check = Some(crate::account::verify_pair(app, identity.clone(), wire.account_channel.clone(), false));
+                        }
                         let mut m = app.lock().unwrap();
                         m.link.mobile = mobile;
-                        m.link.peer = name;
+                        m.link.peer = name.clone();
                         m.link.code = wire.code.clone();
-                        m.link.phase = "approve";
+                        m.link.phase = if try_account.is_some() { "accountCheck" } else { "approve" };
                         approving = true;
                         hello = true;
                         peer_ok = true;
@@ -517,6 +554,11 @@ pub(crate) fn run_session(
                         if let Some(pw) = send_pw {
                             auth_sent = true;
                             wire.send(Msg::AuthPassword(pw))?;
+                        }
+                    }
+                    Msg::CheckAccount if dial && hello && ask_account && !ready && account_check.is_none()=>{
+                        if let Some(identity) = &account {
+                            account_check = Some(crate::account::verify_pair(app, identity.clone(), wire.account_channel.clone(), true));
                         }
                     }
                     Msg::Ping if hello=>{},
@@ -797,6 +839,11 @@ pub(crate) fn run_session(
                 "已连接"
             };
             m.note(note);
+            let trusted = m.link.trusted;
+            drop(m);
+            if trusted {
+                clip_sync::permissions(app, &wire, true, true)?;
+            }
         }
     }
 }
@@ -912,6 +959,10 @@ impl Transfers {
         job.clipboard = true;
         let auto = clip_sync::can_auto_accept(&job.items)
             && self.clipboard_total + job.total <= 4 * clip_sync::LIMIT;
+        if !auto && app.lock().unwrap().link.trusted {
+            app.lock().unwrap().note("此文件未自动写入剪贴板，请改用普通文件传输");
+            return w.send(Msg::Cancel(id));
+        }
         self.receiving = Some(id);
         self.clip_sequence = clip_sync::sequence();
         if auto {

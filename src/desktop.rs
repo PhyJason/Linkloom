@@ -22,7 +22,7 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows},
     window::{Icon, UserAttentionType, Window, WindowBuilder},
 };
 use wry::http::{Method, Request, Response, StatusCode};
@@ -33,6 +33,7 @@ enum Ui {
     Drop(Vec<PathBuf>),
     Drag(bool),
     Frame,
+    Tray(crate::tray::Action),
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -753,18 +754,14 @@ fn native_ui_smoke() -> Result<()> {
                         window.addEventListener('unhandledrejection', e => window.__smokeErrors.push(String(e.reason)));
                         try {{
                             window.sync({initial_state});
-                            if (document.querySelectorAll('.grid article').length !== 2) {{
-                                throw new Error('expected 2 initial grid articles');
+                            if (document.querySelectorAll('.layoutCell').length !== 9 || !document.querySelector('#display-home')) {{
+                                throw new Error('expected the 3x3 mouse layout on launch');
                             }}
                             window.sync({ready_state});
-                            const chat = document.querySelector('.chatCard');
-                            const shelf = document.querySelector('.shelfCard');
-                            const chatInput = document.querySelector('#chatInput');
-                            if (!chat || !shelf || !chatInput) {{
-                                throw new Error('missing ready chat/shelf DOM');
-                            }}
-                            if (!shelf.textContent.includes('doc.txt') || !chat.textContent.includes('hello')) {{
-                                throw new Error('missing shelf item or chat message');
+                            go('files');
+                            if (document.querySelectorAll('.grid article').length !== 2
+                                || document.querySelector('.chatCard,.shelfCard')) {{
+                                throw new Error('expected only send and receive');
                             }}
                             window.sync({viewer_state});
                             setTimeout(async () => {{
@@ -775,7 +772,7 @@ fn native_ui_smoke() -> Result<()> {
                                     const display = document.querySelector('#remoteDisplay');
                                     const direct = document.querySelector('#directText');
                                     const directRow = document.querySelector('#viewerDirect');
-                                    if (!viewer || !quality || !fps || fps.value!=='auto' || fps.options.length!==4
+                                    if (!viewer || !quality || !fps || fps.value!=='auto' || fps.options.length!==8
                                         || !display || !direct || !directRow || directRow.hidden) {{
                                         throw new Error('missing live remote viewer controls');
                                     }}
@@ -866,7 +863,7 @@ fn resize(app: &Shared, window: &Window, full: &mut Option<MainBounds>, mini: bo
         window.set_inner_size(LogicalSize::new(340., 138.));
         window.set_resizable(false);
         window.set_always_on_top(true);
-        window.set_title("连屿 · 小组件");
+        window.set_title("AISlope · 小组件");
         if let Some(mon) = window.current_monitor() {
             let start = mon.position();
             let size = mon.size();
@@ -885,7 +882,7 @@ fn resize(app: &Shared, window: &Window, full: &mut Option<MainBounds>, mini: bo
         if old.maximized {
             window.set_maximized(true);
         }
-        window.set_title("连屿  ·  Linkloom");
+        window.set_title("AISlope");
     }
     app.lock().unwrap().mini = mini;
 }
@@ -897,17 +894,28 @@ pub fn run() -> Result<()> {
     let wake = Arc::new(crate::video::FrameWake::new(move || {
         let _ = frame_proxy.send_event(Ui::Frame);
     }));
+    let start_hidden = std::env::args_os().skip(1).any(|arg| arg == "--tray");
     let window = WindowBuilder::new()
-        .with_title("连屿  ·  Linkloom")
+        .with_visible(!start_hidden)
+        .with_title("AISlope")
         .with_inner_size(LogicalSize::new(1120., 746.))
         .with_min_inner_size(LogicalSize::new(820., 580.))
         .with_window_icon(Icon::from_resource(1, None).ok())
         .with_taskbar_icon(Icon::from_resource(1, None).ok())
         .build(&event_loop)?;
+    let tray_proxy = proxy.clone();
+    let tray = crate::tray::Tray::attach(window.hwnd() as _, move |action| {
+        let _ = tray_proxy.send_event(Ui::Tray(action));
+    });
+    if tray.is_err() {
+        window.set_visible(true);
+    }
     let app = Model::new(Config::load());
     app.lock().unwrap().config.save()?;
     {
         let mut m = app.lock().unwrap();
+        m.autostart = crate::tray::autostart();
+        if let Err(e) = &tray { m.note(e.to_string()); }
         let storage = data_dir();
         m.device_id = load_device_id(&storage)?;
         m.book = crate::address_book::Book::open(storage.join("address-book.json"));
@@ -955,10 +963,33 @@ pub fn run() -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if full.is_none() && initialized {
-                    resize(&app, &window, &mut full, true);
+                if tray.is_ok() {
+                    {
+                        let m = app.lock().unwrap();
+                        if let Some(k) = m.sharing.as_ref().filter(|k|
+                            matches!(k.side.as_str(), "view" | "phone") && matches!(k.phase, "asking" | "sending"))
+                        {
+                            if m.command(Cmd::Stop(k.id)).is_err() {
+                                m.link.cancel.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    resize(&app, &window, &mut full, false);
+                    window.set_visible(false);
                     next = Instant::now();
                 } else if shutdown(&app, &window) {
+                    *control = ControlFlow::Exit;
+                    return;
+                }
+            }
+            Event::UserEvent(Ui::Tray(crate::tray::Action::Open)) => {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+                next = Instant::now();
+            }
+            Event::UserEvent(Ui::Tray(crate::tray::Action::Exit)) => {
+                if shutdown(&app, &window) {
                     *control = ControlFlow::Exit;
                     return;
                 }
@@ -989,6 +1020,11 @@ pub fn run() -> Result<()> {
                                         resize(&app, &window, &mut full, a.op == "mini");
                                         Ok(())
                                     }
+                                    "autostart" => {
+                                        crate::tray::set_autostart(a.ok)?;
+                                        app.lock().unwrap().autostart = crate::tray::autostart();
+                                        Ok(())
+                                    }
                                     "exit" => {
                                         if shutdown(&app, &window) {
                                             *control = ControlFlow::Exit;
@@ -1008,7 +1044,7 @@ pub fn run() -> Result<()> {
                         let _ = view.evaluate_script(&format!("drag({b})"));
                         Ok(())
                     }
-                    Ui::Frame => unreachable!(),
+                    Ui::Frame | Ui::Tray(_) => unreachable!(),
                 };
                 if let Err(e) = result {
                     app.lock().unwrap().note(e.to_string());
