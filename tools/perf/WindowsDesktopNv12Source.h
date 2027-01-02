@@ -1,7 +1,7 @@
 #pragma once
 // Opt-in diagnostic capture. Not linked into Linkloom. No output file,
 // window or network destination. An access/session/display change ends it.
-#include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <cstdio>
 #include <cwchar>
 #include <memory>
@@ -65,6 +65,12 @@ class DesktopSource {
 
     explicit DesktopSource(LPCWSTR exactName) {
         auto selected = select(exactName);
+        Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+        checked(selected.output.As(&output6), "check DXGI output color space");
+        DXGI_OUTPUT_DESC1 color{};
+        checked(output6->GetDesc1(&color), "check display SDR mode");
+        if (color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+            throw std::runtime_error("desktop probe requires an SDR BT.709 display");
         Microsoft::WRL::ComPtr<ID3D11Device> device;
         checked(D3D11CreateDevice(selected.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
